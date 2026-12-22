@@ -690,3 +690,118 @@ mod tests {
         assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
 }
+
+#[cfg(test)]
+mod xess_more_tests {
+    use super::*;
+
+    #[test]
+    fn xess_more_result_names_cover_every_status_code() {
+        for (code, name) in [
+            (1, "warning: nonexisting folder"),
+            (2, "warning: old driver"),
+            (0, "success"),
+            (-1, "unsupported device"),
+            (-2, "unsupported driver"),
+            (-3, "uninitialized"),
+            (-4, "invalid argument"),
+            (-5, "device out of memory"),
+            (-6, "device error"),
+            (-7, "not implemented"),
+            (-8, "invalid context"),
+            (-9, "operation in progress"),
+            (-10, "unsupported"),
+            (-11, "cannot load library"),
+            (-12, "wrong call order"),
+            (3, "unknown"),
+            (-13, "unknown"),
+            (i32::MIN, "unknown"),
+            (i32::MAX, "unknown"),
+        ] {
+            assert_eq!(result_name(code), format!("{code}, {name}"), "code {code}");
+        }
+    }
+
+    #[test]
+    fn xess_more_preset_thresholds_include_every_ratio_edge() {
+        for (ratio, expected) in [
+            (0.0_f32, (106, "native anti-aliasing")),
+            (1.0, (106, "native anti-aliasing")),
+            (1.01, (106, "native anti-aliasing")),
+            (1.0101, (105, "ultra quality plus")),
+            (1.35, (105, "ultra quality plus")),
+            (1.3501, (104, "ultra quality")),
+            (1.51, (104, "ultra quality")),
+            (1.5101, (103, "quality")),
+            (1.71, (103, "quality")),
+            (1.7101, (102, "balanced")),
+            (2.01, (102, "balanced")),
+            (2.0101, (101, "performance")),
+            (2.31, (101, "performance")),
+            (2.3101, (100, "ultra performance")),
+            (3.0, (100, "ultra performance")),
+            (f32::MAX, (100, "ultra performance")),
+            (f32::NEG_INFINITY, (106, "native anti-aliasing")),
+            (f32::NAN, (100, "ultra performance")),
+        ] {
+            assert_eq!(preset(ratio), expected, "ratio {ratio}");
+        }
+    }
+
+    #[test]
+    fn xess_more_init_flags_cover_combinations_and_exposure_precedence() {
+        assert_eq!(
+            init_flags(FFX_OK, false),
+            LDR_INPUT_COLOR | ENABLE_AUTOEXPOSURE
+        );
+        assert_eq!(
+            init_flags(FFX_OK, true),
+            LDR_INPUT_COLOR | EXPOSURE_SCALE_TEXTURE
+        );
+        assert_eq!(init_flags(FFX_HDR, false), ENABLE_AUTOEXPOSURE);
+        assert_eq!(init_flags(FFX_HDR, true), EXPOSURE_SCALE_TEXTURE);
+        assert_eq!(
+            init_flags(FFX_AUTO_EXPOSURE | FFX_DEPTH_INVERTED, true),
+            LDR_INPUT_COLOR | INVERTED_DEPTH | ENABLE_AUTOEXPOSURE
+        );
+        assert_eq!(
+            init_flags(FFX_AUTO_EXPOSURE | FFX_DEPTH_INVERTED, false),
+            LDR_INPUT_COLOR | INVERTED_DEPTH | ENABLE_AUTOEXPOSURE
+        );
+        assert_eq!(
+            init_flags(FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED, true),
+            LDR_INPUT_COLOR | HIGH_RES_MV | JITTERED_MV | EXPOSURE_SCALE_TEXTURE
+        );
+        assert_eq!(
+            init_flags(
+                FFX_HDR
+                    | FFX_DISPLAY_RESOLUTION_MV
+                    | FFX_MV_JITTERED
+                    | FFX_DEPTH_INVERTED
+                    | FFX_AUTO_EXPOSURE,
+                true
+            ),
+            HIGH_RES_MV | JITTERED_MV | INVERTED_DEPTH | ENABLE_AUTOEXPOSURE
+        );
+        assert_eq!(
+            init_flags(0xFFFF_FFC0, true),
+            LDR_INPUT_COLOR | EXPOSURE_SCALE_TEXTURE
+        );
+    }
+
+    #[test]
+    fn xess_more_wide_encodes_utf16_and_status_starts_unloaded() {
+        assert_eq!(wide(""), vec![0]);
+        assert_eq!(
+            wide("libxess.dll"),
+            "libxess.dll"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(wide("aé😀"), vec![0x0061, 0x00E9, 0xD83D, 0xDE00, 0]);
+        assert_eq!(wide("a\0b"), vec![0x0061, 0, 0x0062, 0]);
+        assert!(!loaded());
+        assert!(version().is_none());
+    }
+}
