@@ -1434,3 +1434,116 @@ mod tests {
         assert!(matches!(m.op_of(args[2]), Some(Op::Bin(Bin::Add, ..))), "at o + shift, no bound");
     }
 }
+
+#[cfg(test)]
+mod wide_extra_tests {
+    use super::super::super::{Attr, Bin, Module, Term, V, pred};
+
+    fn call_id(m: &mut Module, b: usize, name: &str) -> u32 {
+        let i32t = m.int(32);
+        let sig = m.func_ty(i32t, vec![i32t]);
+        m.ptr(sig);
+        let f = m.function(name, sig, Some(Attr::ReadNone), false);
+        let c = m.i32(0);
+        inst_id(m.call(b, f, vec![c]))
+    }
+
+    fn inst_id(v: V) -> u32 {
+        match v {
+            V::Inst(i) => i,
+            other => panic!("expected an instruction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn may_change_buffers_exempts_stores_and_output_like_dxops() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let k0 = m.i32(0);
+        m.store(b, k0, k0);
+        let next = call_id(&mut m, b, "dx.op.textureLoad.i32");
+        assert!(!m.may_change_buffers(next - 1), "Op::Store");
+        assert!(m.may_change_buffers(next), "Op::Call to a texture load");
+        let add = m.bin(b, Bin::Add, k0, k0);
+        assert!(m.may_change_buffers(inst_id(add)), "other ops may");
+
+        for name in [
+            "dx.op.textureStore.i32",
+            "dx.op.textureStore.f32",
+            "dx.op.textureStoreSample.i32",
+            "dx.op.storeOutput.f32",
+            "dx.op.storeOutput",
+            "dx.op.storeVertexOutput.f32",
+            "dx.op.storePrimitiveOutput.f32",
+            "dx.op.emitIndices.i32",
+            "dx.op.setMeshOutputCounts.i32",
+            "dx.op.discard",
+            "dx.op.discard.i1",
+            "textureStore",
+            "storeOutput",
+        ] {
+            let id = call_id(&mut m, b, name);
+            assert!(!m.may_change_buffers(id), "{name}");
+        }
+        for name in [
+            "dx.op.bufferStore.i32",
+            "dx.op.rawBufferStore.i32",
+            "dx.op.bufferUpdateCounter.i32",
+            "dx.op.textureLoad.i32",
+            "dx.op.textureStoreX.i32",
+            "dx.op.store",
+            "store",
+            "custom.op",
+            "other",
+        ] {
+            let id = call_id(&mut m, b, name);
+            assert!(m.may_change_buffers(id), "{name}");
+        }
+    }
+
+    #[test]
+    fn instruction_uses_counts_every_operand_position_and_conditions() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let e = m.new_block();
+        let h = m.new_block();
+        let out = m.new_block();
+        let k93 = m.i32(93);
+        let k0 = m.i32(0);
+        let x = inst_id(m.call(e, tid, vec![k93, k0]));
+        let twice = inst_id(m.bin(e, Bin::Add, V::Inst(x), V::Inst(x)));
+        let p = m.phi(h, i32t);
+        let p_id = inst_id(p);
+        let q = inst_id(m.bin(h, Bin::Add, p, V::Inst(twice)));
+        let c = inst_id(m.cmp(e, pred::NE, V::Inst(x), k0));
+        m.set_phi(p, vec![(V::Inst(x), e), (V::Inst(q), h)]);
+        m.terminate(e, Term::CondBr(V::Inst(c), h, out));
+        let dead = inst_id(m.bin(h, Bin::Sub, k93, k0));
+        m.terminate(h, Term::Br(out));
+        m.terminate(out, Term::CondBr(k0, out, out));
+        let uses = m.instruction_uses();
+        assert_eq!(uses.len() as u32, dead + 1);
+        assert_eq!(
+            uses[x as usize], 4,
+            "twice in Add, once in Cmp, once in Phi"
+        );
+        assert_eq!(uses[twice as usize], 1, "in the Add with the phi");
+        assert_eq!(uses[p_id as usize], 1, "in q");
+        assert_eq!(uses[q as usize], 1, "as a phi incoming value");
+        assert_eq!(uses[c as usize], 1, "as the CondBr condition");
+        assert_eq!(uses[dead as usize], 0, "only constants");
+        let total: u32 = uses.iter().sum();
+        assert_eq!(total, 8);
+    }
+}
