@@ -531,10 +531,13 @@ mod tests {
         assert_eq!(target_of(SITE_P11_6D), 0x0036_9A50);
     }
 
+    // Both the split injection test and the live wait test reset LIGHT_SYNC.
+    static LIGHT_SPLIT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn reflection_lighting_waits_for_the_producer_even_without_a_mirror() {
         use std::{sync::mpsc, time::Duration};
-        // This is the only test exercising the live lighting synchronization.
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
         // B reaches reflections before the producer, skipping the optional mirror.
         for early_exit in [false, true] {
             let epoch = light_sync_reset();
@@ -1097,6 +1100,7 @@ mod tests {
 
     #[test]
     fn lighting_split_tracks_exact_source_instance_and_waits_for_drain() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
         let base = 0x10_0000_0000usize;
         let light_fn = base + 0x015B_4AA0;
         let others: Vec<_> = (0..3).map(|n| fake_phase(0, base + 0x100 * n, 40 + n as u32)).collect();
