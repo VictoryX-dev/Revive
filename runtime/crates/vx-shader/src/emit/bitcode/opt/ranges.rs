@@ -734,3 +734,226 @@ mod tests {
         assert_eq!(found(&m, signed), None);
     }
 }
+#[cfg(test)]
+mod range_extra_tests {
+    use super::super::super::Attr;
+    use super::*;
+
+    fn kit() -> (Module, usize, V) {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let b = m.new_block();
+        let (k93, k0) = (m.i32(93), m.i32(0));
+        let x = m.call(b, tid, vec![k93, k0]);
+        (m, b, x)
+    }
+
+    #[test]
+    fn never_zero_follows_or_select_and_lane_first() {
+        let (mut m, b, x) = kit();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let i32t = m.int(32);
+        let z = m.bin(b, Bin::Sub, x, c2);
+
+        assert!(m.never_zero(c1, 8));
+        assert!(
+            m.never_zero(c1, 0),
+            "constants answer before the depth check"
+        );
+        assert!(!m.never_zero(c0, 8));
+        assert!(!m.never_zero(x, 8));
+        assert!(!m.never_zero(x, 0));
+
+        let or1 = m.bin(b, Bin::Or, x, c1);
+        let or_xx = m.bin(b, Bin::Or, x, z);
+        assert!(m.never_zero(or1, 2));
+        assert!(!m.never_zero(or1, 0), "depth stops before the op");
+        assert!(!m.never_zero(or_xx, 2));
+        let sel_kk = m.select(b, x, c1, c2);
+        let sel_xk = m.select(b, x, x, c1);
+        assert!(m.never_zero(sel_kk, 2));
+        assert!(!m.never_zero(sel_xk, 2));
+
+        let sig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(sig);
+        let lane = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            sig,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let lane1 = m.call(b, lane, vec![c0, c1]);
+        let lane_x = m.call(b, lane, vec![c0, x]);
+        assert!(m.never_zero(lane1, 2));
+        assert!(!m.never_zero(lane_x, 2));
+        let sig3 = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(sig3);
+        let lane3 = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            sig3,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let long_lane = m.call(b, lane3, vec![c0, c1, c1]);
+        assert!(!m.never_zero(long_lane, 2), "three arguments do not match");
+        let at = m.function("dx.op.waveReadLaneAt.i32", sig, Some(Attr::ReadNone), false);
+        let at_call = m.call(b, at, vec![c0, c1]);
+        assert!(!m.never_zero(at_call, 2), "another name does not match");
+
+        let empty = m.phi(b, i32t);
+        assert!(!m.never_zero(empty, 3));
+        let p = m.phi(b, i32t);
+        m.set_phi(p, vec![(c1, b), (c2, b)]);
+        assert!(m.never_zero(p, 3), "each incoming value is never 0");
+        let q = m.phi(b, i32t);
+        m.set_phi(q, vec![(x, b)]);
+        assert!(
+            !m.never_zero(q, 3),
+            "unknown incoming form has no edge to h"
+        );
+    }
+
+    fn edge_phi(which: u8) -> bool {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let entry = m.new_block();
+        let mid = m.new_block();
+        let h = m.new_block();
+        let other = m.new_block();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k93 = m.i32(93);
+        let x = m.call(entry, tid, vec![k93, k0]);
+        let z = m.call(entry, tid, vec![k93, k1]);
+        let (cond, incoming) = match which {
+            0 => (m.cmp(entry, pred::NE, x, k0), x),
+            1 => (m.cmp(entry, pred::IUGT, x, k0), x),
+            2 => (m.cmp(entry, pred::EQ, x, k1), x),
+            3 => (m.cmp(entry, pred::EQ, x, k0), x),
+            4 => (m.cmp(entry, pred::IULT, k0, x), x),
+            5 => {
+                let d = m.bin(entry, Bin::Sub, x, z);
+                (m.cmp(entry, pred::NE, x, z), d)
+            }
+            6 => {
+                let d = m.bin(entry, Bin::Xor, x, z);
+                (m.cmp(entry, pred::NE, x, z), d)
+            }
+            7 => {
+                let d = m.bin(entry, Bin::Add, x, z);
+                (m.cmp(entry, pred::NE, x, z), d)
+            }
+            8 => (m.cmp(entry, pred::EQ, x, k0), x),
+            _ => (m.cmp(entry, pred::NE, x, k0), x),
+        };
+        let phi = m.phi(h, i32t);
+        if which == 9 {
+            m.set_phi(phi, vec![(incoming, mid)]);
+            m.terminate(entry, Term::CondBr(cond, mid, other));
+            m.terminate(mid, Term::Br(h));
+        } else {
+            m.set_phi(phi, vec![(incoming, entry)]);
+            if which == 8 {
+                m.terminate(entry, Term::CondBr(cond, other, h));
+            } else {
+                m.terminate(entry, Term::CondBr(cond, h, other));
+            }
+            m.terminate(mid, Term::Ret);
+        }
+        m.terminate(h, Term::Ret);
+        m.terminate(other, Term::Ret);
+        m.never_zero(phi, 3)
+    }
+
+    #[test]
+    fn never_zero_reads_the_compare_that_took_the_edge() {
+        assert!(edge_phi(0), "x != 0 on the true edge");
+        assert!(edge_phi(1), "x >u 0 on the true edge");
+        assert!(edge_phi(2), "x == 1 on the true edge");
+        assert!(!edge_phi(3), "x == 0 says nothing about zero");
+        assert!(edge_phi(4), "0 <u x turned around");
+        assert!(edge_phi(5), "Sub(x, z) with x != z");
+        assert!(edge_phi(6), "Xor(x, z) with x != z");
+        assert!(!edge_phi(7), "Add(x, z) with x != z");
+        assert!(edge_phi(8), "x == 0 on the false edge is x != 0");
+        assert!(
+            edge_phi(9),
+            "compare one jump back up the single-predecessor chain"
+        );
+    }
+
+    #[test]
+    fn call_range_bounds_lane_reads_and_bit_scans() {
+        let (mut m, b, x) = kit();
+        let k1 = m.i32(1);
+        let k31 = m.i32(31);
+        let k32 = m.i32(32);
+        let k33 = m.i32(33);
+        let k34 = m.i32(34);
+        let k255 = m.i32(255);
+        let small = m.bin(b, Bin::And, x, k255);
+        let ored = m.bin(b, Bin::Or, x, k1);
+        let full = u64::from(u32::MAX);
+
+        assert_eq!(
+            m.call_range("dx.op.waveReadLaneFirst.i32", &[k1, small], 32, 4),
+            Some(255)
+        );
+        assert_eq!(
+            m.call_range("dx.op.waveReadLaneFirst.i32", &[k1, x], 32, 4),
+            Some(full)
+        );
+        assert_eq!(
+            m.call_range("dx.op.waveReadLaneFirst.i32", &[k1], 32, 4),
+            None
+        );
+        assert_eq!(
+            m.call_range("dx.op.waveReadLaneAt.i32", &[k1, small], 32, 4),
+            None
+        );
+
+        assert_eq!(
+            m.call_range("dx.op.unaryBits.i32", &[k31, x], 32, 4),
+            Some(32)
+        );
+        assert_eq!(
+            m.call_range("dx.op.unaryBits.i32", &[k32, ored], 32, 4),
+            Some(31)
+        );
+        assert_eq!(
+            m.call_range("dx.op.unaryBits.i32", &[k33, ored], 32, 4),
+            Some(31)
+        );
+        assert_eq!(m.call_range("dx.op.unaryBits.i32", &[k32, x], 32, 4), None);
+        assert_eq!(
+            m.call_range("dx.op.unaryBits.i32", &[k34, ored], 32, 4),
+            None
+        );
+        assert_eq!(m.call_range("dx.op.unaryBits.i32", &[x, ored], 32, 4), None);
+        assert_eq!(
+            m.call_range("dx.op.unaryBits.i32", &[k31, x, k1], 32, 4),
+            None
+        );
+        assert_eq!(
+            m.call_range("dx.op.unaryBits.i32", &[k31, x], 32, 0),
+            Some(32)
+        );
+        assert_eq!(m.call_range("dx.op.other.i32", &[k31, x], 32, 4), None);
+    }
+}
