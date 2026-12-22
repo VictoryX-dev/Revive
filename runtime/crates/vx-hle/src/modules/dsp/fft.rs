@@ -323,3 +323,211 @@ mod tests {
         assert_eq!(fast.im, full.im);
     }
 }
+
+#[cfg(test)]
+mod fft_more_tests {
+    use super::*;
+
+    fn forward_2048(x: &[f32]) -> Spectrum {
+        let plan = fft_plan();
+        let mut buf = Box::new(Spectrum::ZERO);
+        for n in 0..CFFT_SIZE {
+            buf.re[n] = x[2 * n];
+            buf.im[n] = x[2 * n + 1];
+        }
+        bit_reverse_swap(&mut buf, &plan);
+        fft1024::<false, false>(&mut buf, &plan);
+        let mut out = Box::new(Spectrum::ZERO);
+        r2c_unpack(&buf, &mut out, &plan);
+        *out
+    }
+
+    fn dft_bin(bin: usize, x: &[f32]) -> (f64, f64) {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (n, &v) in x.iter().enumerate() {
+            let angle =
+                2.0 * std::f64::consts::PI * ((bin * n) % FFT_SIZE) as f64 / FFT_SIZE as f64;
+            let (s, c) = angle.sin_cos();
+            re += f64::from(v) * c;
+            im -= f64::from(v) * s;
+        }
+        (re, im)
+    }
+
+    #[test]
+    fn plan_bit_reversals_swap_pairs_and_twiddles_match_their_trig_values() {
+        let plan = fft_plan();
+        assert_eq!(
+            (
+                FFT_SIZE,
+                HALF_BINS,
+                CFFT_SIZE,
+                CFFT_HALF,
+                CFFT_LOG2,
+                SWAP_PAIR_COUNT
+            ),
+            (2048, 1024, 1024, 512, 10, 496)
+        );
+        assert_eq!(IFFT_SCALE, 2.0f32 / 2048.0);
+        let bitrev = |q: u16, bits: u32| q.reverse_bits() >> (u16::BITS - bits);
+        for q in 0..CFFT_HALF {
+            let q = q as u16;
+            assert_eq!(
+                plan.bit_rev_9[q as usize],
+                bitrev(q, CFFT_LOG2 - 1),
+                "q {q}"
+            );
+            assert_eq!(plan.bit_rev_9[plan.bit_rev_9[q as usize] as usize], q);
+        }
+        assert_eq!(plan.bit_rev_9[0], 0);
+        assert_eq!(plan.bit_rev_9[1], 256);
+
+        let mut seen = [false; CFFT_SIZE];
+        for &(i, j) in &plan.swap_pairs {
+            let (i, j) = (i as usize, j as usize);
+            assert!(i < j && j < CFFT_SIZE, "{i} {j}");
+            assert!(!seen[i] && !seen[j], "{i} {j}");
+            seen[i] = true;
+            seen[j] = true;
+            assert_eq!(j, bitrev(i as u16, CFFT_LOG2) as usize, "{i}");
+        }
+        assert_eq!(seen.iter().filter(|&&s| s).count(), 2 * SWAP_PAIR_COUNT);
+        let fixed = seen.iter().filter(|&&s| !s).count();
+        assert_eq!(fixed, CFFT_SIZE - 2 * SWAP_PAIR_COUNT);
+        for i in 0..CFFT_SIZE {
+            if !seen[i] {
+                assert_eq!(bitrev(i as u16, CFFT_LOG2) as usize, i, "fixed point {i}");
+            }
+        }
+
+        assert_eq!(plan.fwd_twiddles.re[..4], [0.0; 4]);
+        assert_eq!(plan.fwd_twiddles.im[..4], [0.0; 4]);
+        assert_eq!(plan.inv_twiddles.re[..4], [0.0; 4]);
+        assert_eq!(plan.inv_twiddles.im[..4], [0.0; 4]);
+        for stage in 2..CFFT_LOG2 {
+            let half = 1usize << stage;
+            let len = (half << 1) as f64;
+            for k in [0, 1, half / 3, half / 2, half - 1] {
+                let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
+                let (sin, cos) = angle.sin_cos();
+                let (c, s) = (cos as f32, sin as f32);
+                let at = half + k;
+                assert_eq!(plan.fwd_twiddles.re[at], c, "stage {stage} k {k}");
+                assert_eq!(plan.fwd_twiddles.im[at], -s, "stage {stage} k {k}");
+                assert_eq!(plan.inv_twiddles.re[at], c, "stage {stage} k {k}");
+                assert_eq!(plan.inv_twiddles.im[at], s, "stage {stage} k {k}");
+            }
+        }
+        for k in [0, 1, 7, 128, 256, 511] {
+            let angle = std::f64::consts::PI * (k as f64) / (CFFT_SIZE as f64);
+            let (sin, cos) = angle.sin_cos();
+            assert_eq!(plan.r2c_re[k], (-sin) as f32, "k {k}");
+            assert_eq!(plan.r2c_im[k], (-cos) as f32, "k {k}");
+        }
+        assert_eq!(plan.r2c_re[0], 0.0);
+        assert_eq!(plan.r2c_im[0], -1.0);
+    }
+
+    #[test]
+    fn r2c_unpack_keeps_dc_and_nyquist_and_matches_the_brute_dft() {
+        let plan = fft_plan();
+        let mut src = Box::new(Spectrum::ZERO);
+        src.re[0] = 3.0;
+        src.im[0] = 7.0;
+        src.re[CFFT_HALF] = -4.0;
+        src.im[CFFT_HALF] = 9.0;
+        let mut dst = Box::new(Spectrum::ZERO);
+        r2c_unpack(&src, &mut dst, &plan);
+        assert_eq!((dst.re[0], dst.im[0]), (10.0, 0.0));
+        assert_eq!((dst.re[CFFT_HALF], dst.im[CFFT_HALF]), (-4.0, -9.0));
+
+        let x: Vec<f32> = (0..FFT_SIZE)
+            .map(|n| {
+                let t = 2.0 * std::f32::consts::PI * n as f32 / FFT_SIZE as f32;
+                (t * 5.0).cos() - 0.5 * (t * 50.0).sin() + 0.25 * (t * 300.0).cos()
+            })
+            .collect();
+        let out = forward_2048(&x);
+        for k in [0, 1, 2, 5, 17, 63, 255, 511, 512, 513, 700, 1019, 1023] {
+            let (er, ei) = dft_bin(k, &x);
+            let dr = f64::from(out.re[k] - er as f32);
+            let di = f64::from(out.im[k] - ei as f32);
+            assert!(
+                dr.abs() < 0.05 && di.abs() < 0.05,
+                "bin {k}: got ({}, {}), want ({er}, {ei})",
+                out.re[k],
+                out.im[k]
+            );
+        }
+        assert!((out.re[5] - 1024.0).abs() < 0.05 && out.im[5].abs() < 0.05);
+        assert!(
+            out.re[1019].abs() < 0.05 && out.im[1019].abs() < 0.05,
+            "the partner bin 2043 is outside 0..1024"
+        );
+        assert!((out.im[50] - 512.0).abs() < 0.05, "{}", out.im[50]);
+        assert!((out.re[300] - 256.0).abs() < 0.05 && out.im[300].abs() < 0.05);
+
+        let sine: Vec<f32> = (0..FFT_SIZE)
+            .map(|n| (2.0 * std::f32::consts::PI * 3.0 * n as f32 / FFT_SIZE as f32).sin())
+            .collect();
+        let s = forward_2048(&sine);
+        assert!(
+            (s.re[3]).abs() < 0.05 && (s.im[3] + 1024.0).abs() < 0.05,
+            "bin 3: {} {}",
+            s.re[3],
+            s.im[3]
+        );
+        assert!(s.re[1021].abs() < 0.05 && s.im[1021].abs() < 0.05);
+        assert!(s.re[1].abs() < 0.05 && s.im[1].abs() < 0.05);
+    }
+
+    #[test]
+    fn c2r_pack_special_bins_and_round_trips_a_real_signal() {
+        let plan = fft_plan();
+        let mut buf = Box::new(Spectrum::ZERO);
+        buf.re[0] = 3.0;
+        buf.im[0] = 7.0;
+        buf.re[CFFT_HALF] = -4.0;
+        buf.im[CFFT_HALF] = 9.0;
+        let (k, nk) = (7usize, CFFT_SIZE - 7);
+        buf.re[k] = 2.0;
+        buf.im[k] = -1.0;
+        buf.re[nk] = 5.0;
+        buf.im[nk] = 3.0;
+        let (tr, ti) = (plan.r2c_re[k], plan.r2c_im[k]);
+        let (er, ei, dr, di) = (7.0, -4.0, -3.0, 2.0);
+        let (pr, pi) = (tr * dr + ti * di, tr * di - ti * dr);
+        c2r_pack(&mut buf, &plan);
+        assert_eq!(buf.im[0], 3.0);
+        assert_eq!((buf.re[CFFT_HALF], buf.im[CFFT_HALF]), (-8.0, -18.0));
+        assert_eq!((buf.re[k], buf.im[k]), (er + pr, ei + pi));
+        assert_eq!((buf.re[nk], buf.im[nk]), (er - pr, pi - ei));
+
+        let x: Vec<f32> = (0..FFT_SIZE)
+            .map(|n| {
+                let t = 2.0 * std::f32::consts::PI * n as f32 / FFT_SIZE as f32;
+                (t * 3.0).cos() - 0.5 * (t * 50.0).sin() + 0.25 * (t * 300.0).cos()
+            })
+            .collect();
+        let mut buf = Box::new(Spectrum::ZERO);
+        for n in 0..CFFT_SIZE {
+            buf.re[n] = x[2 * n];
+            buf.im[n] = x[2 * n + 1];
+        }
+        bit_reverse_swap(&mut buf, &plan);
+        fft1024::<false, false>(&mut buf, &plan);
+        let mut spec = Box::new(Spectrum::ZERO);
+        r2c_unpack(&buf, &mut spec, &plan);
+        c2r_pack(&mut spec, &plan);
+        bit_reverse_swap(&mut spec, &plan);
+        fft1024::<true, false>(&mut spec, &plan);
+        let mut worst = 0.0f32;
+        for n in 0..CFFT_SIZE {
+            let er = (spec.re[n] * IFFT_SCALE - 2.0 * x[2 * n]).abs();
+            let ei = (spec.im[n] * IFFT_SCALE - 2.0 * x[2 * n + 1]).abs();
+            worst = worst.max(er).max(ei);
+        }
+        assert!(worst < 5e-3, "worst round-trip error {worst}");
+    }
+}
