@@ -325,3 +325,90 @@ mod tests {
         assert!(!holds_any_with(match_tail, usize::MAX - 2 * GRAIN, usize::MAX - 1));
     }
 }
+
+#[cfg(test)]
+mod hostheap_more_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[cfg(windows)]
+    #[test]
+    fn hostheap_more_span_nonzero_size_bounds_and_overflow() {
+        assert_eq!(span(0, 0x40, MEM_DECOMMIT), None);
+        assert_eq!(span(0x1000, 0x40, 0), None);
+        assert_eq!(
+            span(0x1000, 0x40, 0x1000),
+            None,
+            "MEM_COMMIT alone is not a free kind"
+        );
+        assert_eq!(span(0x1000, 0x20, MEM_DECOMMIT), Some((0x1000, 0x1020)));
+        assert_eq!(span(0x1000, 0x20, MEM_RELEASE), Some((0x1000, 0x1020)));
+        assert_eq!(
+            span(0x1000, 0x20, MEM_DECOMMIT | MEM_RELEASE),
+            Some((0x1000, 0x1020))
+        );
+        assert_eq!(span(usize::MAX - 0x0F, 0x20, MEM_DECOMMIT), None);
+        assert_eq!(span(usize::MAX, 1, MEM_DECOMMIT), None);
+        assert_eq!(span(0x1000, usize::MAX, MEM_RELEASE), None);
+        assert_eq!(
+            span(usize::MAX - 0x0F, 0x0F, MEM_DECOMMIT),
+            Some((usize::MAX - 0x0F, usize::MAX))
+        );
+    }
+
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    static HIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+    fn record(p: *const c_void) -> bool {
+        let at = p as usize;
+        SEEN.lock().unwrap().push(at);
+        at == HIT.load(Relaxed)
+    }
+
+    fn sampled(from: usize, to: usize, hit: usize) -> (bool, Vec<usize>) {
+        SEEN.lock().unwrap().clear();
+        HIT.store(hit, Relaxed);
+        let held = holds_any_with(record, from, to);
+        let seen = SEEN.lock().unwrap().clone();
+        (held, seen)
+    }
+
+    #[test]
+    fn hostheap_more_holds_any_with_samples_grain_starts_from_and_last_byte() {
+        assert_eq!(sampled(100, 100, usize::MAX), (false, vec![]));
+        assert_eq!(sampled(200, 100, usize::MAX), (false, vec![]));
+
+        assert_eq!(
+            sampled(0x100, 0x102, usize::MAX),
+            (false, vec![0x100, 0x101])
+        );
+        assert_eq!(
+            sampled(0x1_2345, 0x1_2360, usize::MAX),
+            (false, vec![0x1_2345, 0x1_235f])
+        );
+        assert_eq!(
+            sampled(0x100, 0x1_0000, usize::MAX),
+            (false, vec![0x100, 0xffff]),
+            "a page at the exclusive end is not sampled"
+        );
+        assert_eq!(
+            sampled(0x1_2345, 0x2_0010, usize::MAX),
+            (false, vec![0x1_2345, 0x2_0000, 0x2_000f])
+        );
+        assert_eq!(
+            sampled(0x100, 0x1_2000, 0x1_0000),
+            (true, vec![0x100, 0x1_0000]),
+            "stops at the first held page"
+        );
+    }
+
+    #[test]
+    fn hostheap_more_refused_counts_every_call_and_keeps_invalid_spans_safe() {
+        let before = refused_count();
+        refused(0, 0, MEM_DECOMMIT, "zero");
+        refused(0x1000, 0x20, 0, "bad kind");
+        refused(usize::MAX, 0x20, MEM_RELEASE, "overflow");
+        let after = refused_count();
+        assert!(after >= before + 3, "{before} -> {after}");
+    }
+}
