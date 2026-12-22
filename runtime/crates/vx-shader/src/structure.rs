@@ -2187,3 +2187,297 @@ mod tests {
         assert_eq!(b.nodes, c.nodes);
     }
 }
+
+#[cfg(test)]
+mod structure_more_tests {
+    use super::*;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_MOV_B32: u32 = 0x03;
+    const S_WQM_B32: u32 = 0x09;
+    const S_WQM_B64: u32 = 0x0A;
+
+    /// SOP1 `op sdst, ssrc0` (`ssrc0`: 0..105 SGPR, 128+n integer n).
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
+    }
+
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+
+    fn program(words: &[u32]) -> Program {
+        let mut all = words.to_vec();
+        all.push(S_ENDPGM);
+        let code: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, false, 64).expect("build synthetic IR")
+    }
+
+    fn value_in(p: &Program, reg: Reg) -> Value {
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .flat_map(|i| &i.writes)
+            .find(|w| w.0 == reg)
+            .map(|w| w.1)
+            .expect("register written")
+    }
+
+    #[test]
+    fn atom_values_yield_only_the_mask_dwords_they_read() {
+        let values = |atom: Atom| atom.values().collect::<Vec<_>>();
+        assert_eq!(values(Atom::Lane(Value(1))), [Value(1)]);
+        assert_eq!(values(Atom::Uniform(Value(2))), [Value(2)]);
+        assert_eq!(values(Atom::Phi(Value(3))), [Value(3)]);
+        assert_eq!(values(Atom::Quad(Value(4))), [Value(4)]);
+        assert_eq!(values(Atom::QuadLive(Value(5))), [Value(5)]);
+        assert_eq!(values(Atom::Constant(0b1011)), []);
+        assert_eq!(values(Atom::Opaque(Value(7), Value(7))), [Value(7)]);
+        assert_eq!(
+            values(Atom::Opaque(Value(7), Value(9))),
+            [Value(7), Value(9)]
+        );
+    }
+
+    #[test]
+    fn nodes_support_and_vars_read_back_what_bools_made() {
+        let mut b = Bools::new();
+        let (ax, ay, az) = (
+            Atom::Lane(Value(1)),
+            Atom::Uniform(Value(2)),
+            Atom::Constant(3),
+        );
+        let x = b.atom(ax, 4);
+        let y = b.atom(ay, 5);
+        let z = b.atom(az, 6);
+        assert_eq!(x, b.atom(ax, 99));
+        assert_eq!((b.atoms.len(), b.born.first().copied()), (3, Some(4)));
+
+        assert_eq!(b.node(Bool::FALSE), None);
+        assert_eq!(b.node(Bool::TRUE), None);
+        assert_eq!(b.node(x), Some((ax, Bool::FALSE, Bool::TRUE)));
+        let nx = b.not(x);
+        assert_eq!(b.node(nx), Some((ax, Bool::TRUE, Bool::FALSE)));
+        assert_eq!(b.node(z), Some((az, Bool::FALSE, Bool::TRUE)));
+        assert_eq!(b.support(x), [ax]);
+        assert_eq!(b.support(Bool::TRUE), []);
+        assert_eq!(b.var(ax), Some(x));
+        assert_eq!(b.var(az), Some(z));
+        assert_eq!(b.var(Atom::Lane(Value(77))), None);
+
+        let xy = b.and(x, y);
+        let node = b.node(xy);
+        assert_eq!(node, Some((ax, Bool::FALSE, y)));
+        assert_eq!(b.support(xy), [ax, ay]);
+        let o = b.or(x, y);
+        assert_eq!(b.node(o), Some((ax, y, Bool::TRUE)));
+        let ny = b.not(y);
+        let xr = b.xor(x, y);
+        assert_eq!(b.node(xr), Some((ax, y, ny)));
+        let xt = b.xor(x, Bool::TRUE);
+        assert_eq!(xt, b.not(x));
+    }
+
+    #[test]
+    fn meet_finds_contradictions_and_remembers_them_in_the_seen_set() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Lane(Value(1)), 0);
+        let y = b.atom(Atom::Lane(Value(2)), 1);
+        let nx = b.not(x);
+        let and = b.and(x, y);
+        let not_y = b.not(y);
+        assert!(b.meet(&[]));
+        assert!(b.meet(&[(Bool::TRUE, true), (x, true)]));
+        assert!(!b.meet(&[(Bool::FALSE, true)]));
+        assert!(!b.meet(&[(Bool::TRUE, false), (x, true)]));
+        assert!(!b.meet(&[(x, true), (x, false)]));
+        assert!(!b.meet(&[(x, true), (nx, true)]));
+        assert!(!b.meet(&[(and, true), (nx, true)]));
+        assert!(b.meet(&[(x, true), (not_y, true)]));
+
+        let mut seen = Meets::default();
+        let conditions = [(and, true), (nx, true)];
+        assert!(!b.meet_seen(&conditions, &mut seen));
+        let recorded = seen.none.len();
+        assert!(recorded > 0);
+        assert!(!b.meet_seen(&conditions, &mut seen));
+        assert_eq!(seen.none.len(), recorded);
+    }
+
+    #[test]
+    fn compose_restricts_a_variable_to_a_function_and_forget_quantifies_atoms() {
+        let mut b = Bools::new();
+        let (ax, ay, az) = (
+            Atom::Lane(Value(1)),
+            Atom::Lane(Value(2)),
+            Atom::Lane(Value(3)),
+        );
+        let (x, y, z) = (b.atom(ax, 0), b.atom(ay, 1), b.atom(az, 2));
+        let f = b.or(x, y);
+        let c1 = b.compose(f, x, Bool::FALSE);
+        assert_eq!(c1, y);
+        let c2 = b.compose(f, x, Bool::TRUE);
+        assert_eq!(c2, Bool::TRUE);
+        let c3 = b.compose(f, x, z);
+        let or_zy = b.or(z, y);
+        assert_eq!(c3, or_zy);
+        let c4 = b.compose(f, y, z);
+        let or_xz = b.or(x, z);
+        assert_eq!(c4, or_xz);
+        let c5 = b.compose(f, Bool::FALSE, x);
+        assert_eq!(c5, f);
+
+        let yz = b.and(y, z);
+        let g = b.and(x, yz);
+        let q0 = b.forget_where(g, &|born| born == 0);
+        let want0 = b.and(y, z);
+        assert_eq!(q0, want0);
+        let q1 = b.forget_where(g, &|born| born == 1);
+        let want1 = b.and(x, z);
+        assert_eq!(q1, want1);
+        let q2 = b.forget_where(g, &|born| born >= 2);
+        let want2 = b.and(x, y);
+        assert_eq!(q2, want2);
+        let qa = b.forget_where(g, &|_| true);
+        assert_eq!(qa, Bool::TRUE);
+        let qn = b.forget_where(g, &|_| false);
+        assert_eq!(qn, g);
+    }
+
+    #[test]
+    fn a_reordered_table_puts_the_latest_atom_at_the_root_and_imports_back() {
+        let mut b = Bools::new();
+        let (ax, ay) = (Atom::Lane(Value(1)), Atom::Lane(Value(2)));
+        let (x, y) = (b.atom(ax, 0), b.atom(ay, 1));
+        let f = b.and(x, y);
+        assert_eq!(b.node(f), Some((ax, Bool::FALSE, y)));
+
+        let mut r = Reordered::new(&b);
+        let imported_f = r.import(&b, f).expect("imported");
+        let imported_x = r.import(&b, x).expect("imported");
+        let imported_y = r.import(&b, y).expect("imported");
+        let imported_true = r.import(&b, Bool::TRUE).expect("imported");
+        assert_eq!(imported_true, Bool::TRUE);
+        assert_eq!(r.node(Bool::FALSE), None);
+        assert_eq!(r.node(imported_x), Some((ax, Bool::FALSE, Bool::TRUE)));
+        assert_eq!(r.node(imported_y), Some((ay, Bool::FALSE, Bool::TRUE)));
+        assert_eq!(r.node(imported_f), Some((ay, Bool::FALSE, imported_x)));
+
+        let mut back = b.same_nodes();
+        let again = back.import(&r.b, imported_f, &mut Map::default());
+        assert_eq!(again, f);
+        assert_eq!(back.support(again), [ax, ay]);
+    }
+
+    #[test]
+    fn mask_bits_looks_each_mask_up_by_its_dwords() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Phi(Value(1)), 0);
+        let y = b.atom(Atom::Phi(Value(2)), 1);
+        let mut masks = HashMap::default();
+        masks.insert(Value(1), x);
+        let mut paired_masks = Map::default();
+        paired_masks.insert((Value(1), Value(2)), y);
+        let s = Structured {
+            bools: b,
+            exits: Vec::new(),
+            guards: Vec::new(),
+            reach: Vec::new(),
+            masks,
+            paired_masks,
+            highs: HashMap::default(),
+            active: HashSet::default(),
+            phi_masks: HashMap::default(),
+            wide: HashSet::default(),
+            wave_any: Vec::new(),
+            scc_some: HashMap::default(),
+            left: HashMap::default(),
+            revived: HashSet::default(),
+            leaks: HashSet::default(),
+        };
+        assert_eq!(s.mask_bits(Value(1), None), Some(x));
+        assert_eq!(s.mask_bits(Value(1), Some(Value(2))), Some(y));
+        assert_eq!(s.mask_bits(Value(1), Some(Value(3))), None);
+        assert_eq!(s.mask_bits(Value(2), Some(Value(1))), None);
+        assert_eq!(s.mask_bits(Value(9), None), None);
+    }
+
+    #[test]
+    fn live_quad_sources_collects_every_s_wqm_scalar_source_once() {
+        let words = [
+            sop1(S_MOV_B32, 0, 128), // s0 = 0
+            sop1(S_MOV_B32, 1, 128), // s1 = 0
+            sop1(S_WQM_B32, 2, 0),   // s2 = wqm(s0)
+            sop1(S_WQM_B64, 4, 0),   // s[4:5] = wqm(s[0:1])
+            sop1(S_MOV_B32, 6, 2),   // s6 = s2 (not a wqm read)
+        ];
+        let p = program(&words);
+        let names: Vec<_> = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .map(|i| i.name())
+            .collect();
+        assert_eq!(names[2], "s_wqm_b32");
+        assert_eq!(names[3], "s_wqm_b64");
+        let sources = live_quad_sources(&p);
+        let s0 = value_in(&p, Reg::S(0));
+        let s1 = value_in(&p, Reg::S(1));
+        let s2 = value_in(&p, Reg::S(2));
+        let b64_reads: Vec<_> = p.blocks[0].insts[3]
+            .reads
+            .iter()
+            .filter(|r| matches!(r.0, Reg::S(_)))
+            .map(|r| r.1)
+            .collect();
+        let b32_reads: Vec<_> = p.blocks[0].insts[2]
+            .reads
+            .iter()
+            .filter(|r| matches!(r.0, Reg::S(_)))
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(b32_reads, [s0]);
+        assert!(b64_reads.contains(&s0));
+        let mut want = HashSet::default();
+        want.extend(b32_reads.iter().copied());
+        want.extend(b64_reads.iter().copied());
+        assert_eq!(sources, want);
+        assert!(
+            !sources.contains(&s2),
+            "the wqm result is written, not a source"
+        );
+        let non_wqm: Vec<_> = p.blocks[0].insts[4]
+            .reads
+            .iter()
+            .filter(|r| matches!(r.0, Reg::S(_)))
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(
+            non_wqm,
+            [s2],
+            "s_mov reads the wqm result but must not add it"
+        );
+        assert!(!sources.contains(&s1) == !b64_reads.contains(&s1));
+    }
+
+    #[test]
+    fn structure_of_a_straight_program_has_no_guards_and_ends_cleanly() {
+        let words = [sop1(S_MOV_B32, 0, 128), vop1(0x01, 1, 0)];
+        let p = program(&words);
+        let s = structure(&p).expect("straight program structures");
+        assert_eq!(s.exits, [LaneExit::End]);
+        assert_eq!(s.guards.len(), 1);
+        assert_eq!(s.guards[0].len(), p.blocks[0].insts.len());
+        assert!(s.guards[0].iter().all(Option::is_none));
+        assert_eq!(s.reach, [Bool::TRUE]);
+        assert_eq!(s.masks.len(), 1);
+        assert_eq!(s.active.len(), 1);
+        assert!(s.masks.keys().all(|v| s.active.contains(v)));
+        assert_eq!(s.masks.values().next(), Some(&Bool::TRUE));
+        assert!(s.highs.is_empty() && s.phi_masks.is_empty() && s.scc_some.is_empty());
+        assert!(
+            s.wide.is_empty() && s.left.is_empty() && s.revived.is_empty() && s.leaks.is_empty()
+        );
+        assert_eq!(s.wave_any, [None]);
+    }
+}
