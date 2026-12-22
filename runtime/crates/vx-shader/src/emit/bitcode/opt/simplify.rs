@@ -2861,3 +2861,258 @@ mod tests {
         assert_eq!(t.m.discards_outside(abort), 1);
     }
 }
+
+#[cfg(test)]
+mod simplify_extra_tests {
+    use super::*;
+
+    fn kit() -> (Module, usize, V, V) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let (k93, k0, k1) = (m.i32(93), m.i32(0), m.i32(1));
+        let x = m.call(b, tid, vec![k93, k0]);
+        let y = m.call(b, tid, vec![k93, k1]);
+        (m, b, x, y)
+    }
+
+    #[test]
+    fn guard_set_caps_dedupes_and_demand_record_keeps_the_first() {
+        let (m, _, x, y) = kit();
+        let v = |i: u32| V::Inst(i);
+
+        let empty = GuardSet::empty();
+        assert!(empty.slice().is_empty());
+        let one = GuardSet::single(x, true);
+        assert_eq!(one.slice(), &[(x, true)]);
+        let dup = one.with(x, true);
+        assert_eq!(dup.slice(), &[(x, true)]);
+        let two = dup.with(x, false);
+        assert_eq!(two.slice(), &[(x, true), (x, false)]);
+        let mut full = two.with(y, true).with(v(7), false);
+        assert_eq!(full.slice().len(), 4);
+        full.push(v(9), true);
+        assert_eq!(full.len as usize, 4);
+        assert_eq!(full.slice()[3], (v(9), true), "the last slot is replaced");
+
+        let mut demands = vec![Demand::Unused; 4];
+        Demand::Always.record(&mut demands, v(1));
+        Demand::When(full).record(&mut demands, v(1));
+        assert!(demands[1] == Demand::Always, "the first record wins");
+        Demand::record(Demand::When(one), &mut demands, v(2));
+        Demand::record(Demand::When(one), &mut demands, v(2));
+        assert!(demands[2] == Demand::When(one), "the same demand repeats");
+        Demand::When(two).record(&mut demands, v(2));
+        assert!(
+            demands[2] == Demand::Always,
+            "another demand merges to Always"
+        );
+        Demand::When(one).record(&mut demands, V::Const(0));
+        assert!(demands[3] == Demand::Unused, "constants are not recorded");
+        let _ = m;
+    }
+
+    #[test]
+    fn guard_implies_follows_and_or_xor_select_and_negated_targets() {
+        let (mut m, b, x, y) = kit();
+        let k0 = m.i32(0);
+        let i1 = m.int(1);
+        let c0 = m.int_const(i1, 0);
+        let c1 = m.int_const(i1, 1);
+        let p = m.cmp(b, pred::NE, x, k0);
+        let q = m.cmp(b, pred::NE, y, k0);
+
+        assert_eq!(m.guard_implies(p, true, p, 4), Some(true));
+        assert_eq!(
+            m.guard_implies(p, false, p, 4),
+            Some(false),
+            "even at depth 0"
+        );
+        assert_eq!(m.guard_implies(p, true, q, 0), None);
+        assert_eq!(m.guard_implies(p, true, q, 4), None);
+
+        let and_pq = m.bin(b, Bin::And, p, q);
+        assert_eq!(m.guard_implies(and_pq, true, p, 4), Some(true));
+        assert_eq!(m.guard_implies(and_pq, true, q, 4), Some(true));
+        assert_eq!(
+            m.guard_implies(and_pq, false, p, 4),
+            None,
+            "false does not split and"
+        );
+        let or_pq = m.bin(b, Bin::Or, p, q);
+        assert_eq!(m.guard_implies(or_pq, false, p, 4), Some(false));
+        assert_eq!(m.guard_implies(or_pq, false, q, 4), Some(false));
+        assert_eq!(
+            m.guard_implies(or_pq, true, p, 4),
+            None,
+            "true does not split or"
+        );
+
+        let not_p = m.bin(b, Bin::Xor, p, c1);
+        assert_eq!(m.guard_implies(not_p, true, p, 4), Some(false));
+        assert_eq!(m.guard_implies(not_p, false, p, 4), Some(true));
+        assert_eq!(
+            m.guard_implies(p, true, not_p, 4),
+            Some(false),
+            "negated target"
+        );
+        assert_eq!(
+            m.guard_implies(p, false, not_p, 4),
+            Some(true),
+            "negated target"
+        );
+        let not_q = m.bin(b, Bin::Xor, q, c1);
+        assert_eq!(m.guard_implies(p, true, not_q, 4), None);
+
+        let sel_p_01 = m.select(b, p, c1, c0);
+        assert_eq!(m.guard_implies(sel_p_01, true, p, 4), Some(true));
+        assert_eq!(m.guard_implies(sel_p_01, false, p, 4), Some(false));
+        let sel_p_10 = m.select(b, p, c0, c1);
+        assert_eq!(m.guard_implies(sel_p_10, true, p, 4), Some(false));
+        assert_eq!(m.guard_implies(sel_p_10, false, p, 4), Some(true));
+    }
+
+    #[test]
+    fn guards_imply_reads_each_guard_and_splits_and_or_targets() {
+        let (mut m, b, x, y) = kit();
+        let k0 = m.i32(0);
+        let i1 = m.int(1);
+        let c1 = m.int_const(i1, 1);
+        let p = m.cmp(b, pred::NE, x, k0);
+        let q = m.cmp(b, pred::NE, y, k0);
+
+        let gs_p = GuardSet::single(p, true);
+        assert_eq!(m.guards_imply(&gs_p, p, 4), Some(true));
+        assert_eq!(m.guards_imply(&GuardSet::empty(), p, 4), None);
+        let and_pq = m.bin(b, Bin::And, p, q);
+        assert_eq!(m.guards_imply(&gs_p, and_pq, 4), None, "q is not known");
+        let both = gs_p.with(q, true);
+        assert_eq!(m.guards_imply(&both, and_pq, 4), Some(true));
+        let no_and = GuardSet::single(p, false).with(q, false);
+        assert_eq!(m.guards_imply(&no_and, and_pq, 4), Some(false));
+        let or_pq = m.bin(b, Bin::Or, p, q);
+        assert_eq!(m.guards_imply(&gs_p, or_pq, 4), Some(true));
+        assert_eq!(m.guards_imply(&both, or_pq, 4), Some(true));
+        let neither = GuardSet::single(q, false);
+        assert_eq!(m.guards_imply(&neither, or_pq, 4), None);
+        let no_or = GuardSet::single(p, false).with(q, false);
+        assert_eq!(m.guards_imply(&no_or, or_pq, 4), Some(false));
+        let one_true = GuardSet::single(p, true).with(q, false);
+        assert_eq!(m.guards_imply(&one_true, or_pq, 4), Some(true));
+
+        let not_p = m.bin(b, Bin::Xor, p, c1);
+        let not_p_or_q = m.bin(b, Bin::Or, not_p, q);
+        let gs = GuardSet::single(q, false).with(p, true);
+        assert_eq!(
+            m.guards_imply(&gs, not_p_or_q, 4),
+            Some(false),
+            "not_p is false and q is false"
+        );
+    }
+
+    #[test]
+    fn collect_conjuncts_flattens_under_negation_and_respects_capacity() {
+        let (mut m, b, x, y) = kit();
+        let k0 = m.i32(0);
+        let i1 = m.int(1);
+        let c1 = m.int_const(i1, 1);
+        let p = m.cmp(b, pred::NE, x, k0);
+        let q = m.cmp(b, pred::NE, y, k0);
+
+        let or_pq = m.bin(b, Bin::Or, p, q);
+        let xored = m.bin(b, Bin::Xor, or_pq, c1);
+        let mut out = [(V::Inst(0), false); 16];
+        let mut len = 0;
+        m.collect_conjuncts(xored, true, &mut out, &mut len, 4);
+        assert_eq!(len, 4);
+        assert_eq!(
+            &out[..len],
+            &[(xored, true), (or_pq, false), (p, false), (q, false)]
+        );
+
+        let and_pq = m.bin(b, Bin::And, p, q);
+        let mut out2 = [(V::Inst(0), false); 16];
+        let mut len2 = 0;
+        m.collect_conjuncts(and_pq, true, &mut out2, &mut len2, 4);
+        assert_eq!(&out2[..len2], &[(and_pq, true), (p, true), (q, true)]);
+        m.collect_conjuncts(p, true, &mut out2, &mut len2, 4);
+        assert_eq!(len2, 3, "a repeated conjunct is recorded once");
+        m.collect_conjuncts(and_pq, true, &mut out2, &mut len2, 0);
+        assert_eq!(len2, 3, "a filled table stops at its capacity");
+    }
+
+    #[test]
+    fn propagates_demand_and_unary_arg_check_names_and_opcodes() {
+        let (mut m, b, x, y) = kit();
+        let i32t = m.int(32);
+        let bsig = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bsig);
+        let bfn = m.function("dx.op.binary.i32", bsig, Some(Attr::ReadNone), false);
+        let usig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(usig);
+        let ufn = m.function("dx.op.unary.f32", usig, Some(Attr::ReadNone), false);
+        let other = m.function("other", usig, Some(Attr::ReadNone), false);
+        let k6 = m.i32(6);
+        let k29 = m.i32(29);
+        let k30 = m.i32(30);
+        let k5 = m.i32(5);
+        let add = m.bin(b, Bin::Add, x, y);
+        let cmp = m.cmp(b, pred::NE, x, y);
+        let u6 = m.call(b, ufn, vec![k6, x]);
+        let u29 = m.call(b, ufn, vec![k29, x]);
+        let u30 = m.call(b, ufn, vec![k30, x]);
+        let u5 = m.call(b, ufn, vec![k5, x]);
+        let call_other = m.call(b, other, vec![k6, x]);
+        let call_bin = m.call(b, bfn, vec![k6, x, y]);
+        let udyn = m.call(b, ufn, vec![x, x]);
+        let sel = m.select(b, cmp, x, y);
+
+        assert!(m.propagates_demand(&m.insts[inst_i(add) as usize].op));
+        assert!(m.propagates_demand(&m.insts[inst_i(cmp) as usize].op));
+        assert!(!m.propagates_demand(&m.insts[inst_i(sel) as usize].op));
+        assert!(m.propagates_demand(&m.insts[inst_i(u6) as usize].op));
+        assert!(m.propagates_demand(&m.insts[inst_i(u29) as usize].op));
+        assert!(!m.propagates_demand(&m.insts[inst_i(u30) as usize].op));
+        assert!(!m.propagates_demand(&m.insts[inst_i(u5) as usize].op));
+        assert!(!m.propagates_demand(&m.insts[inst_i(call_other) as usize].op));
+        assert!(m.propagates_demand(&m.insts[inst_i(call_bin) as usize].op));
+        assert!(!m.propagates_demand(&m.insts[inst_i(udyn) as usize].op));
+
+        assert_eq!(m.unary_arg(u6, "dx.op.unary.f32", 6), Some(x));
+        assert_eq!(m.unary_arg(u29, "dx.op.unary.f32", 29), Some(x));
+        assert_eq!(m.unary_arg(u29, "dx.op.unary.f32", 6), None);
+        assert_eq!(m.unary_arg(u6, "dx.op.unary.f32", 5), None);
+        assert_eq!(m.unary_arg(u6, "dx.op.unary.i32", 6), None);
+        assert_eq!(
+            m.unary_arg(call_bin, "dx.op.binary.i32", 6),
+            None,
+            "three args"
+        );
+        assert_eq!(m.unary_arg(x, "dx.op.unary.f32", 6), None);
+    }
+
+    fn inst_i(v: V) -> u32 {
+        match v {
+            V::Inst(i) => i,
+            _ => panic!("not an instruction"),
+        }
+    }
+
+    #[test]
+    fn exec_cleanup_value_reads_off_words_and_anything_else_is_on() {
+        assert!(exec_cleanup_value(None));
+        for off in ["0", "off", "OFF", " false ", "False", "no", "NO", "\tNo "] {
+            assert!(!exec_cleanup_value(Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", "", "tru", "nope", "disable"] {
+            assert!(exec_cleanup_value(Some(on)), "{on:?}");
+        }
+    }
+}
