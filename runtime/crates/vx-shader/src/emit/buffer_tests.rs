@@ -454,9 +454,9 @@ pub(super) mod gpu {
         assert!(!names(&listing(true, false)), "a table's word: not pinned");
     }
 
-    /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
-    pub(in crate::emit) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Share the device lock with the other shader tests. Two independent
+    // locks still let WARP devices run concurrently and crash the process.
+    pub(in crate::emit) use super::super::host::GPU_TEST_LOCK as ONE_AT_A_TIME;
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
@@ -2127,6 +2127,7 @@ pub(super) mod gpu {
         let raw_loads = ops.iter().filter(|o| o.as_str() == "rawBufferLoad.f32").count();
         assert!(raw_loads >= 6, "expected scalarized rawBufferLoad.f32 on shifted ResourceHeap: {ops:?}");
 
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(host) = Host::new() else {
             return;
         };
