@@ -526,3 +526,228 @@ mod tests {
         assert!(result.is_ok(), "spurious rejection: {result:?}");
     }
 }
+
+#[cfg(test)]
+mod relocate_more_tests {
+    use super::*;
+
+    const PE: usize = 0x80;
+    const OPT: usize = PE + 24;
+    const SECTION: usize = OPT + 112;
+    const CODE: u32 = 0x6000_0020;
+
+    fn base_image(len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        b[0] = b'M';
+        b[1] = b'Z';
+        b[0x3C..0x40].copy_from_slice(&(PE as u32).to_le_bytes());
+        b[PE..PE + 4].copy_from_slice(b"PE\0\0");
+        b[PE + 4..PE + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        b[PE + 20..PE + 22].copy_from_slice(&112u16.to_le_bytes());
+        b[OPT..OPT + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        b
+    }
+
+    fn sections(mut b: Vec<u8>, secs: &[(u32, u32, u32)]) -> Vec<u8> {
+        b[PE + 6..PE + 8].copy_from_slice(&(secs.len() as u16).to_le_bytes());
+        for (i, &(rva, vsize, chars)) in secs.iter().enumerate() {
+            let at = SECTION + 40 * i;
+            b[at + 8..at + 12].copy_from_slice(&vsize.to_le_bytes());
+            b[at + 12..at + 16].copy_from_slice(&rva.to_le_bytes());
+            b[at + 36..at + 40].copy_from_slice(&chars.to_le_bytes());
+        }
+        b
+    }
+
+    fn directory(b: &mut [u8], i: usize, rva: u32, size: u32) {
+        let at = OPT + 112 + 8 * i;
+        b[at..at + 4].copy_from_slice(&rva.to_le_bytes());
+        b[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn function(b: &mut [u8], at: usize, begin: u32, end: u32) {
+        b[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+        b[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
+    }
+
+    #[test]
+    fn relocate_more_holder_finds_only_inside_sorted_ranges() {
+        let ranges = [(0x1000, 0x100, 7), (0x1200, 0x50, 3)];
+        assert_eq!(holder(&ranges, 0x0fff), None);
+        assert_eq!(holder(&ranges, 0x1000), Some(7));
+        assert_eq!(holder(&ranges, 0x10ff), Some(7));
+        assert_eq!(holder(&ranges, 0x1100), None);
+        assert_eq!(holder(&ranges, 0x11ff), None);
+        assert_eq!(holder(&ranges, 0x1200), Some(3));
+        assert_eq!(holder(&ranges, 0x124f), Some(3));
+        assert_eq!(holder(&ranges, 0x1250), None);
+        assert_eq!(holder(&[], 0x1000), None);
+        assert_eq!(holder(&[(0x1000, 0, 9)], 0x1000), None);
+    }
+
+    #[test]
+    fn relocate_more_layout_reads_executable_sections_functions_and_dir64_pointers() {
+        let mut b = sections(
+            base_image(0x4000),
+            &[(0x1000, 0x100, CODE), (0x2000, 0x80, 0x4000_0040)],
+        );
+        directory(&mut b, 3, 0x3000, 4 * 12);
+        function(&mut b, 0x3000, 0x1000, 0x1040);
+        function(&mut b, 0x300c, 0x1080, 0x1080);
+        function(&mut b, 0x3018, 0x1020, 0x1030);
+        function(&mut b, 0x3024, 0x1040, 0x1020);
+        directory(&mut b, 5, 0x3100, 24);
+        b[0x3100..0x3104].copy_from_slice(&0x2000u32.to_le_bytes());
+        b[0x3104..0x3108].copy_from_slice(&16u32.to_le_bytes());
+        for (i, entry) in [0xA020u16, 0x3020, 0xA040, 0].into_iter().enumerate() {
+            let at = 0x3108 + 2 * i;
+            b[at..at + 2].copy_from_slice(&entry.to_le_bytes());
+        }
+        b[0x3110..0x3114].copy_from_slice(&0x5000u32.to_le_bytes());
+        b[0x3114..0x3118].copy_from_slice(&4u32.to_le_bytes());
+        let base = b.as_ptr() as usize;
+        // SAFETY: the buffer holds the crafted PE32+ image and all reads stay inside it.
+        let layout = unsafe { layout(base) }.expect("headers");
+        assert_eq!(layout.code, vec![0x1000..0x1100]);
+        assert_eq!(layout.functions, vec![(0x1000, 0x1040), (0x1020, 0x1030)]);
+        assert_eq!(layout.pointers, vec![0x2020, 0x2040]);
+    }
+
+    #[test]
+    fn relocate_more_decode_skips_padding_and_walks_sequential_instructions() {
+        let mut b = base_image(0x200);
+        b[0x100..0x106].copy_from_slice(&[0xCC, 0xCC, 0x90, 0xC3, 0xCC, 0x90]);
+        let base = b.as_ptr() as usize;
+        let mut seen = Vec::new();
+        // SAFETY: the slice is inside the mapped buffer and decodes only `[0x100, 0x106)`.
+        unsafe {
+            decode(base, 0x100, 0x106, |ins, _| {
+                seen.push((ins.ip() - base as u64) as u32)
+            });
+        }
+        assert_eq!(
+            seen,
+            vec![0x102, 0x103, 0x104, 0x105],
+            "only leading padding is skipped; an inline 0xCC is an int3 instruction"
+        );
+    }
+
+    #[test]
+    fn relocate_more_function_ends_prefers_the_table_then_a_leaf_ret() {
+        let mut b = sections(base_image(0x4000), &[(0x1000, 0x100, CODE)]);
+        directory(&mut b, 3, 0x3000, 2 * 12);
+        function(&mut b, 0x3000, 0x1000, 0x1020);
+        function(&mut b, 0x300c, 0x1080, 0x1090);
+        b[0x1020] = 0x90;
+        b[0x1021] = 0xC3;
+        b[0x1040] = 0xC3;
+        let base = b.as_ptr() as usize;
+        let starts = [0x1000, 0x1010, 0x1020, 0x1040, 0x1080, 0x10A0];
+        // SAFETY: the starts lie in the crafted image; the leaf scan stays inside the buffer.
+        let ends = unsafe { function_ends(base, &starts) };
+        assert_eq!(
+            ends,
+            vec![
+                Some(0x1020),
+                None,
+                Some(0x1022),
+                Some(0x1041),
+                Some(0x1090),
+                None
+            ]
+        );
+        // SAFETY: not an image; the header check rejects it.
+        assert_eq!(
+            unsafe { function_ends(base + 0x4000 - 2, &[0]) },
+            vec![None]
+        );
+    }
+
+    fn reference_image() -> Vec<u8> {
+        let mut b = sections(base_image(0x4000), &[(0x1000, 0x100, CODE)]);
+        directory(&mut b, 3, 0x3000, 12);
+        function(&mut b, 0x3000, 0x1010, 0x1017);
+        // mov rax, [rip + 0xfe9]: next ip 0x1017 -> target 0x2000; displacement at 0x1013.
+        b[0x1010..0x1017].copy_from_slice(&[0x48, 0x8B, 0x05, 0xE9, 0x0F, 0x00, 0x00]);
+        b
+    }
+
+    fn moved(sites: u32, extra: &'static [u32], fields: &'static [(u32, i32)]) -> Moved {
+        Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites,
+            extra,
+            fields,
+        }
+    }
+
+    #[test]
+    fn relocate_more_search_finds_the_rip_relative_displacement_site() {
+        let b = reference_image();
+        let base = b.as_ptr() as usize;
+        let m = moved(1, &[], &[]);
+        // SAFETY: the buffer holds the crafted image and every read stays inside it.
+        let (sites, lowest, highest, code) = unsafe { search(base, &[m]) }.expect("site");
+        assert_eq!((lowest, highest), (0x2000, 0x2100));
+        assert_eq!(code, vec![0x1000..0x1100]);
+        assert_eq!(sites.len(), 1);
+        assert_eq!((sites[0].field, sites[0].range), (0x1013, 0));
+
+        // Empty moved list: no sites, code sections returned.
+        let (empty, low, high, code) = unsafe { search(base, &[]) }.expect("empty");
+        assert!(empty.is_empty());
+        assert_eq!((low, high), (0, 0));
+        assert_eq!(code, vec![0x1000..0x1100]);
+
+        // Wrong reference count is rejected with both counts.
+        let r = unsafe { search(base, &[moved(0, &[], &[])]) };
+        assert!(matches!(r, Err(MoveError::Sites(0, 0x2000, 1, 0))), "{r:?}");
+    }
+
+    #[test]
+    fn relocate_more_search_checks_fields_and_extra_instructions() {
+        const MATCH: &[(u32, i32)] = &[(0x1013, 0xFE9)];
+        const WRONG: &[(u32, i32)] = &[(0x1013, 0)];
+        const BAD_EXTRA: &[u32] = &[0x1000];
+        const GOOD_EXTRA: &[u32] = &[0x1010];
+        let b = reference_image();
+        let base = b.as_ptr() as usize;
+        // SAFETY: crafted image; all reads inside it.
+        let (sites, ..) = unsafe { search(base, &[moved(1, &[], MATCH)]) }.expect("fields");
+        assert_eq!(sites.len(), 2);
+        assert_eq!((sites[1].field, sites[1].range), (0x1013, 0));
+
+        let r = unsafe { search(base, &[moved(1, &[], WRONG)]) };
+        assert!(matches!(r, Err(MoveError::Extra(0x1013, 0))), "{r:?}");
+        let r = unsafe { search(base, &[moved(1, BAD_EXTRA, &[])]) };
+        assert!(matches!(r, Err(MoveError::Extra(0x1000, 0))), "{r:?}");
+        let (sites, ..) = unsafe { search(base, &[moved(1, GOOD_EXTRA, &[])]) }.expect("extra");
+        assert_eq!(sites.len(), 2);
+        assert_eq!((sites[1].field, sites[1].range), (0x1013, 0));
+    }
+
+    #[test]
+    fn relocate_more_search_rejects_image_relative_operands_and_absolute_pointers() {
+        let mut b = reference_image();
+        // mov rax, [rax + 0x2000]: displacement reaches the range from the image base.
+        b[0x1010..0x1017].copy_from_slice(&[0x48, 0x8B, 0x80, 0x00, 0x20, 0x00, 0x00]);
+        let base = b.as_ptr() as usize;
+        let r = unsafe { search(base, &[moved(0, &[], &[])]) };
+        assert!(
+            matches!(r, Err(MoveError::ImageRelative(0x1010, 0))),
+            "{r:?}"
+        );
+
+        let mut b = reference_image();
+        directory(&mut b, 5, 0x3100, 16);
+        b[0x3100..0x3104].copy_from_slice(&0x2000u32.to_le_bytes());
+        b[0x3104..0x3108].copy_from_slice(&16u32.to_le_bytes());
+        b[0x3108..0x310A].copy_from_slice(&0xA000u16.to_le_bytes());
+        let base = b.as_ptr() as usize;
+        b[0x2000..0x2008].copy_from_slice(&((base + 0x2000) as u64).to_le_bytes());
+        let r = unsafe { search(base, &[moved(1, &[], &[])]) };
+        assert!(matches!(r, Err(MoveError::Pointer(0x2000, 0))), "{r:?}");
+    }
+}
