@@ -174,3 +174,80 @@ pub(super) fn root_dwords(l: &Lowered) -> u32 {
 pub(super) fn direct_budget(stage: HwStage) -> u32 {
     if stage == HwStage::Cs { 56 } else { 30 }
 }
+
+#[cfg(test)]
+mod direct_more_tests {
+    use super::*;
+    use crate::emit::DirectConstant;
+
+    const BASE: u8 = super::super::super::shader::SLOT_DIRECT_BASE;
+
+    #[test]
+    fn direct_more_of_assigns_slots_in_candidate_order_and_keeps_their_fields() {
+        let empty = Direct::of(&[]);
+        assert!(empty.places.is_empty());
+        assert!(empty.clash.take().is_none());
+
+        let candidates = [
+            ((1, 7), 64, 3),
+            ((5, 0), 65_536, 2),
+            ((u8::MAX, u32::MAX), 4, 1),
+        ];
+        let direct = Direct::of(&candidates);
+        assert_eq!(direct.places.len(), 3);
+        assert_eq!(
+            direct.places[&(1, 7)],
+            DirectConstant {
+                root_slot: BASE,
+                table_param: 1,
+                entry: 7,
+                end: 64
+            }
+        );
+        assert_eq!(
+            direct.places[&(5, 0)],
+            DirectConstant {
+                root_slot: BASE + 1,
+                table_param: 5,
+                entry: 0,
+                end: 65_536
+            }
+        );
+        assert_eq!(
+            direct.places[&(u8::MAX, u32::MAX)],
+            DirectConstant {
+                root_slot: BASE + 2,
+                table_param: u8::MAX,
+                entry: u32::MAX,
+                end: 4
+            }
+        );
+        assert!(!direct.places.contains_key(&(2, 0)));
+
+        assert!(direct.clash.take().is_none());
+
+        let direct = Direct::of(&[((9, 1), 8, 1)]);
+        assert_eq!(direct.places[&(9, 1)].root_slot, BASE);
+        assert_eq!(direct.places[&(9, 1)].end, 8);
+    }
+
+    #[test]
+    fn direct_more_budget_is_the_compute_share_and_every_other_stage_is_thirty() {
+        assert_eq!(direct_budget(HwStage::Cs), 56);
+        for stage in [
+            HwStage::Ls,
+            HwStage::Hs,
+            HwStage::Es,
+            HwStage::Gs,
+            HwStage::Vs,
+            HwStage::Ps,
+            HwStage::Ms,
+        ] {
+            assert_eq!(direct_budget(stage), 30, "{stage:?}");
+        }
+        assert_eq!(FORCED_DIRECT.with(|f| f.get()), None);
+        FORCED_DIRECT.with(|f| f.set(Some(((2, 3), 16, 4))));
+        assert_eq!(FORCED_DIRECT.with(|f| f.take()), Some(((2, 3), 16, 4)));
+        assert_eq!(FORCED_DIRECT.with(|f| f.get()), None);
+    }
+}
