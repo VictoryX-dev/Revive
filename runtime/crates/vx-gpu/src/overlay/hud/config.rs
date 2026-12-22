@@ -1161,4 +1161,558 @@ mod tests {
             (0, 964)
         );
     }
+
+    #[test]
+    fn theme_aliases_and_names() {
+        for (text, want) in [
+            ("red", Theme::Revive),
+            ("black", Theme::Revive),
+            ("default", Theme::Revive),
+            ("victory", Theme::Revive),
+            ("victoryx", Theme::Revive),
+            (" ReViVe ", Theme::Revive),
+            ("mono", Theme::Graphite),
+            ("grey", Theme::Graphite),
+            ("gray", Theme::Graphite),
+            ("high-contrast", Theme::Contrast),
+            ("high_contrast", Theme::Contrast),
+            ("hc", Theme::Contrast),
+            ("transparent", Theme::Text),
+            ("text-only", Theme::Text),
+            ("none", Theme::Text),
+            ("wine", Theme::Wine),
+            (" WINE ", Theme::Wine),
+            ("brown", Theme::Brown),
+        ] {
+            assert_eq!(Theme::parse(text), Some(want), "{text:?}");
+        }
+        assert_eq!(Theme::parse("neon"), None);
+        assert_eq!(Theme::parse(""), None);
+        assert_eq!(Theme::ALL.len(), 6);
+        assert_eq!(Theme::Revive.name(), "ReVIve red");
+        assert_eq!(Theme::Graphite.name(), "Graphite mono");
+        assert_eq!(Theme::Contrast.name(), "High contrast");
+        assert_eq!(Theme::Wine.name(), "Wine");
+        assert_eq!(Theme::Brown.name(), "Brown");
+    }
+
+    #[test]
+    fn palettes_paint_each_theme() {
+        let revive = Palette {
+            ground: Some(([0x13, 0x19, 0x21], [0x0B, 0x0F, 0x14])),
+            border: Some([0x2E, 0x36, 0x42]),
+            least_opacity: 0,
+            value: [0xF0, 0xF4, 0xFA],
+            label: [0x7E, 0x8D, 0xA3],
+            accent: BRAND,
+            track: [0x24, 0x2C, 0x38],
+            good: [0x4E, 0xD4, 0x98],
+            warn: [0xF2, 0xB2, 0x4C],
+            bad: BRAND,
+        };
+        assert_eq!(Theme::Revive.palette(), revive);
+        assert_eq!(
+            Theme::Graphite.palette(),
+            Palette {
+                ground: Some(([42, 42, 45], [36, 36, 39])),
+                border: Some([72, 72, 78]),
+                label: [170, 170, 176],
+                accent: [232, 232, 236],
+                track: [64, 64, 70],
+                ..revive
+            }
+        );
+        let contrast = Palette {
+            ground: Some(([0x0B, 0x0F, 0x14], [0x0B, 0x0F, 0x14])),
+            border: Some([0xF0, 0xF4, 0xFA]),
+            least_opacity: 95,
+            label: [0xD4, 0xDC, 0xE8],
+            track: [0x4A, 0x55, 0x66],
+            warn: [0xFF, 0xC8, 0x3D],
+            ..revive
+        };
+        assert_eq!(Theme::Contrast.palette(), contrast);
+        assert_eq!(
+            Theme::Text.palette(),
+            Palette {
+                ground: None,
+                border: None,
+                label: [0xD4, 0xDC, 0xE8],
+                track: [0xB6, 0xC2, 0xD4],
+                ..revive
+            }
+        );
+        assert_eq!(
+            Theme::Wine.palette(),
+            Palette {
+                ground: Some(([58, 10, 22], [52, 9, 20])),
+                border: Some([96, 30, 46]),
+                label: [214, 176, 182],
+                accent: [246, 246, 246],
+                track: [92, 34, 48],
+                ..revive
+            }
+        );
+        assert_eq!(
+            Theme::Brown.palette(),
+            Palette {
+                ground: Some(([48, 30, 17], [44, 27, 15])),
+                border: Some([84, 58, 38]),
+                label: [214, 190, 166],
+                track: [84, 60, 42],
+                ..revive
+            }
+        );
+    }
+
+    #[test]
+    fn accent_names_hex_and_keys() {
+        for t in ["auto", "theme", "default", " Theme "] {
+            assert_eq!(Accent::parse(t), Some(Accent::Theme), "{t:?}");
+            assert_eq!(Accent::Theme.key(), "auto");
+        }
+        for (name, rgb) in ACCENTS {
+            assert_eq!(Accent::parse(name), Some(Accent::Rgb(rgb)), "{name}");
+            assert_eq!(
+                Accent::parse(&format!(" {} ", name.to_ascii_uppercase())),
+                Some(Accent::Rgb(rgb)),
+                "{name}"
+            );
+            let acc = Accent::Rgb(rgb);
+            assert_eq!(acc.key(), name);
+            assert_eq!(Accent::parse(&acc.key()), Some(acc), "{name}");
+        }
+        for (text, rgb) in [
+            ("#F42A42", BRAND),
+            ("f42a42", BRAND),
+            (" #abcdef ", [0xAB, 0xCD, 0xEF]),
+            ("000000", [0, 0, 0]),
+            ("#01020f", [1, 2, 15]),
+        ] {
+            assert_eq!(Accent::parse(text), Some(Accent::Rgb(rgb)), "{text:?}");
+        }
+        for bad in [
+            "", "#", "#fff", "fff", "#ffff", "#fffffff", "#gggggg", "f42a4", "0xF42A42", "reddish",
+        ] {
+            assert_eq!(Accent::parse(bad), None, "{bad:?}");
+        }
+        let custom = Accent::Rgb([0xAB, 0xCD, 0xEF]);
+        assert_eq!(custom.key(), "#abcdef");
+        assert_eq!(Accent::Rgb([1, 2, 3]).key(), "#010203");
+        assert_eq!(Accent::parse(&custom.key()), Some(custom));
+    }
+
+    #[test]
+    fn switches_and_numbers_are_read_leniently() {
+        let mut c = Config::default();
+        for (text, want) in [
+            ("1", true),
+            ("on", true),
+            (" TRUE ", true),
+            ("yes", true),
+            ("0", false),
+            ("off", false),
+            ("False", false),
+            (" no ", false),
+        ] {
+            assert!(c.set("header", text), "{text:?}");
+            assert_eq!(c.header, want, "{text:?}");
+            assert_eq!(
+                c.get("header").as_deref(),
+                Some(if want { "1" } else { "0" })
+            );
+            assert!(c.set("accent_bar", text));
+            assert_eq!(c.accent_bar, want);
+            assert!(c.set("colours", text));
+            assert_eq!(c.colors, want);
+            assert_eq!(
+                c.get("colors").as_deref(),
+                Some(if want { "1" } else { "0" })
+            );
+        }
+        let before = c.clone();
+        for text in ["2", "maybe", "", "onoff"] {
+            assert!(!c.set("header", text), "{text:?}");
+        }
+        assert_eq!(c, before);
+        for (key, text, want) in [
+            ("scale", "125.6", 126u16),
+            ("scale", "1e3", 200),
+            ("scale", "49", 50),
+            ("scale", "50", 50),
+            ("radius", "24.4", 24),
+            ("radius", "25", 24),
+            ("radius", "-3", 0),
+            ("opacity", "100", 100),
+            ("opacity", "101", 100),
+            ("opacity", "-1", 0),
+            ("fps_target", "10", 10),
+            ("fps_target", "9", 10),
+            ("fps_target", "1001", 1000),
+            ("fps_target", "120hz", 120),
+            ("refresh", "1", 1),
+            ("refresh", "0", 1),
+            ("refresh", "11", 10),
+            ("refresh", "5.6", 6),
+        ] {
+            assert!(c.set(key, text), "{key}={text}");
+            assert_eq!(
+                c.get(key).and_then(|v| v.parse::<u16>().ok()),
+                Some(want),
+                "{key}={text}"
+            );
+        }
+        assert!(c.set("offset_x", "-4001"));
+        assert_eq!(c.offset.0, -4000);
+        assert!(c.set("offset_x", "9999"));
+        assert_eq!(c.offset.0, 4000);
+        assert!(c.set("offset_x", "12.5px"));
+        assert_eq!(c.offset.0, 13);
+        assert!(c.set("offset_y", "-12.4px"));
+        assert_eq!(c.offset.1, -12);
+        assert!(c.set("fps_warn", "auto"));
+        assert_eq!(c.fps_warn, None);
+        assert!(c.set("fps_warn", ""));
+        assert_eq!(c.fps_warn, None);
+        assert!(c.set("fps_warn", " DEFAULT "));
+        assert_eq!(c.fps_warn, None);
+        assert!(c.set("fps_warn", "300"));
+        assert_eq!(c.fps_warn, Some(300));
+        assert!(c.set("fps_warn", "4"));
+        assert_eq!(c.fps_warn, Some(5));
+        assert!(c.set("fps_warn", "2000"));
+        assert_eq!(c.fps_warn, Some(1000));
+        assert!(!c.set("fps_warn", "x"));
+        assert_eq!(c.fps_warn, Some(1000));
+        let before = c.clone();
+        for text in ["nan", "inf", "  ", "12abc", "1e999"] {
+            assert!(!c.set("scale", text), "{text:?}");
+        }
+        for text in ["nan", "inf", "12abc", "1e999"] {
+            assert!(!c.set("fps_warn", text), "{text:?}");
+        }
+        assert_eq!(c, before);
+        assert!(c.set(" hud_scale ", "110"));
+        assert_eq!(c.get("hud_scale").as_deref(), Some("110"));
+        assert_eq!(c.get("scale").as_deref(), Some("110"));
+        assert_eq!(bare("hud_scale"), "scale");
+        assert_eq!(bare("scale"), "scale");
+        assert_eq!(bare("hud_hud_x"), "hud_x");
+        assert!(!c.set("nope", "1"));
+        assert_eq!(c.get("nope"), None);
+        assert_eq!(c.get("SCALE"), None);
+        assert!(c.set("position", "bottom"));
+        assert_eq!(c.anchor, Anchor::Bottom);
+        assert_eq!(c.get("anchor").as_deref(), Some("bottom"));
+        assert!(c.set("hud_layout", "row"));
+        assert!(c.set("hud_theme", "wine"));
+        assert!(c.set("hud_accent", "amber"));
+        assert_eq!(
+            (c.layout, c.theme, c.accent),
+            (
+                Orientation::Horizontal,
+                Theme::Wine,
+                Accent::Rgb([245, 176, 40])
+            )
+        );
+    }
+
+    #[test]
+    fn warn_rate_clamps_and_rate_colour_edges() {
+        let mut c = Config::default();
+        assert_eq!((c.fps_target, c.fps_warn, c.warn_fps()), (60, None, 30));
+        c.fps_warn = Some(20);
+        assert_eq!(c.warn_fps(), 20);
+        c.fps_warn = Some(100);
+        assert_eq!(
+            c.warn_fps(),
+            60,
+            "a warning rate above the target is taken at the target"
+        );
+        c.fps_target = 50;
+        assert_eq!(c.warn_fps(), 50);
+        c.fps_target = 11;
+        c.fps_warn = None;
+        assert_eq!(c.warn_fps(), 5);
+        c.fps_target = 1;
+        assert_eq!(c.warn_fps(), 0);
+        c.fps_target = 0;
+        c.fps_warn = Some(5);
+        assert_eq!(c.warn_fps(), 0);
+
+        let c = Config::default();
+        let p = c.palette();
+        assert_eq!(rate_colour(&c, &p, f32::NAN), p.value);
+        assert_eq!(rate_colour(&c, &p, f32::INFINITY), p.value);
+        assert_eq!(rate_colour(&c, &p, f32::NEG_INFINITY), p.value);
+        // Default target 60, warning 30: bad under 29.5 (fps + 0.5 < 30), otherwise warn under 53.5.
+        assert_eq!(rate_colour(&c, &p, 29.4), p.bad);
+        assert_eq!(rate_colour(&c, &p, 29.5), p.warn);
+        assert_eq!(rate_colour(&c, &p, 53.4), p.warn);
+        assert_eq!(rate_colour(&c, &p, 53.5), p.value);
+        // A warning rate above the target is the target: bad just under it.
+        let c = Config {
+            fps_warn: Some(90),
+            ..Config::default()
+        };
+        let p = c.palette();
+        assert_eq!(rate_colour(&c, &p, 59.4), p.bad);
+        assert_eq!(rate_colour(&c, &p, 59.5), p.value);
+        // Target 100: the near-warning band starts a tenth under it.
+        let c = Config {
+            fps_target: 100,
+            ..Config::default()
+        };
+        let p = c.palette();
+        assert_eq!(rate_colour(&c, &p, 49.4), p.bad);
+        assert_eq!(rate_colour(&c, &p, 49.5), p.warn);
+        assert_eq!(rate_colour(&c, &p, 89.4), p.warn);
+        assert_eq!(rate_colour(&c, &p, 89.5), p.value);
+        let off = Config {
+            colors: false,
+            ..Config::default()
+        };
+        assert_eq!(rate_colour(&off, &p, 1.0), p.value);
+    }
+
+    #[test]
+    fn spec_lists_changed_keys_in_order_and_parses_newlines() {
+        let mut c = Config::default();
+        assert_eq!(c.spec(), "");
+        assert!(c.set("anchor", "bottom"));
+        assert!(c.set("widgets", "clock,fps"));
+        assert!(c.set("scale", "125"));
+        assert!(c.set("theme", "wine"));
+        assert!(c.set("opacity", "100"));
+        assert!(c.set("header", "0"));
+        assert!(c.set("fps_target", "144"));
+        assert_eq!(
+            c.spec(),
+            "widgets=clock,fps;anchor=bottom;scale=125;theme=wine;opacity=100;header=0;fps_target=144"
+        );
+        let mut again = Config::default();
+        assert_eq!(
+            again.apply_spec(&c.spec()),
+            [
+                "widgets",
+                "anchor",
+                "scale",
+                "theme",
+                "opacity",
+                "header",
+                "fps_target"
+            ]
+        );
+        assert_eq!(again, c);
+        let mut d = Config::default();
+        let taken = d.apply_spec("preset=custom\n hud_layout = horizontal ;\n\nscale=150");
+        assert_eq!(taken, ["preset", "layout", "scale"]);
+        assert_eq!(
+            (d.preset, d.layout, d.scale),
+            (Preset::Custom, Orientation::Horizontal, 150)
+        );
+        // Parts without a value, unknown keys and bad values are passed over; a later key wins.
+        let mut e = Config::default();
+        let taken = e.apply_spec("scale;nope=1;scale=150;theme=neon;scale=90;widgets=fps=x");
+        assert_eq!(taken, ["scale", "scale"]);
+        assert_eq!(e.scale, 90);
+        assert_eq!(e.widgets, STANDARD.to_vec());
+        assert_eq!(Config::default().apply_spec(""), Vec::<String>::new());
+        // `hud_` before the key is allowed and stripped from the names taken.
+        let mut f = Config::default();
+        assert_eq!(
+            f.apply_spec("hud_radius=4;hud_refresh=8"),
+            ["radius", "refresh"]
+        );
+    }
+
+    #[test]
+    fn legacy_keys_widgets_empty_custom_and_ground_opacity() {
+        assert_eq!(legacy_key("anchor"), Some("panel_corner"));
+        assert_eq!(legacy_key("hud_anchor"), Some("panel_corner"));
+        assert_eq!(legacy_key("hud_scale"), Some("panel_scale"));
+        assert_eq!(legacy_key(" hud_scale "), None, "not trimmed");
+        assert_eq!(legacy_key("opacity"), Some("panel_opacity"));
+        assert_eq!(legacy_key("hud_theme"), Some("panel_color"));
+        for k in ["preset", "widgets", "header", "panel_corner", ""] {
+            assert_eq!(legacy_key(k), None, "{k:?}");
+        }
+        let mut c = Config::default();
+        for (text, want) in [
+            ("top-right", Anchor::TopRight),
+            ("right", Anchor::TopRight),
+            ("bottom-left", Anchor::BottomLeft),
+            ("bottom-right", Anchor::BottomRight),
+            ("top-left", Anchor::TopLeft),
+            ("center", Anchor::TopLeft),
+            ("", Anchor::TopLeft),
+        ] {
+            assert!(c.legacy("panel_corner", text));
+            assert_eq!(c.anchor, want, "{text:?}");
+        }
+        for (text, want) in [
+            ("graphite", Theme::Graphite),
+            ("wine", Theme::Wine),
+            (" brown ", Theme::Brown),
+            ("revive", Theme::Revive),
+            ("junk", Theme::Revive),
+        ] {
+            assert!(c.legacy("panel_color", text));
+            assert_eq!(c.theme, want, "{text:?}");
+        }
+        assert!(c.legacy("panel_scale", "80"));
+        assert_eq!(c.scale, 80);
+        assert!(!c.legacy("panel_scale", "big"));
+        assert_eq!(c.scale, 80);
+        assert!(c.legacy("panel_opacity", "150"));
+        assert_eq!(c.opacity, 100);
+        let before = c.clone();
+        assert!(!c.legacy("panel_unknown", "1"));
+        assert_eq!(c, before);
+
+        // A custom preset with no widgets falls back to the standard list.
+        let empty = Config {
+            preset: Preset::Custom,
+            widgets: vec![],
+            ..Config::default()
+        };
+        assert_eq!(empty.widgets_now(), STANDARD);
+        let own = Config {
+            preset: Preset::Custom,
+            widgets: vec![Clock],
+            ..Config::default()
+        };
+        assert_eq!(own.widgets_now(), &[Clock]);
+        let standard = Config {
+            preset: Preset::Standard,
+            widgets: vec![Clock],
+            ..Config::default()
+        };
+        assert_eq!(standard.widgets_now(), STANDARD);
+        let mut set = Config::default();
+        assert!(!set.set("widgets", ",|+ "));
+        assert_eq!(set.widgets, STANDARD.to_vec());
+
+        // The accent overrides the theme's own, and leaves the rest of the palette alone.
+        let wine = Theme::Wine.palette();
+        let c = Config {
+            theme: Theme::Wine,
+            accent: Accent::Rgb([1, 2, 3]),
+            ..Config::default()
+        };
+        assert_eq!(c.palette().accent, [1, 2, 3]);
+        assert_eq!(c.palette().ground, wine.ground);
+        let c = Config {
+            theme: Theme::Wine,
+            accent: Accent::Theme,
+            ..Config::default()
+        };
+        assert_eq!(c.palette(), wine);
+
+        // The ground's opacity: none for text only, at least the theme's floor, at most 1.
+        let at = |theme, opacity| {
+            Config {
+                theme,
+                opacity,
+                ..Config::default()
+            }
+            .ground_opacity()
+        };
+        assert_eq!(at(Theme::Text, 100), 0.0);
+        assert_eq!(at(Theme::Contrast, 10), 0.95);
+        assert_eq!(at(Theme::Contrast, 100), 1.0);
+        assert_eq!(at(Theme::Revive, 85), 0.85);
+        assert_eq!(at(Theme::Revive, 0), 0.0);
+        assert_eq!(at(Theme::Revive, 100), 1.0);
+        assert_eq!(at(Theme::Brown, 50), 0.5);
+        assert_eq!(
+            Config {
+                theme: Theme::Revive,
+                opacity: 200,
+                ..Config::default()
+            }
+            .ground_opacity(),
+            1.0
+        );
+    }
+
+    #[test]
+    fn start_values_map_to_shown_and_preset() {
+        for v in ["", "0", "off", "FALSE", " no ", " Off "] {
+            assert_eq!(start(v, true), (false, None), "{v:?}");
+            assert_eq!(start(v, false), (false, None), "{v:?}");
+        }
+        assert_eq!(start("mini", true), (true, Some(Preset::Compact)));
+        assert_eq!(start("mini", false), (true, Some(Preset::Minimal)));
+        assert_eq!(start("small", true), (true, Some(Preset::Compact)));
+        assert_eq!(start("small", false), (true, Some(Preset::Minimal)));
+        assert_eq!(start(" MINI ", false), (true, Some(Preset::Minimal)));
+        assert_eq!(start("standard", false), (true, Some(Preset::Standard)));
+        // `default` also parses as standard, but only the literal word asks for that preset.
+        assert_eq!(start("default", true), (true, None));
+        assert_eq!(start("full", true), (true, Some(Preset::Detailed)));
+        assert_eq!(start("all", false), (true, Some(Preset::Detailed)));
+        assert_eq!(start("everying", true), (true, None));
+        assert_eq!(start("bench", true), (true, Some(Preset::Benchmark)));
+        assert_eq!(start("benchmark", false), (true, Some(Preset::Benchmark)));
+        assert_eq!(start("minimal", false), (true, Some(Preset::Minimal)));
+        assert_eq!(start("compact", false), (true, Some(Preset::Compact)));
+        assert_eq!(start("own", true), (true, Some(Preset::Custom)));
+        assert_eq!(start("custom", true), (true, Some(Preset::Custom)));
+        assert_eq!(start("detailed", true), (true, Some(Preset::Detailed)));
+        assert_eq!(start("weird", true), (true, None));
+    }
+
+    #[test]
+    fn widgets_text_parse_and_aliases() {
+        assert_eq!(widgets_text(&[]), "");
+        assert_eq!(widgets_text(&[Clock, Fps]), "clock,fps");
+        assert_eq!(
+            parse_widgets("fps+graph|clock graph"),
+            Some(vec![Fps, Graph, Clock])
+        );
+        assert_eq!(parse_widgets("clock,fps,clock"), Some(vec![Clock, Fps]));
+        assert_eq!(
+            parse_widgets(" FPS , FrameTime , 1% "),
+            Some(vec![Fps, FrameTime, Low1])
+        );
+        assert_eq!(
+            parse_widgets(&widgets_text(&Widget::ALL)),
+            Some(Widget::ALL.to_vec())
+        );
+        assert_eq!(parse_widgets("fps,nope"), Some(vec![Fps]));
+        for bad in ["", ", , | +", "nope", "fps=graph"] {
+            assert_eq!(parse_widgets(bad), None, "{bad:?}");
+        }
+        for (text, want) in [
+            ("ms", FrameTime),
+            ("frame_time", FrameTime),
+            ("framerate", Fps),
+            ("frame_rate", Fps),
+            ("1%", Low1),
+            ("1%low", Low1),
+            ("low", Low1),
+            ("0.1%", Low01),
+            ("0.1%low", Low01),
+            ("minmax", MinMaxAvg),
+            ("min_max_avg", MinMaxAvg),
+            ("frametimes", Graph),
+            ("pools", VramPools),
+            ("commit", Ram),
+            ("memory", Ram),
+            ("framegen", FrameGen),
+            ("frame_generation", FrameGen),
+            ("res", Resolution),
+            ("shaders", Pipelines),
+            ("compiles", Pipelines),
+            ("copy", Copied),
+            ("stutter", Hitches),
+            ("consistency", Pacing),
+            ("time", Clock),
+        ] {
+            assert_eq!(Widget::parse(text), Some(want), "{text:?}");
+        }
+        assert_eq!(Widget::parse(""), None);
+        assert_eq!(Widget::parse("fps2"), None);
+    }
 }
