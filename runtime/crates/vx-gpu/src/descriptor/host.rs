@@ -19,6 +19,16 @@ use crate::host::host;
 mod stripes;
 use stripes::Stripes;
 
+// Publish write-combined descriptor metadata in hardware order.
+#[inline]
+fn wc_store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SFENCE is available on x86-64.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(super) const KEPT_STRIPES: usize = 64;
 
 #[repr(align(64))]
@@ -1948,6 +1958,11 @@ impl HostHeap {
         }
     }
 
+    /// Whether a descriptor is still materialized for this slot.
+    pub(crate) fn is_made(&self, index: u32) -> bool {
+        self.made.get(index as usize).is_some_and(|v| v.load(std::sync::atomic::Ordering::Relaxed) != 0)
+    }
+
     /// Whether title slot `index` is a buffer view slot the title freed that
     /// is held back from its pool ([`HostHeap::buffer_slot_freeing`]).
     pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
@@ -2071,7 +2086,7 @@ impl HostHeap {
     fn note_buffer(&self, index: u32, view: Option<&View>) {
         let stride_val = self.note_buffer_tracking(index, view);
         self.write_stride(index, stride_val);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        wc_store_fence();
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -2131,6 +2146,29 @@ impl HostHeap {
         if !self.held_by_lists(index) {
             self.keep(index, None);
         }
+    }
+
+    /// Retire a freed slot using a null descriptor of its previous kind.
+    fn make_null_was(&self, index: u32, was: u64, was_buffer: bool) {
+        if self.sampler {
+            self.make_null(index);
+            self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let at = self.write_cpu(index);
+        let old = if was != 0 && was != REMADE_AWAY { view_at(was as u32, (was >> 32) as u32) } else { None };
+        let (kind, shape) = match old {
+            Some(view) => (null_kind_for(&view), null_for_shaped(&view, at)),
+            None if was_buffer => { null_buffer_view(at); (NULL_KIND_BUF_SRV, 11) },
+            None => { null_view(at); (NULL_KIND_DEFAULT_SRV, 2) },
+        };
+        self.null_kind[index as usize].store(kind, std::sync::atomic::Ordering::Relaxed);
+        self.publish_slot(index);
+        self.set_shift(index, 0);
+        self.set_slot_shape(index, shape);
+        #[cfg(feature = "diagnostics")]
+        self.set_null_why(index, 0);
+        if !self.held_by_lists(index) { self.keep(index, None); }
     }
 
     /// Whether slot `index` keeps nothing itself: a slot past the title's.
@@ -2756,7 +2794,7 @@ impl HostHeap {
         // The pass after a replaced alias pool still lets go of the pool's
         // memory. (A record that still names the view, read between the
         // hold and the clearing of its tag, is made as it is.)
-        if view.is_none() && !placed_pass && self.buffer_slot_held(index) {
+        if view.is_none() && !placed_pass && (self.buffer_slot_held(index) || crate::slotfree::waits(handle)) {
             return None;
         }
         // A slot the title freed while it showed a texture of
@@ -2848,17 +2886,16 @@ impl HostHeap {
                     }
                 }
                 self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                let was_buffer = self.is_buffer_bit(index);
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                self.null_kind[index as usize].store(
-                    if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                self.make_null(index);
+                // Clear and flush the GPU-visible gate before publishing a matching null.
                 self.note_buffer(index, None);
+                self.make_null_was(index, prev_made, was_buffer);
                 crate::texevents::not_shown(handle);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
+            } else if for_draw || by == By::Drain {
+                // Also clear the stride when a held, already-null slot returns.
                 self.note_buffer(index, None);
+                if !for_draw { crate::texevents::not_held(handle); }
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2919,7 +2956,7 @@ impl HostHeap {
             // in-flight compute wave can read the new T# as a V# buffer/CBV.
             if stride_val == 0 {
                 self.write_stride(index, 0);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                wc_store_fence();
             }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -3048,7 +3085,7 @@ impl HostHeap {
             // SLOT_STRIDES word ONLY AFTER the buffer/CBV/null descriptor has
             // overwritten any prior live Texture T# in the heap slot.
             if stride_val != 0 {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                wc_store_fence();
                 self.write_stride(index, stride_val);
             }
             let kept_res = kept.map(|k| k.0);
@@ -4041,23 +4078,25 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 fn parse_copy_memo(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")),
+    }
 }
 
-/// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
-/// is enabled (`VICTORYX_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
+/// Whether per-list thread-local buffer copy memoization (`find_in_list`)
+/// is enabled (`VICTORYX_COPY_MEMO`, default on; `0`/`off`/`false`/`no` disables).
 pub(crate) fn copy_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_copy_memo(std::env::var("VICTORYX_COPY_MEMO").ok().as_deref());
-        if on {
-            tracing::info!("descriptor: VICTORYX_COPY_MEMO=1, per-list weak shadow copy memo enabled");
-        }
+        tracing::info!(
+            on,
+            "descriptor: per-list weak shadow copy memo (VICTORYX_COPY_MEMO, default on; 0 disables)"
+        );
         on
     })
 }
@@ -6412,14 +6451,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_memo_defaults_off_and_honors_enable_values() {
-        assert!(!parse_copy_memo(None));
-        assert!(!parse_copy_memo(Some("")));
+    fn copy_memo_defaults_on_and_honors_disable_values() {
+        assert!(parse_copy_memo(None));
+        assert!(parse_copy_memo(Some("")));
         assert!(!parse_copy_memo(Some("0")));
         assert!(!parse_copy_memo(Some("off")));
         assert!(!parse_copy_memo(Some("FALSE")));
         assert!(!parse_copy_memo(Some(" no ")));
-        assert!(!parse_copy_memo(Some("invalid")));
+        assert!(parse_copy_memo(Some("invalid")));
 
         assert!(parse_copy_memo(Some("1")));
         assert!(parse_copy_memo(Some("on")));

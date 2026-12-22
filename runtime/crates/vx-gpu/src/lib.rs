@@ -93,6 +93,24 @@ pub mod descriptor;
 mod detile_gpu;
 pub mod device;
 mod draw;
+
+// Shader ABI for `crsn-nightlight-fix`: low 17 bits identify the night,
+// bits 17..23 carry the fixed occupancy percentage, and the high byte is the
+// dusk blend.
+const WINDOW_OCCUPANCY: u32 = 15 << 17;
+static WINDOW_NIGHT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(WINDOW_OCCUPANCY);
+
+pub fn set_window_night(night: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let sample = (night & 0xff01_ffff) | WINDOW_OCCUPANCY;
+    if WINDOW_NIGHT.load(Relaxed) != sample {
+        let old = WINDOW_NIGHT.swap(sample, Relaxed);
+        if (old ^ sample) & 0x1ffff != 0 {
+            tracing::info!(night = sample & 0x1ffff, "night windows: updated occupancy");
+        }
+    }
+}
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
@@ -132,6 +150,7 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
+mod sharded_map;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
@@ -160,7 +179,7 @@ mod writers;
 pub use host::{
     alt_enter, on_alt_enter, on_background_thread, on_clear_background_thread,
     on_clear_background_thread_handle, on_every_report, on_failure, on_frame_thread, on_report,
-    set_borderless, set_frame_threads,
+    set_borderless, set_frame_threads, set_stream_topology,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

@@ -1204,10 +1204,11 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
+    let worker_cpus = crate::host::WorkerCpus::current();
     let cpus = if fast_cores_enabled() {
-        crate::host::effective_frame_threads()
+        worker_cpus.frame
     } else {
-        std::thread::available_parallelism().map_or(8, |n| n.get())
+        worker_cpus.unbound
     };
     // Half logical cores (6 on 12T, 8 on 16T+) avoids oversubscribing cores
     // alongside the title's own recording threads.

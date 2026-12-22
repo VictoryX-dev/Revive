@@ -1467,6 +1467,10 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Before an indirect draw of the distant windows' emissive mask
+    /// (`PS_DistantWindowEmissivesDeferred`, `VICTORYX_WINDOW_FENCE`): its
+    /// culling dispatch wrote both the arguments and what the shaders read.
+    WindowMask,
     /// Before the byte dump's copies (`VICTORYX_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1481,6 +1485,9 @@ impl Wait {
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
     /// - After a copy: its reads and writes before; anything after.
+    /// - Before a distant window draw: the culling's compute writes before;
+    ///   the argument fetch and the shaders' reads after. ALL_SHADING holds
+    ///   the compute read of the arguments by a rectangle expansion too.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// A global barrier whose access before is any (COMMON) has any after:
@@ -1495,6 +1502,10 @@ impl Wait {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1507,6 +1518,7 @@ impl Wait {
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::WindowMask => "before a distant window draw",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1518,9 +1530,41 @@ impl Wait {
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// The first lane of a visible wave atomically reserves slots in the
+/// draw arguments. Order the counter reset and depth pyramid before it
+/// (from `crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+pub(crate) fn prepare_window_cull(list: &HostList) {
+    list.flush_pending_barriers();
+    list.mark_work();
+    let g = Global {
+        sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
+    };
+    let g = if list.is_compute() { sanitize_compute_global(g) } else { g };
+    record(&list.list7, &[g], &[]);
+}
+
+/// Window culling publishes both the visible-instance list and indirect draw
+/// counts. Finish the UAV stores before either graphics consumer can read them
+/// (from `crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+pub(crate) fn finish_window_cull(list: &HostList) {
+    list.flush_pending_barriers();
+    list.mark_work();
+    let g = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+    };
+    let g = if list.is_compute() { sanitize_compute_global(g) } else { g };
+    if g.orders_indirect() {
+        list.bump_indirect_epoch();
+    }
+    record(&list.list7, &[g], &[]);
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1541,6 +1585,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.mark_work();
     let g = if list.is_compute() { sanitize_compute_global(wait.global()) } else { wait.global() };
+    if g.orders_indirect() {
+        list.bump_indirect_epoch();
+    }
     record(&list.list7, &[g], &[]);
 }
 
@@ -2484,7 +2531,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_MASK: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2652,7 +2700,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} before distant window draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2662,6 +2710,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2672,6 +2721,18 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_mask_wait_covers_the_argument_fetch_and_shader_reads() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let g = Wait::WindowMask.global();
+        assert!(g.orders_indirect());
+        assert!(g.global_takes());
+        let indirect_and_shaders = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        assert_eq!(g.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, indirect_and_shaders as u32]);
+        let reads = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+        assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
+    }
 
     #[test]
     fn copy_source_holds_only_compatible_layouts() {

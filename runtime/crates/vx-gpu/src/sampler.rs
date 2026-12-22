@@ -153,18 +153,27 @@ fn border_component(value: f32) -> f32 {
     }
 }
 
-/// `VICTORYX_SECONDARY_BIAS=0` (or `off`) leaves out the title's secondary bias
-/// (word 12), as before; on unless so set.
-/// Ported from `iceboerg00/larp-amd` (`amd-4.7`) / `SousaTrashBin/larp` (`6827d49`, GPL-3.0-or-later).
+/// Whether an opt-in secondary LOD bias value turns word 12 on: only `1`, `on`,
+/// `true` or `yes` (trimmed, case-insensitive). Unset or anything else keeps it off.
+fn secondary_bias_setting(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on)))
+}
+
+/// `VICTORYX_SECONDARY_BIAS`: include the console's secondary sampler LOD bias
+/// (word 12) when building host samplers. Off unless explicitly set to `1`, `on`,
+/// `true`, or `yes`: added to the title's own bias it makes fine repeating textures
+/// alias into moire/shimmer in motion (VODKA #3853 / #3849).
 fn secondary_bias_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let off = std::env::var("VICTORYX_SECONDARY_BIAS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if off {
-            tracing::info!("samplers: the title's secondary level bias is left out (VICTORYX_SECONDARY_BIAS=0)");
-        }
-        !off
+        let on = secondary_bias_setting(std::env::var("VICTORYX_SECONDARY_BIAS").ok().as_deref());
+        tracing::info!(
+            on,
+            "samplers: secondary level bias word 12 (VICTORYX_SECONDARY_BIAS, off unless 1)"
+        );
+        on
     })
 }
 
@@ -181,10 +190,16 @@ fn note_bias(first: f32, second: f32, bias: f32) {
 }
 
 /// The title's level bias as the host takes it: words 11 and 12 ([`level_bias`]),
-/// with word 12 omitted under `VICTORYX_SECONDARY_BIAS=0`.
-pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
-    let second = if secondary_bias_on() { f32::from_bits(words[12]) } else { 0.0 };
+/// with word 12 applied only when `use_secondary` is true.
+fn title_bias_with(words: &[u32; 27], use_secondary: bool) -> f32 {
+    let second = if use_secondary { f32::from_bits(words[12]) } else { 0.0 };
     level_bias(f32::from_bits(words[11]), second)
+}
+
+/// The title's level bias as the host takes it: words 11 and 12 ([`level_bias`]),
+/// with word 12 opted in via `VICTORYX_SECONDARY_BIAS=1`.
+pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
+    title_bias_with(words, secondary_bias_on())
 }
 
 /// Combines the console's primary `LOD_BIAS` (word 11) and secondary
@@ -267,11 +282,30 @@ mod tests {
 
     #[test]
     fn the_secondary_bias_reaches_the_host_sampler() {
-        assert_eq!(title_bias(&described(0.0, -2.0)), -2.0);
-        assert_eq!(title_bias(&described(0.0, -1.585)), -1.585);
-        assert_eq!(title_bias(&described(0.0, 0.0)), 0.0);
-        assert_eq!(title_bias(&described(0.5, 0.0)), 0.5);
-        assert_eq!(title_bias(&described(0.5, -1.5)), -1.0);
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("2"), false),
+            (Some("1"), true),
+            (Some(" 1 "), true),
+            (Some("ON"), true),
+            (Some("true"), true),
+            (Some("Yes\r\n"), true),
+        ] {
+            assert_eq!(secondary_bias_setting(value), on, "{value:?}");
+        }
+        // Opt-in enabled applies word 12.
+        assert_eq!(title_bias_with(&described(0.0, -2.0), true), -2.0);
+        assert_eq!(title_bias_with(&described(0.0, -1.585), true), -1.585);
+        assert_eq!(title_bias_with(&described(0.0, 0.0), true), 0.0);
+        assert_eq!(title_bias_with(&described(0.5, 0.0), true), 0.5);
+        assert_eq!(title_bias_with(&described(0.5, -1.5), true), -1.0);
+        // Opt-in disabled / default omits word 12 to prevent moire (#3853).
+        assert_eq!(title_bias_with(&described(0.0, -2.0), false), 0.0);
+        assert_eq!(title_bias_with(&described(0.5, -1.5), false), 0.5);
+        assert_eq!(title_bias(&described(0.5, -1.5)), 0.5);
     }
 
     #[test]

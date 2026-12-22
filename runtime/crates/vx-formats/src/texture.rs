@@ -482,13 +482,18 @@ impl Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
-        let thick = d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.display());
+        let thick =
+            d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.display());
         let block = if thick {
             // ComputeThickBlockDimension
             let amp = (block_log2 - 10) / 3;
             let rest = (block_log2 - 10) % 3;
             let b = BLOCK_1K_3D[element_log2 as usize];
-            [b[0] << amp, b[1] << (amp + rest / 2), b[2] << (amp + u32::from(rest != 0))]
+            [
+                b[0] << amp,
+                b[1] << (amp + rest / 2),
+                b[2] << (amp + u32::from(rest != 0)),
+            ]
         } else {
             // ComputeThinBlockDimension
             let samples_log2 = d.samples.trailing_zeros();
@@ -504,7 +509,12 @@ impl Layout {
         let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
-        let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
+        let padded = |i| {
+            (
+                padded_dim(d.width, i, d.block),
+                padded_dim(d.height, i, d.block),
+            )
+        };
         let addressable = !d.swizzle.xor() && d.samples == 1;
         let table = addressable.then(|| {
             let kind = if thick {
@@ -640,7 +650,9 @@ impl Layout {
                         axes[0][tx as usize] | axes[1][ty as usize] | axes[2][tz as usize]
                     } else {
                         (0..6)
-                            .map(|b| (((y >> b) & 1) << (8 + 3 * b)) | (((x >> b) & 1) << (9 + 3 * b)))
+                            .map(|b| {
+                                (((y >> b) & 1) << (8 + 3 * b)) | (((x >> b) & 1) << (9 + 3 * b))
+                            })
                             .sum()
                     }
                 } else {
@@ -762,7 +774,8 @@ impl Layout {
         let y = y + m.tail.map_or(0, |t| t.y);
         let z = z + m.tail.map_or(0, |t| t.z);
         let blocks = u64::from(y >> bh_l2) * u64::from(m.pitch >> bw_l2);
-        (blocks << log2) + u64::from(axes[1][(y & ((1 << bh_l2) - 1)) as usize] | axes[2][z as usize])
+        (blocks << log2)
+            + u64::from(axes[1][(y & ((1 << bh_l2) - 1)) as usize] | axes[2][z as usize])
     }
 
     /// The part of an address that depends on the column.
@@ -799,7 +812,12 @@ impl Layout {
             .iter()
             .map(|m| match m.tail {
                 Some(_) => self.alignment,
-                None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+                None => {
+                    m.offset
+                        + u64::from(m.pitch)
+                            * u64::from(m.rows)
+                            * u64::from(self.desc.element_bytes)
+                }
             })
             .max()
             .unwrap_or(self.size)
@@ -931,7 +949,8 @@ impl Layout {
                 // runs once so each row can copy them as fixed-size chunks.
                 let (body, last) = runs.split_at(runs.len().saturating_sub(1));
                 let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-                    body.iter().all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+                    body.iter()
+                        .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
                 });
                 for z in 0..depth {
                     let (s, inner) = self.split(first + z);
@@ -1267,6 +1286,89 @@ fn has_avx512bw() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn use_avx2() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::env::var_os("VICTORYX_INTEL_SIMD").is_none_or(|v| v != "0")
+    })
+}
+
+/// Copy each pair of 32-byte rows between tiled and linear storage.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn strip_2x32_avx2<const DETILE: bool>(
+    tile: *mut u8,
+    linear: *mut u8,
+    columns: &[u16],
+    y: usize,
+    mask: usize,
+    pitch: usize,
+) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256};
+    for (i, &column) in columns.iter().enumerate() {
+        // SAFETY: the caller checked buffer bounds; the tiled index is masked.
+        unsafe {
+            let t = tile.add(((y | usize::from(column)) & mask) * 64);
+            let r0 = linear.add(i * 32);
+            let r1 = r0.add(pitch);
+            if DETILE {
+                _mm256_storeu_si256(r0.cast(), _mm256_loadu_si256(t.cast()));
+                _mm256_storeu_si256(r1.cast(), _mm256_loadu_si256(t.add(32).cast()));
+            } else {
+                _mm256_storeu_si256(t.cast(), _mm256_loadu_si256(r0.cast()));
+                _mm256_storeu_si256(t.add(32).cast(), _mm256_loadu_si256(r1.cast()));
+            }
+        }
+    }
+}
+
+/// Process complete pairs; the caller handles the last unpaired column.
+/// The const selects which pointer is read-only and which is writable.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn strip_pairs_avx2<const DETILE: bool>(
+    tile: *mut u8,
+    linear: *mut u8,
+    columns: &[u16],
+    y: usize,
+    mask: usize,
+    pitch: usize,
+) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_storeu_si256};
+    for i in (0..columns.len() / 2 * 2).step_by(2) {
+        // SAFETY: caller checks both buffers; indices are masked to the tile length.
+        unsafe {
+            let t0 = tile.add(((y | usize::from(columns[i])) & mask) * 64);
+            let t1 = tile.add(((y | usize::from(columns[i + 1])) & mask) * 64);
+            let l0 = linear.add(i * 16);
+            let l1 = l0.add(pitch);
+            let l2 = l1.add(pitch);
+            let l3 = l2.add(pitch);
+            if DETILE {
+                let a = _mm256_loadu_si256(t0.cast());
+                let b = _mm256_loadu_si256(t1.cast());
+                let c = _mm256_loadu_si256(t0.add(32).cast());
+                let d = _mm256_loadu_si256(t1.add(32).cast());
+                _mm256_storeu_si256(l0.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+                _mm256_storeu_si256(l1.cast(), _mm256_permute2x128_si256::<0x31>(a, b));
+                _mm256_storeu_si256(l2.cast(), _mm256_permute2x128_si256::<0x20>(c, d));
+                _mm256_storeu_si256(l3.cast(), _mm256_permute2x128_si256::<0x31>(c, d));
+            } else {
+                let a = _mm256_loadu_si256(l0.cast());
+                let b = _mm256_loadu_si256(l1.cast());
+                let c = _mm256_loadu_si256(l2.cast());
+                let d = _mm256_loadu_si256(l3.cast());
+                _mm256_storeu_si256(t0.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+                _mm256_storeu_si256(t1.cast(), _mm256_permute2x128_si256::<0x31>(a, b));
+                _mm256_storeu_si256(t0.add(32).cast(), _mm256_permute2x128_si256::<0x20>(c, d));
+                _mm256_storeu_si256(t1.add(32).cast(), _mm256_permute2x128_si256::<0x31>(c, d));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn detile_strip_4x16_avx512<const BLOCK_LINES: usize>(
     tile64: &[[u8; 64]],
@@ -1529,6 +1631,28 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    let paired = if col_strips.len() >= 2 && use_avx2() {
+        let count = col_strips.len() & !1;
+        assert!(tile64.len() == BLOCK_LINES && row_pitch >= col_strips.len() * 16);
+        assert!(dst.len() >= 3 * row_pitch + col_strips.len() * 16);
+        // SAFETY: detected AVX2, checked ranges; source pointer is read only.
+        unsafe {
+            strip_pairs_avx2::<true>(
+                tile64.as_ptr().cast_mut().cast(),
+                dst.as_mut_ptr(),
+                &col_strips[..count],
+                y_line,
+                BLOCK_LINES - 1,
+                row_pitch,
+            )
+        };
+        count
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let paired = 0;
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
@@ -1541,7 +1665,7 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     let d3 = row3[..strip_bytes].as_chunks_mut::<16>().0;
     assert!(tile64.len() == BLOCK_LINES);
     assert!(d0.len() == n && d1.len() == n && d2.len() == n && d3.len() == n);
-    for i in 0..n {
+    for i in paired..n {
         let idx = y_line | usize::from(col_strips[i]);
         debug_assert!(idx < BLOCK_LINES);
         let chunks = tile64[idx & mask].as_chunks::<16>().0;
@@ -1568,6 +1692,28 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    let paired = if col_strips.len() >= 2 && use_avx2() {
+        let count = col_strips.len() & !1;
+        assert!(tile64.len() == BLOCK_LINES);
+        assert!(src.len() >= 3 * row_pitch + col_strips.len() * 16);
+        // SAFETY: detected AVX2, checked ranges; source pointer is read only.
+        unsafe {
+            strip_pairs_avx2::<false>(
+                tile64.as_mut_ptr().cast(),
+                src.as_ptr().cast_mut(),
+                &col_strips[..count],
+                y_line,
+                BLOCK_LINES - 1,
+                row_pitch,
+            )
+        };
+        count
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let paired = 0;
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
@@ -1577,7 +1723,7 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
     let s3 = src[3 * row_pitch..][..strip_bytes].as_chunks::<16>().0;
     assert!(tile64.len() == BLOCK_LINES);
     assert!(s0.len() == n && s1.len() == n && s2.len() == n && s3.len() == n);
-    for i in 0..n {
+    for i in paired..n {
         let idx = y_line | usize::from(col_strips[i]);
         debug_assert!(idx < BLOCK_LINES);
         let chunks = tile64[idx & mask].as_chunks_mut::<16>().0;
@@ -1600,10 +1746,28 @@ fn detile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usiz
     if STRIP == 64 && RUN == 32 && col_strips.len() >= 2 && has_avx512bw() {
         // SAFETY: `STRIP == 64` so `&[[u8; STRIP]]` has identical layout to `&[[u8; 64]]`,
         // and `has_avx512bw()` confirmed AVX-512F/BW/VL support.
-        let tile64 = unsafe { std::slice::from_raw_parts(tile.as_ptr().cast::<[u8; 64]>(), tile.len()) };
+        let tile64 =
+            unsafe { std::slice::from_raw_parts(tile.as_ptr().cast::<[u8; 64]>(), tile.len()) };
         unsafe {
             detile_strip_2x32_avx512::<BLOCK_CHUNKS>(tile64, col_strips, y_chunk, dst, row_pitch);
         }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if STRIP == 64 && RUN == 32 && use_avx2() {
+        assert!(tile.len() == BLOCK_CHUNKS && row_pitch >= col_strips.len() * 32);
+        assert!(dst.len() >= row_pitch + col_strips.len() * 32);
+        // SAFETY: AVX2 and bounds checked; the source pointer is read only.
+        unsafe {
+            strip_2x32_avx2::<true>(
+                tile.as_ptr().cast_mut().cast(),
+                dst.as_mut_ptr(),
+                col_strips,
+                y_chunk,
+                BLOCK_CHUNKS - 1,
+                row_pitch,
+            )
+        };
         return;
     }
     let mask = BLOCK_CHUNKS - 1;
@@ -1634,10 +1798,29 @@ fn tile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usize>
     if STRIP == 64 && RUN == 32 && col_strips.len() >= 2 && has_avx512bw() {
         // SAFETY: `STRIP == 64` so `&mut [[u8; STRIP]]` has identical layout to `&mut [[u8; 64]]`,
         // and `has_avx512bw()` confirmed AVX-512F/BW/VL support.
-        let tile64 = unsafe { std::slice::from_raw_parts_mut(tile.as_mut_ptr().cast::<[u8; 64]>(), tile.len()) };
+        let tile64 = unsafe {
+            std::slice::from_raw_parts_mut(tile.as_mut_ptr().cast::<[u8; 64]>(), tile.len())
+        };
         unsafe {
             tile_strip_2x32_avx512::<BLOCK_CHUNKS>(tile64, col_strips, y_chunk, src, row_pitch);
         }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if STRIP == 64 && RUN == 32 && use_avx2() {
+        assert!(tile.len() == BLOCK_CHUNKS);
+        assert!(src.len() >= row_pitch + col_strips.len() * 32);
+        // SAFETY: AVX2 and bounds checked; the source pointer is read only.
+        unsafe {
+            strip_2x32_avx2::<false>(
+                tile.as_mut_ptr().cast(),
+                src.as_ptr().cast_mut(),
+                col_strips,
+                y_chunk,
+                BLOCK_CHUNKS - 1,
+                row_pitch,
+            )
+        };
         return;
     }
     let mask = BLOCK_CHUNKS - 1;
@@ -1674,7 +1857,9 @@ fn copy_row_runs<const N: usize, const DETILE: bool>(
             let lin_row = block.lin_base + ly * block.row_pitch;
             // SAFETY: `has_avx512bw()` confirmed AVX-512F/BW/VL support at runtime.
             unsafe {
-                copy_row_runs_64_avx512::<DETILE>(src, dst, block, col_runs, yz_run, lin_row, row_bytes);
+                copy_row_runs_64_avx512::<DETILE>(
+                    src, dst, block, col_runs, yz_run, lin_row, row_bytes,
+                );
             }
         }
         return;
@@ -1794,7 +1979,14 @@ impl Texture {
             1
         };
         let mips = match desc.mips {
-            0 => 32 - desc.width.max(desc.height).max(depth3d).max(1).leading_zeros(),
+            0 => {
+                32 - desc
+                    .width
+                    .max(desc.height)
+                    .max(depth3d)
+                    .max(1)
+                    .leading_zeros()
+            }
             n => n,
         };
         let plane = |bytes| Desc {
@@ -1836,6 +2028,157 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_avx2_texture_strips() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        use std::{hint::black_box, time::Instant};
+        let tile = [[0x38u8; 64]; 64];
+        let columns: Vec<u16> = (0..32).collect();
+        let pitch = 32 * 16;
+        let mut out = vec![0u8; 4 * pitch];
+        let count = 50_000;
+        let start = Instant::now();
+        for _ in 0..count {
+            let tile = black_box(&tile);
+            let out = black_box(&mut out);
+            for (i, &column) in columns.iter().enumerate() {
+                for row in 0..4 {
+                    out[row * pitch + i * 16..row * pitch + i * 16 + 16]
+                        .copy_from_slice(&tile[column as usize][row * 16..row * 16 + 16]);
+                }
+            }
+        }
+        let scalar = start.elapsed().as_nanos();
+        let start = Instant::now();
+        for _ in 0..count {
+            unsafe {
+                strip_pairs_avx2::<true>(
+                    black_box(tile.as_ptr()).cast_mut().cast(),
+                    black_box(out.as_mut_ptr()),
+                    black_box(&columns),
+                    0,
+                    63,
+                    pitch,
+                )
+            };
+        }
+        let avx = start.elapsed().as_nanos();
+        eprintln!(
+            "texture 4x16 detile: scalar={:.1} ns AVX2={:.1} ns speedup={:.2}x",
+            scalar as f64 / count as f64,
+            avx as f64 / count as f64,
+            scalar as f64 / avx as f64
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_two_row_strips_match_reference() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in 1..13 {
+            let pitch = n * 32 + 11;
+            let columns: Vec<u16> = (0..n).map(|i| ((i * 5) % 16) as u16).collect();
+            let mut original = [[0u8; 64]; 16];
+            for (i, line) in original.iter_mut().enumerate() {
+                for (j, b) in line.iter_mut().enumerate() {
+                    *b = (i * 13 + j * 7) as u8;
+                }
+            }
+            let mut expected = vec![0xA5; 2 * pitch];
+            for (i, &column) in columns.iter().enumerate() {
+                for row in 0..2 {
+                    expected[row * pitch + i * 32..row * pitch + i * 32 + 32]
+                        .copy_from_slice(&original[column as usize][row * 32..row * 32 + 32]);
+                }
+            }
+            let mut actual = vec![0xA5; 2 * pitch];
+            detile_strip_2::<64, 32, 16>(&original, &columns, 0, &mut actual, pitch);
+            assert_eq!(actual, expected);
+            let mut expected_tile = [[0x5Au8; 64]; 16];
+            for (i, &column) in columns.iter().enumerate() {
+                for row in 0..2 {
+                    expected_tile[column as usize][row * 32..row * 32 + 32].copy_from_slice(
+                        &expected[row * pitch + i * 32..row * pitch + i * 32 + 32],
+                    );
+                }
+            }
+            let mut actual_tile = [[0x5Au8; 64]; 16];
+            tile_strip_2::<64, 32, 16>(&mut actual_tile, &columns, 0, &expected, pitch);
+            assert_eq!(actual_tile, expected_tile);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_strip_pairs_match_scalar_for_varied_columns_and_pitches() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in 2..12 {
+            let pitch = n * 16 + 13;
+            let columns: Vec<u16> = (0..n).map(|i| ((i * 7) % 16) as u16).collect();
+            let mut original = [[0u8; 64]; 16];
+            for (i, line) in original.iter_mut().enumerate() {
+                for (j, b) in line.iter_mut().enumerate() {
+                    *b = (i * 17 + j * 3) as u8;
+                }
+            }
+            let mut expected = vec![0xA5; 4 * pitch];
+            for (i, &column) in columns.iter().enumerate() {
+                for row in 0..4 {
+                    expected[row * pitch + i * 16..row * pitch + i * 16 + 16]
+                        .copy_from_slice(&original[column as usize][row * 16..row * 16 + 16]);
+                }
+            }
+            let mut actual = vec![0xA5; 4 * pitch];
+            detile_strip_4x16::<16>(&original, &columns, 0, &mut actual, pitch);
+            assert_eq!(actual, expected);
+            let mut expected_tile = [[0x5Au8; 64]; 16];
+            for (i, &column) in columns.iter().enumerate() {
+                for row in 0..4 {
+                    expected_tile[column as usize][row * 16..row * 16 + 16].copy_from_slice(
+                        &expected[row * pitch + i * 16..row * pitch + i * 16 + 16],
+                    );
+                }
+            }
+            let mut actual_tile = [[0x5Au8; 64]; 16];
+            tile_strip_4x16::<16>(&mut actual_tile, &columns, 0, &expected, pitch);
+            assert_eq!(actual_tile, expected_tile);
+        }
+    }
+
+    #[test]
+    fn tile_strips_allow_overlapping_source_rows() {
+        let cols = [0u16, 1, 2];
+        let src: Vec<u8> = (0..256).map(|i| (i * 13) as u8).collect();
+        let mut tile = [[0u8; 64]; 16];
+        tile_strip_4x16::<16>(&mut tile, &cols, 0, &src, 24);
+        for (i, &col) in cols.iter().enumerate() {
+            for row in 0..4 {
+                assert_eq!(
+                    &tile[col as usize][row * 16..row * 16 + 16],
+                    &src[row * 24 + i * 16..row * 24 + i * 16 + 16]
+                );
+            }
+        }
+        let mut tile = [[0u8; 64]; 16];
+        tile_strip_2::<64, 32, 16>(&mut tile, &cols, 0, &src, 48);
+        for (i, &col) in cols.iter().enumerate() {
+            for row in 0..2 {
+                assert_eq!(
+                    &tile[col as usize][row * 32..row * 32 + 32],
+                    &src[row * 48 + i * 32..row * 48 + i * 32 + 32]
+                );
+            }
+        }
+    }
 
     #[test]
     fn volume_depth_pitch_must_cover_the_last_active_row() {
@@ -1933,7 +2276,12 @@ mod tests {
         }
         ranges.sort_by_key(|r| r.0);
         for w in ranges.windows(2) {
-            assert!(w[0].1 <= w[1].0, "overlapping mips: {:?} vs {:?}", w[0], w[1]);
+            assert!(
+                w[0].1 <= w[1].0,
+                "overlapping mips: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
         }
         assert!(ranges.iter().all(|&(start, _)| start >= l.alignment));
     }
@@ -1990,9 +2338,13 @@ mod tests {
                 .map(|i| ((i * 31 + 7) & 0xff) as u8)
                 .collect();
             let mut tiled = vec![0u8; layout.size as usize];
-            layout.tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
+            layout
+                .tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch)
+                .unwrap();
             let mut round = vec![0u8; linear.len()];
-            layout.detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch).unwrap();
+            layout
+                .detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch)
+                .unwrap();
             assert_eq!(round, linear);
         }
     }
@@ -2603,27 +2955,51 @@ mod tests {
         let layout = Layout::new(&d).expect("valid 3D thick layout");
         assert!(layout.thick);
         let m = &layout.mips[0];
-        let tiled_src: Vec<u8> = (0..layout.size as usize).map(|i| (i * 31 + 7) as u8).collect();
+        let tiled_src: Vec<u8> = (0..layout.size as usize)
+            .map(|i| (i * 31 + 7) as u8)
+            .collect();
         let mut linear = vec![0u8; (m.width * m.height * m.depth * 4) as usize];
         let mut tiled_dst = vec![0u8; layout.size as usize];
         let row_pitch = (m.width * 4) as usize;
         let depth_pitch = row_pitch * m.height as usize;
 
         // Warmup
-        layout.detile(&tiled_src, 0, 0, &mut linear, row_pitch, depth_pitch).unwrap();
-        layout.tile(&mut tiled_dst, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
+        layout
+            .detile(&tiled_src, 0, 0, &mut linear, row_pitch, depth_pitch)
+            .unwrap();
+        layout
+            .tile(&mut tiled_dst, 0, 0, &linear, row_pitch, depth_pitch)
+            .unwrap();
         assert_eq!(tiled_src, tiled_dst);
 
         let iters = 64u32;
         let t0 = Instant::now();
         for _ in 0..iters {
-            layout.detile(black_box(&tiled_src), 0, 0, black_box(&mut linear), row_pitch, depth_pitch).unwrap();
+            layout
+                .detile(
+                    black_box(&tiled_src),
+                    0,
+                    0,
+                    black_box(&mut linear),
+                    row_pitch,
+                    depth_pitch,
+                )
+                .unwrap();
         }
         let detile_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
         for _ in 0..iters {
-            layout.tile(black_box(&mut tiled_dst), 0, 0, black_box(&linear), row_pitch, depth_pitch).unwrap();
+            layout
+                .tile(
+                    black_box(&mut tiled_dst),
+                    0,
+                    0,
+                    black_box(&linear),
+                    row_pitch,
+                    depth_pitch,
+                )
+                .unwrap();
         }
         let tile_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let mb = (linear.len() as f64 * f64::from(iters)) / (1024.0 * 1024.0);

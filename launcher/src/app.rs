@@ -544,19 +544,31 @@ impl LauncherApp {
     }
 
     fn poll(&mut self) {
+        let mut finished = false;
         if let Some(g) = &self.game {
             while let Ok(ev) = g.rx.try_recv() {
                 match ev {
                     Event::Line(l) => self.game_log.push(l),
-                    Event::Exit(code) => self.game_exit = Some(code),
+                    Event::Exit(code) => {
+                        self.game_exit = Some(code);
+                        self.message = Some((
+                            format!(
+                                "Game exited with code {}; still collecting its output...",
+                                exit_text(code)
+                            ),
+                            if code == Some(0) { GREEN } else { ORANGE },
+                        ));
+                    }
+                    Event::OutputDone => finished = true,
                 }
             }
             if self.game_log.len() > 20_000 {
                 self.game_log.drain(..self.game_log.len() - 20_000);
             }
         }
-        if let Some(code) = self.game_exit
+        if finished
             && self.game.is_some()
+            && let Some(code) = self.game_exit
         {
             self.game = None;
             self.closing = None;
@@ -2221,6 +2233,28 @@ impl LauncherApp {
             }
             Err(e) => self.message = Some((format!("Report zip not written: {e}"), RED)),
         }
+    }
+
+    /// The "PS5 Pro" preset (`recommend::ps5_pro`) on the Series X texture pool (6,236 MiB).
+    fn apply_ps5_pro(&mut self) -> usize {
+        self.user.console = ConsoleChoice::SeriesX;
+        self.rederive();
+        let data = self.d.facts.paths.data_dir.clone();
+        let mut n = 0;
+        for (k, v) in crate::recommend::ps5_pro(&self.hw) {
+            if self.game_page.propose(&data, k, v) {
+                n += 1;
+            }
+        }
+        self.message = Some((
+            if n == 0 {
+                "Already on the PS5 Pro preset (Series X texture pool).".to_owned()
+            } else {
+                format!("PS5 Pro preset (Series X): {n} game settings changed (see Game settings); saved at the next Play.")
+            },
+            GREEN,
+        ));
+        n
     }
 
     /// The "Best" preset (`recommend::best`) as unsaved game settings, saved at the next Play.

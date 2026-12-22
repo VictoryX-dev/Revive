@@ -600,7 +600,10 @@ pub fn view(c: &mut Core) -> Value {
     };
     let dq = differ(c, Profile::Quality);
     let dp = differ(c, Profile::Performance);
-    let matching = if dq == 0 {
+    let dpro = differ(c, Profile::Ps5Pro);
+    let matching = if dpro == 0 && c.user.console == ConsoleChoice::SeriesX {
+        Some(Profile::Ps5Pro)
+    } else if dq == 0 {
         Some(Profile::Quality)
     } else if dp == 0 {
         Some(Profile::Performance)
@@ -634,10 +637,15 @@ pub fn view(c: &mut Core) -> Value {
             "recommended": rec_p.name(),
             "matching": matching.map(Profile::name),
             "base": base.name(),
-            "differ": if base == Profile::Quality { dq } else { dp },
+            "differ": match base {
+                Profile::Quality => dq,
+                Profile::Performance => dp,
+                Profile::Ps5Pro => dpro,
+            },
             "items": [
                 {"name": "Quality", "desc": "The best picture with a good frame rate: Ultra Quality upscaling, light sharpening, no frame generation."},
                 {"name": "Performance", "desc": "More frames per second: upscaling quality by your card and screen, console and memory on auto, 60 fps."},
+                {"name": "PS5 Pro", "desc": "High visual preset on the Series X 6,236 MiB texture pool: ultra RT structures, distant RT shadows, long shadows; keeps HDR/display."},
             ],
         },
         "categories": categories,
@@ -909,5 +917,11 @@ mod tests {
             assert_eq!(PromptsChoice::ALL.iter().find(|x| prompts_word(**x) == prompts_word(p)), Some(&p));
         }
         assert_eq!(DisplayChoice::ALL.len(), 4);
+    }
+
+    #[test]
+    fn ps5_pro_profile_name_and_parse() {
+        assert_eq!(Profile::parse("PS5 Pro"), Some(Profile::Ps5Pro));
+        assert_eq!(Profile::Ps5Pro.name(), "PS5 Pro");
     }
 }

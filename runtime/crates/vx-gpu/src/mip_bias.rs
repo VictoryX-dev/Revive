@@ -205,7 +205,9 @@ fn apply_mode(
 
     let filter = desc.Filter.0 as u32;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    // D3D12 selects comparison sampling through Filter. Ordinary filters can carry
+    // an unused ComparisonFunc, including ALWAYS from CreateSamplerX (VODKA #4160).
+    let verdict = if reduction == 1 {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -433,23 +435,26 @@ mod tests {
     #[test]
     fn auto_replaces_console_secondary_bias_without_double_biasing() {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
-        // Title already put -1.585 (Quality 2/3) into word 12 and +0.25 native bias in word 11.
-        let (desc, native) = console_desc(|w| {
+        // By default `VICTORYX_SECONDARY_BIAS` is opt-in off (VODKA #3853), so word 12 is omitted.
+        let (desc_default, native) = console_desc(|w| {
             w[11] = 0.25f32.to_bits();
             w[12] = (-1.5849625f32).to_bits();
         });
-        assert!(close(desc.MipLODBias, -1.335));
+        assert!(close(desc_default.MipLODBias, 0.25), "got {}", desc_default.MipLODBias);
+        // Simulate `VICTORYX_SECONDARY_BIAS=1` where word 12 (-1.585) was already applied.
+        let desc = D3D12_SAMPLER_DESC { MipLODBias: 0.25 - 1.5849625, ..desc_default };
         // Auto computes from native (0.25), NOT from -1.335 (which would double-bias to -2.92!).
         let (out, verdict) = apply_mode(desc, Mode::Auto, Some(2.0 / 3.0), Some(native));
         assert!(close(out.MipLODBias, 0.25 - 1.5849625), "got {}", out.MipLODBias);
         assert!(matches!(verdict, Verdict::Same | Verdict::Changed));
 
-        // At Ultra Performance (1/3), word 12 was hardware-clamped at -2.0; Auto lifts it to -2.585!
-        let (desc_up, native_up) = console_desc(|w| {
+        // At Ultra Performance (1/3), word 12 clamped at -2.0; Auto lifts it to -2.585!
+        let (desc_up_default, native_up) = console_desc(|w| {
             w[11] = 0.0f32.to_bits();
-            w[12] = (-2.5849625f32).to_bits(); // clamped to -2.0 by console::level_bias
+            w[12] = (-2.5849625f32).to_bits();
         });
-        assert_eq!(desc_up.MipLODBias, -2.0);
+        assert_eq!(desc_up_default.MipLODBias, 0.0);
+        let desc_up = D3D12_SAMPLER_DESC { MipLODBias: -2.0, ..desc_up_default };
         let (out_up, verdict_up) = apply_mode(desc_up, Mode::Auto, Some(1.0 / 3.0), Some(native_up));
         assert_eq!(verdict_up, Verdict::Changed);
         assert!(close(out_up.MipLODBias, -2.585), "got {}", out_up.MipLODBias);
@@ -491,6 +496,42 @@ mod tests {
             w[13] = 8;
         });
         assert_eq!(apply_mode(aniso, Mode::Auto, Some(0.5), Some(native)).1, Verdict::Changed);
+    }
+
+    #[test]
+    fn normal_filters_ignore_unused_comparison_functions() {
+        for (min, mag) in [(1, 1), (3, 3)] {
+            let (plain, native) = console_desc(|w| {
+                w[1] = mag;
+                w[2] = min;
+                w[16] = 8;
+            });
+            for func in 1..=8 {
+                let mut input = plain;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                let (out, verdict) = apply_mode(input, Mode::Offset(-0.5), None, Some(native));
+                assert_eq!(verdict, Verdict::Changed, "min={min} mag={mag} func={func}");
+                assert_eq!(out.MipLODBias, -0.5);
+                assert_eq!(apply_mode(input, Mode::Offset(0.0), None, Some(native)).1, Verdict::Same);
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_and_reduction_filters_always_keep_their_bias() {
+        for mode in 0..=2 {
+            let (base, native) = console_desc(|w| {
+                w[5] = mode;
+                w[11] = 0.25f32.to_bits();
+                w[16] = 4;
+            });
+            let expected = if mode == 0 { Verdict::Comparison } else { Verdict::Reduction };
+            for func in 1..=8 {
+                let mut input = base;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                assert_eq!(apply_mode(input, Mode::Offset(-1.0), None, Some(native)), (input, expected));
+            }
+        }
     }
 
     #[test]

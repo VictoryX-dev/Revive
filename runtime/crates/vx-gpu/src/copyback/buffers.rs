@@ -671,6 +671,19 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            width = d.Width,
+            height = d.Height,
+            format = d.Format.0,
+            level,
+            pitch,
+            block_pitch = footprint.Footprint.RowPitch,
+            rows,
+            "copies back: a readback item of a texture the card writes got a block"
+        );
+    }
     kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
     Ok(data)
 }
@@ -705,6 +718,48 @@ pub fn item_free(block: usize) -> bool {
     add(ITEMS_FREED, 1);
     release(b.block);
     true
+}
+
+/// Computes adjusted `(row_pitch, slice_pitch)` for a title `LinearLayout`
+/// reading directly from a layer-owned `ItemBlock` whose D3D12 `RowPitch`
+/// exceeds the unpadded row width.
+pub fn linear_layout_pitches(
+    orig_pitch: u32,
+    orig_rows: u32,
+    block_pitch: u32,
+    block_rows: u32,
+) -> Option<(u32, u32)> {
+    if block_pitch > orig_pitch && block_rows == orig_rows && block_rows > 0 {
+        Some((block_pitch, block_pitch.checked_mul(block_rows)?))
+    } else {
+        None
+    }
+}
+
+/// Returns `(RowPitch, rows)` if `block` is a live layer-owned `ItemBlock`.
+pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    if block == 0 {
+        return None;
+    }
+    kept().items.get(&block).map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+}
+
+#[cfg(test)]
+mod photo_layout_tests {
+    use super::*;
+
+    #[test]
+    fn linear_layout_only_expands_matching_padded_rows_without_overflow() {
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 536), Some((3584, 1_921_024)));
+        assert_eq!(linear_layout_pitches(3840, 536, 3840, 536), None);
+        assert_eq!(linear_layout_pitches(3840, 536, 3584, 536), None);
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 134), None);
+        assert_eq!(linear_layout_pitches(3456, 0, 3584, 0), None);
+        assert_eq!(linear_layout_pitches(1, 2, 1 << 31, 2), None);
+        assert_eq!(linear_layout_pitches(1, 1, u32::MAX, 1), Some((u32::MAX, u32::MAX)));
+        assert_eq!(item_pitch_and_rows(0), None);
+        assert_eq!(item_pitch_and_rows(usize::MAX), None);
+    }
 }
 
 // ----- The check (diagnostics) -----

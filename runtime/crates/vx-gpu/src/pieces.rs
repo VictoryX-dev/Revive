@@ -128,12 +128,33 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
+/// The bytes of a large buffer that get their memory together: 2 MiB on a tight
+/// card (`crate::heaps::geometry_tight`), else 4 MiB; `VICTORYX_GEOMETRY_CHUNK_MB`
+/// (`1`, `2`, or `4`) overrides. Latched once per run (`vodka-rdna 802c39c0`).
 const CHUNK: u64 = 4 << 20;
+const TIGHT_CHUNK: u64 = 2 << 20;
+
+fn parse_geometry_chunk(raw: Option<&str>, tight: bool) -> u64 {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb @ (1 | 2 | 4)) => mb << 20,
+        _ if tight => TIGHT_CHUNK,
+        _ => CHUNK,
+    }
+}
+
+pub(crate) fn geometry_sizing() -> (u64, bool) {
+    static SIZING: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
+    *SIZING.get_or_init(|| {
+        let tight = crate::heaps::geometry_tight();
+        let chunk = parse_geometry_chunk(std::env::var("VICTORYX_GEOMETRY_CHUNK_MB").ok().as_deref(), tight);
+        tracing::info!(
+            chunk_mb = chunk >> 20,
+            tight,
+            "streamed geometry: tile chunk size chosen (VICTORYX_GEOMETRY_CHUNK_MB=1|2|4 overrides)"
+        );
+        (chunk, tight)
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -425,7 +446,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                geometry_sizing().0,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

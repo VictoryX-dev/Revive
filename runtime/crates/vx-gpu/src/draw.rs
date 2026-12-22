@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -2559,6 +2561,293 @@ pub(crate) fn input_report(frames: f64) {
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum named slot count before [`State::heap_buffers`] fans out to
+/// [`HeapPassPool`].
+#[cfg(any(not(feature = "diagnostics"), test))]
+const HEAP_PASS_MIN_PARALLEL: usize = 192;
+/// Number of `slots` indices claimed per `fetch_add` by each thread.
+#[cfg(any(not(feature = "diagnostics"), test))]
+const HEAP_PASS_CHUNK: usize = 32;
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+fn parse_parallel_heap_pass(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// `VICTORYX_PARALLEL_HEAP_PASS` (default on; `0`/`off`/`false`/`no` falls
+/// back to serial).
+#[cfg(not(feature = "diagnostics"))]
+fn parallel_heap_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_parallel_heap_pass(std::env::var("VICTORYX_PARALLEL_HEAP_PASS").ok().as_deref()))
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+fn heap_pass_worker_count() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    (cpus / 3).clamp(3, 6)
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+enum ResolvedSlot<T = crate::shadow::Shadow> {
+    Held,
+    Done(Option<Picked<T>>),
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[derive(Clone, Copy)]
+struct PoolJob {
+    call: unsafe fn(*const ()),
+    data: *const (),
+    workers: usize,
+}
+
+// SAFETY: `HeapPassPool::map_chunks` builds `PoolJob` only from `F: Fn() + Sync`
+// and waits until every active worker exits `call` (even on unwind) before
+// returning and letting `data` go out of scope.
+#[cfg(any(not(feature = "diagnostics"), test))]
+unsafe impl Send for PoolJob {}
+#[cfg(any(not(feature = "diagnostics"), test))]
+unsafe impl Sync for PoolJob {}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+struct DisjointMut<T>(*mut T);
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+impl<T> DisjointMut<T> {
+    #[inline]
+    fn ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+// SAFETY: `HeapPassPool::map_chunks` assigns disjoint `[start, end)` sub-ranges
+// via `AtomicUsize::fetch_add` and joins all workers before releasing `&mut [T]`.
+#[cfg(any(not(feature = "diagnostics"), test))]
+unsafe impl<T: Send> Send for DisjointMut<T> {}
+#[cfg(any(not(feature = "diagnostics"), test))]
+unsafe impl<T: Send> Sync for DisjointMut<T> {}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+struct PoolState {
+    epoch: u64,
+    job: Option<PoolJob>,
+    active_workers: usize,
+    panicked: Option<Box<dyn std::any::Any + Send + 'static>>,
+    #[cfg(test)]
+    stop: bool,
+}
+
+/// Persistent work-stealing thread pool used by [`State::heap_buffers`].
+#[cfg(any(not(feature = "diagnostics"), test))]
+struct HeapPassPool {
+    dispatch: std::sync::Mutex<()>,
+    state: std::sync::Mutex<PoolState>,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+    workers: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+impl HeapPassPool {
+    fn new(requested: usize) -> std::sync::Arc<Self> {
+        let pool = std::sync::Arc::new(Self {
+            dispatch: std::sync::Mutex::new(()),
+            state: std::sync::Mutex::new(PoolState {
+                epoch: 0,
+                job: None,
+                active_workers: 0,
+                panicked: None,
+                #[cfg(test)]
+                stop: false,
+            }),
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+            workers: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut spawned = 0usize;
+        for id in 0..requested {
+            let shared = std::sync::Arc::clone(&pool);
+            let built = std::thread::Builder::new()
+                .name(format!("vx-heap-pass-{spawned}"))
+                .spawn(move || shared.worker_loop(spawned));
+            if built.is_ok() {
+                spawned += 1;
+            } else {
+                tracing::warn!(worker = id, "heap_pass: failed to spawn worker thread");
+            }
+        }
+        pool.workers.store(spawned, Ordering::Release);
+        pool
+    }
+
+    fn worker_loop(&self, worker_id: usize) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+                THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            // Keep parallel heap-pass workers off EcoQoS and above normal so a
+            // preempted worker never stalls the owner and closing lists.
+            unsafe {
+                let thread = GetCurrentThread();
+                let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+                let mut throttle = THREAD_POWER_THROTTLING_STATE {
+                    Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                    StateMask: 0,
+                };
+                let _ = SetThreadInformation(
+                    thread,
+                    ThreadPowerThrottling,
+                    std::ptr::addr_of_mut!(throttle).cast(),
+                    std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+                );
+            }
+        }
+        let mut seen_epoch = 0u64;
+        loop {
+            let (epoch, job) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    #[cfg(test)]
+                    if state.stop {
+                        return;
+                    }
+                    if state.epoch != seen_epoch && state.job.is_some() {
+                        break;
+                    }
+                    state = self.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                let job = state.job.expect("checked Some above");
+                (state.epoch, job)
+            };
+            seen_epoch = epoch;
+            if worker_id >= job.workers {
+                continue;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `job.data` remains valid until `active_workers` reaches 0
+                // and `WaitGuard::drop` clears `state.job`.
+                unsafe { (job.call)(job.data) };
+            }));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(payload) = result
+                && state.panicked.is_none()
+            {
+                state.panicked = Some(payload);
+            }
+            state.active_workers -= 1;
+            if state.active_workers == 0 {
+                self.done_cv.notify_one();
+            }
+        }
+    }
+
+    fn map_chunks<T: Send, G>(
+        &self,
+        len: usize,
+        chunk_size: usize,
+        out: &mut [T],
+        init: impl Fn() -> G + Sync,
+        work: impl Fn(usize, &mut G) -> T + Sync,
+    ) -> bool {
+        assert!(len <= out.len());
+        assert!(chunk_size > 0);
+        if len == 0 {
+            return false;
+        }
+        let workers = self.workers.load(Ordering::Acquire);
+        let chunks = len.div_ceil(chunk_size);
+        let use_workers = workers.min(chunks.saturating_sub(1));
+        if use_workers == 0 {
+            let mut ctx = init();
+            for (i, dst) in out[..len].iter_mut().enumerate() {
+                *dst = work(i, &mut ctx);
+            }
+            return false;
+        }
+        let _dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let base = DisjointMut(out.as_mut_ptr());
+        let run_thread = || {
+            let mut ctx = init();
+            loop {
+                let start = next.fetch_add(chunk_size, Ordering::Relaxed);
+                if start >= len {
+                    break;
+                }
+                let end = (start + chunk_size).min(len);
+                // SAFETY: `fetch_add` assigns strictly disjoint `[start, end)`
+                // ranges inside `0..len <= out.len()`, and `out` is not touched
+                // again directly until `WaitGuard` observes `active_workers == 0`.
+                let slice = unsafe { std::slice::from_raw_parts_mut(base.ptr().add(start), end - start) };
+                for (offset, dst) in slice.iter_mut().enumerate() {
+                    *dst = work(start + offset, &mut ctx);
+                }
+            }
+        };
+        fn make_job<F: Fn() + Sync>(f: &F, workers: usize) -> PoolJob {
+            unsafe fn call<F: Fn() + Sync>(data: *const ()) {
+                // SAFETY: `WaitGuard` guarantees `data` stays alive until every
+                // active worker finishes executing `call`.
+                unsafe { (&*data.cast::<F>())() };
+            }
+            PoolJob { call: call::<F>, data: std::ptr::from_ref(f).cast::<()>(), workers }
+        }
+        struct WaitGuard<'a>(&'a HeapPassPool);
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                while state.active_workers > 0 {
+                    state = self.0.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                state.job = None;
+            }
+        }
+        let run_ref = &run_thread;
+        let guard = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.panicked = None;
+            state.active_workers = use_workers;
+            state.job = Some(make_job(run_ref, use_workers));
+            state.epoch = state.epoch.wrapping_add(1);
+            self.work_cv.notify_all();
+            WaitGuard(self)
+        };
+        let owner_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_ref));
+        drop(guard);
+        let worker_panic = self.state.lock().unwrap_or_else(|e| e.into_inner()).panicked.take();
+        if let Err(payload) = owner_result {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop = true;
+        self.work_cv.notify_all();
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn heap_pass_pool() -> &'static HeapPassPool {
+    static POOL: std::sync::OnceLock<std::sync::Arc<HeapPassPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| HeapPassPool::new(heap_pass_worker_count())).as_ref()
+}
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
@@ -4339,7 +4628,7 @@ impl State {
     ) -> u32 {
         use vx_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            USER_WINDOW_NIGHT, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -4348,6 +4637,10 @@ impl State {
         // Host zero dword added to NVIDIA graphics user-data rows (`USER_ZERO`, larpcity/larp #2811).
         if kind == USER_ZERO {
             return 0;
+        }
+        // Night-window room lighting state (`crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+        if kind == USER_WINDOW_NIGHT {
+            return crate::WINDOW_NIGHT.load(std::sync::atomic::Ordering::Relaxed);
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
@@ -5828,6 +6121,65 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let ran_parallel = {
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if parallel_heap_pass() && slots.len() >= HEAP_PASS_MIN_PARALLEL {
+                    let heap_geom = heap.geometry();
+                    let mut resolved: Vec<ResolvedSlot> = (0..slots.len()).map(|_| ResolvedSlot::Held).collect();
+                    heap_pass_pool().map_chunks(
+                        slots.len(),
+                        HEAP_PASS_CHUNK,
+                        &mut resolved,
+                        crate::descriptor::host::HeapPassWalk::enter,
+                        |n, _walk| {
+                            let index = slots[n];
+                            if host.buffer_slot_held(index) {
+                                return ResolvedSlot::Held;
+                            }
+                            let handle = heap_geom.and_then(|(start, step, end)| {
+                                start.checked_add(u64::from(index).checked_mul(step)?).filter(|&h| h < end)
+                            });
+                            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+                            if view.is_none() && host.buffer_slot_held(index) {
+                                return ResolvedSlot::Held;
+                            }
+                            let now = match (&view, handle) {
+                                (Some(view), Some(handle)) => {
+                                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                                        let copy = found.map(|((shadow, address, len), _)| {
+                                            (shadow.shared(), address, address + len)
+                                        });
+                                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                                    })
+                                }
+                                _ => None,
+                            };
+                            ResolvedSlot::Done(now)
+                        },
+                    );
+                    if alive && let Some(why) = crate::descriptor::host::device_removed() {
+                        alive = false;
+                        GONE.store(true, Ordering::Relaxed);
+                        tracing::error!(why, slots = slots.len(), "host device: removed during parallel heap pass");
+                        crate::host::log_removal_context();
+                    }
+                    for (&index, slot) in slots.iter().zip(resolved.drain(..)) {
+                        if let ResolvedSlot::Done(now) = slot {
+                            picks.update(index, now);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                false
+            }
+        };
+        if !ran_parallel {
         let _pass_walk = crate::descriptor::host::HeapPassWalk::enter();
         for (n, &index) in slots.iter().enumerate() {
             // A buffer view slot the title freed keeps what it reads until
@@ -5934,6 +6286,7 @@ impl State {
             picks.update(index, now);
         }
         drop(_pass_walk);
+        }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -6169,6 +6522,10 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let window_cull = p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         list.mark_work();
         if x > crate::indirect::PART
             && let Some((param, dword)) = group_base(p)
@@ -6189,6 +6546,9 @@ impl State {
         } else {
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
+        }
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
         }
         list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
@@ -7597,17 +7957,36 @@ impl State {
             return Some(first);
         }
         let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
-        // Return any unused tail from the old bundle batch to `self.singles`
-        // so single descriptors can consume it rather than stranding slots.
+        self.hold_bundle_batch(heap_key, first, n, taken);
+        Some(first)
+    }
+
+    fn hold_bundle_batch(&mut self, heap_key: usize, first: u32, n: u32, taken: u32) {
+        self.dynamic.push((heap_key, first, taken));
+        // An exact allocation (e.g. a 48-view SRV bundle) has no tail to
+        // cache. Replacing `bundle_slots` would strand its existing slots.
+        if taken == n {
+            return;
+        }
+        let remaining = first + n..first + taken;
+        // Preserve the larger tail in `bundle_slots` for future bundles and
+        // push the shorter tail to `self.singles` so nothing is stranded (VODKA #4007).
+        if self.bundle_slots.heap == heap_key && self.bundle_slots.remaining.len() > remaining.len() {
+            if !remaining.is_empty() {
+                if self.singles.0 != heap_key {
+                    self.singles = (heap_key, Vec::new());
+                }
+                self.singles.1.extend(remaining.rev());
+            }
+            return;
+        }
         if self.bundle_slots.heap == heap_key && !self.bundle_slots.remaining.is_empty() {
             if self.singles.0 != heap_key {
                 self.singles = (heap_key, Vec::new());
             }
             self.singles.1.extend(self.bundle_slots.remaining.clone().rev());
         }
-        self.dynamic.push((heap_key, first, taken));
-        self.bundle_slots = SingleSlots { heap: heap_key, remaining: first + n..first + taken };
-        Some(first)
+        self.bundle_slots = SingleSlots { heap: heap_key, remaining };
     }
 
     /// The first of the consecutive slots that hold the views of `bundle`
@@ -9755,7 +10134,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -9995,6 +10374,15 @@ impl State {
             why("no host signature");
             return false;
         };
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            let records = water::Records { address: arguments, bytes: len, buffer_start: args.span().0 };
+            self.water_arguments(p, &records, args.span())
+                .filter(|r| !r.needs_split || group_base(p).is_some())
+        } else {
+            None
+        };
+        let water_split = Self::water_split(water.as_ref(), p);
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -10007,13 +10395,24 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let native_large_1d = based.is_some()
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| water_split.is_none());
+        let native_large_1d = water_split.is_none()
+            && based.is_some()
             && exempt.is_none()
             && crate::host::host().is_some_and(|h| crate::byteviews::skip_indirect_split(&h.device));
-        let parts = based
-            .filter(|_| exempt.is_none() && !native_large_1d)
+        let parts = water_split
+            .or_else(|| based.filter(|_| exempt.is_none() && !native_large_1d))
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Ahead of the refresh, any rectangle expansion and the fetch. It
+        // advances `indirect_epoch`, so nothing cached of these arguments or
+        // the shaders' inputs from before it is reused.
+        if needs_window_mask_wait(
+            p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
+            window_fence_enabled,
+        ) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -10103,6 +10502,11 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        let window_cull =
+            kind == DISPATCH && p.stages.first().is_some_and(|s| s.shader.hash == WINDOW_CULL);
+        if window_cull {
+            crate::barriers::prepare_window_cull(list);
+        }
         list.mark_work();
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
@@ -10124,6 +10528,9 @@ impl State {
                 )
             }
         };
+        if window_cull {
+            crate::barriers::finish_window_cull(list);
+        }
         list.bump_indirect_epoch();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -10214,6 +10621,39 @@ fn split_report(frames: f64) {
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
+}
+
+/// `CS_DistanceWindowEmissivesCulling` (`crsN/crsn-nightlight-fix`, GPL-3.0-or-later).
+const WINDOW_CULL: &str = "a1f6cdf8874960a9";
+
+/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
+/// and instances the distant window culling dispatch wrote (VODKA #4360 / #3340).
+const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
+
+/// Whether an indirect draw by `stages` (stage, title hash) needs
+/// [`crate::barriers::Wait::WindowMask`] ahead of it. The switch is asked
+/// only for the one program: every other execution compares and goes on.
+#[inline]
+fn needs_window_mask_wait<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
+}
+
+fn window_fence_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `VICTORYX_WINDOW_FENCE=0` leaves the distant windows to the title's barriers.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_setting(std::env::var("VICTORYX_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(on, "distant windows: barrier before their indirect draws (VICTORYX_WINDOW_FENCE)");
+        on
+    })
 }
 
 /// Where a compute pipeline's program takes the number of its first thread
@@ -10920,6 +11360,16 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// Whether `count` vertices starting at `first` with byte `stride` fit inside
+/// a vertex buffer of `size` bytes without `u32` addition or `u64` multiply
+/// wrapping (ported from `skuza-oss/vodka` `de38e0d`, GPL-3.0-or-later).
+#[inline]
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    (u64::from(first) + u64::from(count))
+        .checked_mul(stride)
+        .is_some_and(|bytes| bytes <= size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10942,6 +11392,17 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn rectangles_refuse_a_vertex_range_whose_u32_sum_wraps() {
+        let (first, count, stride, size) = (0xffff_fff0u32, 0x20u32, 4u64, 4096u64);
+        // The u32 sum wraps to 16 vertices, 64 bytes: inside the buffer.
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64);
+        assert!(!vertices_fit(first, count, stride, size));
+        assert!(vertices_fit(100, 300, 16, 6400));
+        assert!(!vertices_fit(100, 301, 16, 6400));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX));
     }
 }
 
@@ -12448,5 +12909,79 @@ mod promoted_stage_cache_tests {
                 .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parallel_heap_pass_parses_defaults_and_maps_disjoint_chunks() {
+        assert!(parse_parallel_heap_pass(None));
+        assert!(parse_parallel_heap_pass(Some("")));
+        assert!(parse_parallel_heap_pass(Some("1")));
+        assert!(!parse_parallel_heap_pass(Some("0")));
+        assert!(!parse_parallel_heap_pass(Some("off")));
+        assert!(!parse_parallel_heap_pass(Some("FALSE")));
+        assert!(!parse_parallel_heap_pass(Some(" no ")));
+
+        let pool = HeapPassPool::new(3);
+        let len = HEAP_PASS_MIN_PARALLEL + 77;
+        let mut out = vec![0usize; len];
+        let parallel = pool.map_chunks(len, HEAP_PASS_CHUNK, &mut out, || 10usize, |i, bias| i * 3 + *bias);
+        assert!(parallel);
+        for (i, &val) in out.iter().enumerate() {
+            assert_eq!(val, i * 3 + 10);
+        }
+        // Small slice stays on owner thread.
+        let mut small = vec![0usize; 16];
+        assert!(!pool.map_chunks(16, HEAP_PASS_CHUNK, &mut small, || 0usize, |i, _| i + 1));
+        assert_eq!(small, (1..=16).collect::<Vec<_>>());
+        pool.shutdown();
+    }
+
+    #[test]
+    fn window_fence_defaults_on_and_zero_disables_it() {
+        for on in [None, Some(""), Some("1"), Some("unknown")] {
+            assert!(window_fence_setting(on), "{on:?}");
+        }
+        for off in ["0", " 0 \n", "off", "false", "no"] {
+            assert!(!window_fence_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn window_mask_wait_is_only_for_the_distant_window_pixel_shader() {
+        for geometry in ["vertex", "mesh"] {
+            let target = [(geometry, "1111111111111111"), ("pixel", "a09dcf112c9345a7")];
+            assert!(needs_window_mask_wait(target.into_iter(), || true));
+            assert!(!needs_window_mask_wait(target.into_iter(), || false));
+        }
+        // Nothing else gets a barrier, or as much as asks the switch.
+        let others: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("compute", "2dc364df5d3278b8")],
+            &[("compute", "a09dcf112c9345a7")],
+            &[("mesh", "a09dcf112c9345a7"), ("pixel", "0000000000000000")],
+            &[("vertex", "1111111111111111"), ("pixel", "a09dcf112c9345a6")],
+            &[("vertex", "a09dcf112c9345a7")],
+        ];
+        for stages in others {
+            let wait = needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}"));
+            assert!(!wait, "{stages:?}");
+        }
+    }
+
+    #[test]
+    fn exact_bundle_refill_preserves_unused_descriptor_range() {
+        let mut state = State::default();
+        // Seed a batch with 39 unused slots (25..64).
+        state.hold_bundle_batch(1, 0, 25, 64);
+        assert_eq!(state.bundle_slots.remaining, 25..64);
+        // An exact 48-view allocation must keep 25..64 intact in bundle_slots.
+        state.hold_bundle_batch(1, 64, 48, 48);
+        assert_eq!(state.bundle_slots.remaining, 25..64);
+        assert!(state.singles.1.is_empty());
+        // A smaller new tail (112+25..112+32 = 7 slots) keeps the larger 25..64 run
+        // in bundle_slots and hands the 7-slot tail to singles.
+        state.hold_bundle_batch(1, 112, 25, 32);
+        assert_eq!(state.bundle_slots.remaining, 25..64);
+        assert_eq!(state.singles.1.len(), 7);
     }
 }

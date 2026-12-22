@@ -92,3 +92,52 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
+
+#[test]
+fn d16_s8_depth_bias_scales_in_both_subobject_orders() {
+    use super::{D16_S8, GraphicsState};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC;
+
+    #[repr(C)]
+    struct RastSub {
+        kind: u32,
+        desc: D3D12_RASTERIZER_DESC,
+    }
+    #[repr(C)]
+    struct DsvSub {
+        kind: u32,
+        format: u32,
+    }
+
+    let rast = RastSub {
+        kind: 10,
+        desc: D3D12_RASTERIZER_DESC { DepthBias: -3, ..Default::default() },
+    };
+    let d16 = DsvSub { kind: 16, format: D16_S8 };
+    let d32 = DsvSub { kind: 16, format: 41 }; // DXGI_FORMAT_D32_FLOAT
+
+    // Rasterizer before DSV format
+    let mut g = GraphicsState::default();
+    unsafe {
+        assert!(g.read(10, (&rast as *const RastSub).cast()));
+        assert_eq!(g.rasterizer.DepthBias, -3);
+        assert!(g.read(16, (&d16 as *const DsvSub).cast()));
+    }
+    assert_eq!(g.rasterizer.DepthBias, -768);
+
+    // DSV format before rasterizer
+    let mut g = GraphicsState::default();
+    unsafe {
+        assert!(g.read(16, (&d16 as *const DsvSub).cast()));
+        assert!(g.read(10, (&rast as *const RastSub).cast()));
+    }
+    assert_eq!(g.rasterizer.DepthBias, -768);
+
+    // D32_FLOAT stays unscaled
+    let mut g = GraphicsState::default();
+    unsafe {
+        assert!(g.read(16, (&d32 as *const DsvSub).cast()));
+        assert!(g.read(10, (&rast as *const RastSub).cast()));
+    }
+    assert_eq!(g.rasterizer.DepthBias, -3);
+}

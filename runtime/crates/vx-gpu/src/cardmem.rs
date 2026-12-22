@@ -113,11 +113,34 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+// Leave room for a map load and the first generated frames on resume
+// (ported from `skuza/vodka` `f994df72`, GPL-3.0-or-later).
+fn fg_headroom(generated: u32) -> u64 {
+    match generated {
+        0 => 0,
+        n => (384 + 64 * u64::from(n - 1)) << 20,
+    }
+}
+
+fn target_for(budget: u64, headroom: u64) -> u64 {
+    budget.saturating_sub((budget / 16).max(MARGIN_LEAST)).saturating_sub(headroom)
+}
+
+fn configured_fg_headroom() -> u64 {
+    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::generated_each()))
+}
+
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`], plus any active frame-generation burst
+    /// reserve.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        target_for(self.budget, configured_fg_headroom())
+    }
+
+    /// The target without the FG burst reserve (the ordinary budget margin).
+    fn margin_target(&self) -> u64 {
+        target_for(self.budget, 0)
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -136,15 +159,65 @@ impl Figures {
 
     /// VRAM pressure floor (`0` under target, `CARD_OVER_MOST` between target
     /// and budget, `MOST_PRESSURE` once over budget; adapted from
-    /// `skuza-oss/vodka` `60e4ffd`, GPL-3.0-or-later).
+    /// `skuza-oss/vodka` `60e4ffd` / `#4835`, GPL-3.0-or-later).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pressure_floor(&self) -> u32 {
         if self.over_budget() {
             MOST_PRESSURE
-        } else if self.budget != 0 && self.used > self.target() {
+        } else if self.budget != 0 && self.used > self.margin_target() {
             CARD_OVER_MOST
         } else {
             0
         }
+    }
+
+    /// Classifies VRAM pressure separating FG burst reserve from the ordinary
+    /// budget margin (`skuza/vodka` `f994df72`, GPL-3.0-or-later).
+    fn card_pressure(&self, headroom: u64, margin_frames: u64) -> CardPressure {
+        if self.budget == 0 {
+            return CardPressure::Unknown;
+        }
+        if self.used > self.budget {
+            return CardPressure::OverBudget;
+        }
+        if self.used > target_for(self.budget, 0) {
+            return if margin_frames >= SUSTAINED_FRAMES {
+                CardPressure::Sustained
+            } else {
+                CardPressure::Margin
+            };
+        }
+        if self.used > target_for(self.budget, headroom) {
+            return CardPressure::FgReserve;
+        }
+        CardPressure::Clear
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardPressure {
+    Unknown,
+    Clear,
+    FgReserve,
+    Margin,
+    Sustained,
+    OverBudget,
+}
+
+impl CardPressure {
+    fn floor(self) -> u32 {
+        match self {
+            Self::Unknown | Self::Clear => 0,
+            // Far thinning keeps near mips intact inside FG burst headroom
+            // and short excursions into the margin.
+            Self::FgReserve | Self::Margin => CARD_OVER_MOST,
+            Self::Sustained => EMERGENCY,
+            Self::OverBudget => MOST_PRESSURE,
+        }
+    }
+
+    fn has_recovery_room(self) -> bool {
+        matches!(self, Self::Clear | Self::FgReserve)
     }
 }
 
@@ -168,7 +241,9 @@ pub(crate) struct Sample {
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-const CARD_OVER_MOST: u32 = 2;
+const CARD_OVER_MOST: u32 = 1;
+const EMERGENCY: u32 = 3;
+const SUSTAINED_FRAMES: u64 = 300;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -186,15 +261,19 @@ impl Pressure {
     /// Steps by one frame's figures; returns the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(BOUNCE_FRAMES) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower < BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
+                self.since_lower = u32::MAX;
                 self.level += 1;
                 return Some(self.level);
             }
@@ -210,9 +289,6 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
             return Some(self.level);
         }
         None
@@ -326,6 +402,7 @@ struct Look {
     heaps: u64,
     window: BudgetWindow,
     pressure: Pressure,
+    margin_since: Option<u64>,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -335,6 +412,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     heaps: 0,
     window: BudgetWindow::EMPTY,
     pressure: Pressure::NEW,
+    margin_since: None,
 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
@@ -359,20 +437,37 @@ fn look() -> (Option<Figures>, u64) {
         let (system, used) = uma_figures(uma, own_budget, own_used, shared_budget, shared_used, cap);
         Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     });
-    let new_frame = l.at.is_none() || l.frame != frame;
+    let prev_frame = l.frame;
+    let new_frame = l.at.is_none() || prev_frame != frame;
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     let figs = l.figures;
+    let headroom = configured_fg_headroom();
+    let consecutive = frame == prev_frame || frame == prev_frame.saturating_add(1);
+    let in_margin = figs.is_some_and(|f| f.budget != 0 && f.used > target_for(f.budget, 0));
+    l.margin_since = in_margin.then_some(if consecutive {
+        l.margin_since.unwrap_or(frame)
+    } else {
+        frame
+    });
+    let margin_frames = l.margin_since.map_or(0, |s| frame.saturating_sub(s).saturating_add(1));
     l.window.observe(figs);
     if new_frame
         && let Some(f) = figs
-        && let Some(level) = l.pressure.step(Sample { refused: 0, pool_milli: 0, card_floor: f.pressure_floor() })
     {
-        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        let card = f.card_pressure(headroom, margin_frames);
+        let floor = if l.pressure.level >= EMERGENCY && card.has_recovery_room() {
+            CARD_OVER_MOST
+        } else {
+            card.floor()
+        };
+        if let Some(level) = l.pressure.step(Sample { refused: 0, pool_milli: 0, card_floor: floor }) {
+            PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        }
     }
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if l.figures.is_some_and(|f| f.used > target_for(f.budget, headroom)) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, l.heaps)
@@ -412,6 +507,31 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// Select the requested mip drop for this band using measured VRAM pressure.
+/// The title handles actual streaming and resource lifetime; this is a hint,
+/// not a hard memory cap. Disable for comparison with VICTORYX_VRAM_ADAPTIVE=0.
+pub fn band_drop(band: u32) -> u32 {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("VICTORYX_VRAM_ADAPTIVE")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    band_drop_for(band, texture_drop(), pressure_level(), enabled)
+}
+
+fn band_drop_for(band: u32, requested: u32, pressure: u32, enabled: bool) -> u32 {
+    let adaptive = if !enabled { 0 } else {
+        match pressure {
+            0 => 0,
+            1 => u32::from(band <= 1),
+            2 => u32::from(band <= 2),
+            3 => 1 + u32::from(band <= 1),
+            _ => MOST_TEXTURE_DROP,
+        }
+    };
+    requested.min(MOST_TEXTURE_DROP).max(adaptive)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -608,7 +728,7 @@ impl ShareSource {
             ShareSource::Override => "VICTORYX_ALIAS_SHARE",
             ShareSource::Uma => "the card's memory is the system's",
             ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
-            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 17 GB",
         }
     }
 }
@@ -646,25 +766,35 @@ fn share_decision(
     Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
 }
 
-/// The budget under which the alias pool's host copies share memory natively
-/// ([`share_pool`]): kept at 10 GiB so 12–16 GB discrete GPUs share only by
-/// need ([`shares_by_need`]) when a placement would consume too much VRAM.
-const SHARE_UNDER: u64 = 10 << 30;
+/// The budget under which tight-card heuristics (smaller tile heaps,
+/// `copyheaps` priority) apply (12 GiB covers 12 GB cards like RX 9070 GRE;
+/// VODKA #4835).
+const SHARE_UNDER: u64 = 12 << 30;
+/// The budget under which the alias pool's host copies share memory by
+/// default (`<= 512 MiB` split heaps in `crate::poolheap` prevent WDDM spills
+/// on 12–16 GB cards while saving ~1 GiB VRAM; `vodka-rdna` PR #442).
+const ALIAS_SHARE_UNDER: u64 = 17 << 30;
 /// Under Wine/Proton, cards up to 16 GB share by budget.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
-/// Percentage of the budget past which a 12–16 GB discrete GPU on native
-/// Windows shares the alias pool by need ([`shares_by_need`]): kept at 85%
-/// so normal 21–24% alias pools on 16 GB cards stay unshared and
-/// lazy-committed (avoiding upfront pre-commit, texture zeroing clears, and
-/// `SYNC_ALL` barriers), while still protecting under true >= 85% VRAM
-/// budget pressure.
+/// Percentage of the budget past which a discrete GPU >= 17 GiB on native
+/// Windows would share the alias pool by need (bounded by `SHARE_BY_NEED_UNDER`).
 const SHARE_OVER: u64 = 85;
 /// Upper budget bound for share-by-need: stops at 16 GiB so 20–24 GB cards
 /// keep dedicated memory per target.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 fn share_under(wine: bool) -> u64 {
-    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+    if wine { SHARE_UNDER_WINE } else { ALIAS_SHARE_UNDER }
+}
+
+/// Whether the card's live budget is under [`SHARE_UNDER`] (10 GiB), used to
+/// size streamed-geometry tile chunks and heaps (`vodka-rdna 802c39c0`).
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
 }
 
 /// The budget under which small host copies pack into shared 256 KiB heaps on
@@ -866,6 +996,18 @@ mod tests {
         shares_by_need, uma_budget_cap, uma_figures,
     };
 
+    #[test]
+    fn adaptive_streaming_keeps_near_detail_until_high_pressure_and_respects_user_choice() {
+        use super::band_drop_for;
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 0, true)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 1, true)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 2, true)).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 3, true)).collect::<Vec<_>>(), [2, 2, 1, 1]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 4, true)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+        assert_eq!(band_drop_for(3, 2, 1, true), 2);
+        assert_eq!(band_drop_for(0, 1, 4, false), 1);
+    }
+
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
 
@@ -907,6 +1049,27 @@ mod tests {
     }
 
     #[test]
+    fn fg_headroom_separates_burst_reserve_from_sustained_margin() {
+        use super::{CARD_OVER_MOST, CardPressure, Figures, MOST_PRESSURE, SUSTAINED_FRAMES, fg_headroom, target_for};
+        assert_eq!(fg_headroom(0), 0);
+        assert_eq!(fg_headroom(1), 384 << 20);
+        assert_eq!(fg_headroom(2), 448 << 20);
+        let f = Figures { budget: 12 * GB, system: 12 * GB, used: 0 };
+        let margin = target_for(f.budget, 0);
+        let fg_room = fg_headroom(1);
+        let fg_target = target_for(f.budget, fg_room);
+        assert!(fg_target < margin);
+        assert_eq!(Figures { used: fg_target, ..f }.card_pressure(fg_room, 0), CardPressure::Clear);
+        let burst = Figures { used: fg_target + 1, ..f }.card_pressure(fg_room, SUSTAINED_FRAMES + 10);
+        assert_eq!(burst, CardPressure::FgReserve);
+        assert_eq!(burst.floor(), CARD_OVER_MOST);
+        assert!(burst.has_recovery_room());
+        assert_eq!(Figures { used: margin + 1, ..f }.card_pressure(fg_room, 10), CardPressure::Margin);
+        assert_eq!(Figures { used: margin + 1, ..f }.card_pressure(fg_room, SUSTAINED_FRAMES), CardPressure::Sustained);
+        assert_eq!(Figures { used: f.budget + 1, ..f }.card_pressure(fg_room, 0).floor(), MOST_PRESSURE);
+    }
+
+    #[test]
     fn pressure_floor_and_hysteresis_respect_over_budget_and_bounces() {
         let f = Figures { budget: 8 * GB, system: 8 * GB, used: 4 * GB };
         assert_eq!(f.pressure_floor(), 0);
@@ -925,22 +1088,18 @@ mod tests {
             assert_eq!(p.step(over_target), None);
         }
         assert_eq!(p.step(over_target), Some(1));
-        for _ in 0..RAISE_FRAMES - 1 {
-            assert_eq!(p.step(over_target), None);
-        }
-        assert_eq!(p.step(over_target), Some(2));
-        // Over target caps at CARD_OVER_MOST (2) without over-budget or refusals.
+        // Over target caps at CARD_OVER_MOST (1) without over-budget or refusals (VODKA #4835).
         for _ in 0..RAISE_FRAMES * 2 {
             assert_eq!(p.step(over_target), None);
         }
         // Going over budget escalates up to MOST_PRESSURE (4).
         let mut escalated = Vec::new();
-        for _ in 0..RAISE_FRAMES * 3 {
+        for _ in 0..RAISE_FRAMES * 4 {
             if let Some(level) = p.step(over_budget) {
                 escalated.push(level);
             }
         }
-        assert_eq!(escalated, vec![3, 4]);
+        assert_eq!(escalated, vec![2, 3, 4]);
         // Calm unwinds one level after LOWER_FRAMES.
         for _ in 0..LOWER_FRAMES - 1 {
             assert_eq!(p.step(calm), None);
@@ -958,6 +1117,46 @@ mod tests {
             assert_eq!(p.step(calm), None);
         }
         assert_eq!(p.step(calm), Some(3));
+    }
+
+    #[test]
+    fn pressure_bounce_backoff_decays_after_calm_even_above_zero() {
+        let over_budget = Sample { refused: 0, pool_milli: 0, card_floor: MOST_PRESSURE };
+        let calm = Sample { refused: 0, pool_milli: 0, card_floor: 0 };
+        let mut p = Pressure::default();
+        // Raise to 1, lower to 0, re-raise quickly to bump bounces to 1.
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        for _ in 0..LOWER_FRAMES {
+            let _ = p.step(calm);
+        }
+        assert_eq!(p.level, 0);
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        assert_eq!(p.level, 1);
+        assert_eq!(p.bounces, 1);
+        // Raise again to 2 (since_lower is u32::MAX so bounces stays 1).
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        assert_eq!(p.level, 2);
+        // Lower to 1: takes LOWER_FRAMES << 1 calm frames.
+        for _ in 0..(LOWER_FRAMES << 1) - 1 {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(1));
+        // Staying calm for BOUNCE_FRAMES decays bounces back to 0 even at level 1.
+        for _ in 0..super::BOUNCE_FRAMES {
+            let _ = p.step(calm);
+        }
+        assert_eq!(p.bounces, 0);
+        // Remaining calm frames to lower from 1 to 0 is LOWER_FRAMES - BOUNCE_FRAMES.
+        for _ in 0..(LOWER_FRAMES - super::BOUNCE_FRAMES - 1) {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(0));
     }
 
     #[test]
@@ -1029,9 +1228,11 @@ mod tests {
         assert!(share_decision(Some(true), true, false, 20 * GB, None, false).unwrap().share);
         assert!(!share_decision(None, true, false, 20 * GB, None, false).unwrap().share);
         assert!(share_decision(None, true, false, 8 * GB, None, false).unwrap().share);
-        // not UMA: unchanged
+        // discrete GPUs share under 17 GiB (with <= 512 MiB split heaps in poolheap.rs)
         assert!(share_decision(None, false, false, 0, Some(8 * GB), false).unwrap().share);
-        assert!(!share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        assert!(share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        assert!(share_decision(None, false, false, 0, Some(16 * GB), false).unwrap().share);
+        assert!(!share_decision(None, false, false, 0, Some(17 * GB), false).unwrap().share);
         // a UMA host out of scope (Intel, APU under Wine) shares as ever
         assert!(share_decision(None, false, true, 0, None, false).unwrap().share);
     }
@@ -1069,9 +1270,10 @@ mod tests {
         };
         assert_eq!(why(Some(true), false, None, false), Some("VICTORYX_ALIAS_SHARE"));
         assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
-        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 17 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), false), Some("the card's budget is under 17 GB"));
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
-        assert_eq!(why(None, false, Some(gib(12)), false), None);
+        assert_eq!(why(None, false, Some(gib(17)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 }

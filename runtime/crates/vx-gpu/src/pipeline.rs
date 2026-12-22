@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     pub(crate) full_hash: [u8; 32],
     /// Builds or consumes data in the title's culling chain (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// Draws the title's shadows (`crate::cullfirst::shadow_container`).
+    pub(crate) shadow: bool,
     container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -116,11 +118,15 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            let cull = crate::cullfirst::on()
+                && (crate::cullfirst::of_container(stage, bytes) || crate::cullfirst::window_draw(&hash));
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 full_hash: full_bytes,
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                cull,
+                shadow: crate::cullfirst::shadow_container(bytes),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -422,6 +428,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         full_hash: [0; 32],
         cull: false,
+        shadow: first.shadow,
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
@@ -744,7 +751,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("VICTORYX_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull || shader.shadow) {
         return None;
     }
     shaders
@@ -1054,6 +1061,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::purge_recent_after_tdr;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;

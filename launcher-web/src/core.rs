@@ -48,11 +48,12 @@ impl<T> Listed<T> {
     }
 }
 
-/// The two profiles of the Settings page (as `app/play.rs`'s `Profile`).
+/// The three profiles of the Settings page (as `app/play.rs`'s `Profile`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
     Quality,
     Performance,
+    Ps5Pro,
 }
 
 impl Profile {
@@ -60,6 +61,7 @@ impl Profile {
         match self {
             Profile::Quality => "Quality",
             Profile::Performance => "Performance",
+            Profile::Ps5Pro => "PS5 Pro",
         }
     }
 
@@ -67,6 +69,7 @@ impl Profile {
         match s {
             "Quality" | "quality" => Some(Profile::Quality),
             "Performance" | "performance" => Some(Profile::Performance),
+            "PS5 Pro" | "ps5 pro" | "ps5_pro" | "ps5-pro" => Some(Profile::Ps5Pro),
             _ => None,
         }
     }
@@ -384,18 +387,36 @@ impl Core {
 
     /// The game's events, the copy's end. Whether anything changed.
     pub fn poll(&mut self) {
+        let mut exited_now = None;
+        let mut finished = false;
         if let Some(g) = &self.game {
             while let Ok(ev) = g.rx.try_recv() {
                 match ev {
                     Event::Line(l) => self.game_log.push(l),
-                    Event::Exit(code) => self.game_exit = Some(code),
+                    Event::Exit(code) => {
+                        self.game_exit = Some(code);
+                        exited_now = Some(code);
+                    }
+                    Event::OutputDone => finished = true,
                 }
             }
             if self.game_log.len() > 20_000 {
                 self.game_log.drain(..self.game_log.len() - 20_000);
             }
         }
-        if let Some(code) = self.game_exit
+        if !finished
+            && let Some(code) = exited_now
+        {
+            self.say(
+                format!(
+                    "Game exited with code {}; still collecting its output...",
+                    exit_text(code)
+                ),
+                if code == Some(0) { "ok" } else { "attn" },
+            );
+        }
+        if finished
+            && let Some(code) = self.game_exit
             && self.game.is_some()
         {
             self.game = None;
@@ -451,6 +472,7 @@ impl Core {
                 let series_s = self.d.plan.decisions.console == crate::profile::Console::SeriesS;
                 crate::recommend::settings(&self.hw, series_s)
             }
+            Profile::Ps5Pro => crate::recommend::ps5_pro(&self.hw),
         }
     }
 
@@ -458,7 +480,31 @@ impl Core {
         match p {
             Profile::Quality => self.apply_best(),
             Profile::Performance => self.apply_recommended(),
+            Profile::Ps5Pro => self.apply_ps5_pro(),
         }
+    }
+
+    fn apply_ps5_pro(&mut self) -> usize {
+        self.user.console = ConsoleChoice::SeriesX;
+        self.rederive();
+        let data = self.data_dir();
+        let mut n = 0;
+        for (k, v) in crate::recommend::ps5_pro(&self.hw) {
+            if self.game_page.propose(&data, k, v) {
+                n += 1;
+            }
+        }
+        self.say(
+            if n == 0 {
+                "Already on the PS5 Pro preset (Series X texture pool).".to_owned()
+            } else {
+                format!(
+                    "PS5 Pro preset (Series X): {n} game settings changed (see Game settings); saved at the next Play."
+                )
+            },
+            "ok",
+        );
+        n
     }
 
     fn apply_best(&mut self) -> usize {

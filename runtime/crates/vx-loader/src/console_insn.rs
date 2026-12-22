@@ -24,6 +24,9 @@
 //! Windows interface; the rest is compiled for Windows only.
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
+
+#[cfg(windows)]
+mod insertq_thunk;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 #[cfg(windows)]
@@ -230,6 +233,51 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         _ => None,
     };
     Decoded { op, next, short }
+}
+
+/// Per-thread instruction cache. A full window signature makes code changes
+/// invalidate the entry without coordinating with code patchers.
+#[derive(Clone, Copy)]
+struct DecodeEntry {
+    rip: u64,
+    bytes: [u8; WINDOW],
+    decoded: Decoded,
+}
+
+struct DecodeCache {
+    slots: [Option<DecodeEntry>; 16],
+}
+
+impl DecodeCache {
+    const EMPTY: Self = Self { slots: [None; 16] };
+    fn slot(rip: u64) -> usize {
+        ((rip >> 2) as usize) & 15
+    }
+    fn get(&self, rip: u64, bytes: &[u8; WINDOW]) -> Option<Decoded> {
+        let entry = self.slots[Self::slot(rip)]?;
+        (entry.rip == rip && entry.bytes == *bytes).then_some(entry.decoded)
+    }
+    fn put(&mut self, rip: u64, bytes: [u8; WINDOW], decoded: Decoded) {
+        let eligible = !decoded.short
+            && matches!(
+                decoded.op,
+                Some(
+                    Op::ZeroLoop { .. }
+                        | Op::Rdpru
+                        | Op::Rdpid { .. }
+                        | Op::Monitorx
+                        | Op::Mwaitx
+                        | Op::Extrq { .. }
+                        | Op::Insertq { .. }
+                )
+            );
+        let slot = Self::slot(rip);
+        self.slots[slot] = eligible.then_some(DecodeEntry {
+            rip,
+            bytes,
+            decoded,
+        });
+    }
 }
 
 /// What follows a `clzero`.
@@ -466,8 +514,21 @@ impl Answers {
 
 #[cfg(windows)]
 thread_local! {
+    static DECODES: std::cell::RefCell<DecodeCache> = const { std::cell::RefCell::new(DecodeCache::EMPTY) };
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+}
+
+/// Configured before registering the exception handler, so no environment
+/// lookup, allocation, or initialization lock is needed on the fault path.
+#[cfg(windows)]
+static DECODE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(windows)]
+pub(crate) fn configure_decode_cache() {
+    let enabled = std::env::var_os("VICTORYX_INSN_CACHE").is_none_or(|value| value != "0");
+    DECODE_CACHE_ENABLED.store(enabled, Relaxed);
+    insertq_thunk::configure();
 }
 
 /// Exceptions handled (diagnostics).
@@ -497,12 +558,37 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip;
+    // A site being replaced with a call to an SSE2 thunk (`insertq_thunk`)
+    // may still fault on a thread that saw the old instruction before the
+    // patch: if the `E8` call is already in place, resume at it.
+    // SAFETY: `rip` is the faulting instruction's address, readable by the CPU.
+    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+        return -1;
+    }
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
-    let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
+    // Cache only full same-page windows: no stale next-page readability assumption.
+    // try_borrow avoids panicking if an exception re-enters this handler.
+    let cache_enabled = room == WINDOW && DECODE_CACHE_ENABLED.load(Relaxed);
+    let cached = if cache_enabled {
+        DECODES
+            .try_with(|c| c.try_borrow().ok().and_then(|c| c.get(rip, &bytes)))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let mut decoded = cached.unwrap_or_else(|| classify(bytes.get(..room).unwrap_or(&[]), rip));
+    if cache_enabled && cached.is_none() {
+        let _ = DECODES.try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.put(rip, bytes, decoded);
+            }
+        });
+    }
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
         // which Windows said is readable.
@@ -515,7 +601,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         return 0;
     }
     let (name, bit) = op.kind();
-    if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
+    if LOGGED.load(Relaxed) & bit == 0 && LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
             at = format_args!("{rip:#x}"),
             "console instruction: emulating {name}"
@@ -619,7 +705,13 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
             let (len, index) = match field {
-                Field::Immediate { len, index } => (len, index),
+                Field::Immediate { len, index } => {
+                    // Patch immediate-form `insertq` to a native SSE2 thunk so
+                    // future executions skip the exception handler entirely.
+                    // SAFETY: `ctx.Rip..next` is the faulting instruction.
+                    unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+                    (len, index)
+                }
                 Field::Register(_) => field_of(s.High as u64),
             };
             let Some(d) = xmm.get_mut(dst) else {
@@ -818,4 +910,68 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+#[cfg(test)]
+mod decode_cache_tests {
+    use super::*;
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_instruction_decode_cache() {
+        use std::{hint::black_box, time::Instant};
+        let count = 500_000;
+        let rip = 0x1000u64;
+        let mut bytes = [0u8; WINDOW];
+        // CLZERO; add rax, 64; cmp rax, rcx; jb back.
+        bytes[..12].copy_from_slice(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x72, 0xf4,
+        ]);
+        let decoded = classify(&bytes, rip);
+        assert!(matches!(decoded.op, Some(Op::ZeroLoop { .. })));
+        let mut cache = DecodeCache::EMPTY;
+        cache.put(rip, bytes, decoded);
+        for round in 0..5 {
+            let start = Instant::now();
+            for _ in 0..count {
+                black_box(classify(black_box(&bytes), black_box(rip)));
+            }
+            let uncached = start.elapsed().as_nanos();
+            let start = Instant::now();
+            for _ in 0..count {
+                black_box(cache.get(black_box(rip), black_box(&bytes)));
+            }
+            let cached = start.elapsed().as_nanos();
+            eprintln!(
+                "decode round {}: uncached={:.1} ns cached={:.1} ns",
+                round + 1,
+                uncached as f64 / count as f64,
+                cached as f64 / count as f64
+            );
+        }
+    }
+
+    #[test]
+    fn decode_cache_matches_signature_and_invalidates_changed_bytes() {
+        let mut c = DecodeCache::EMPTY;
+        let rip = 0x1000;
+        let mut bytes = [0u8; WINDOW];
+        bytes[..3].copy_from_slice(&[0x0f, 0x01, 0xfb]);
+        let decoded = classify(&bytes, rip);
+        assert_eq!(decoded.op, Some(Op::Mwaitx));
+        c.put(rip, bytes, decoded);
+        assert_eq!(c.get(rip, &bytes), Some(decoded));
+        bytes[1] ^= 1;
+        assert_eq!(c.get(rip, &bytes), None);
+        assert_eq!(c.get(rip + 64, &bytes), None);
+        c.put(
+            rip,
+            bytes,
+            Decoded {
+                op: Some(Op::Replaced),
+                next: rip + 2,
+                short: false,
+            },
+        );
+        assert_eq!(c.get(rip, &bytes), None);
+    }
 }

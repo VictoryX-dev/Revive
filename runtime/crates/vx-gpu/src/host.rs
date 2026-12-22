@@ -224,6 +224,54 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
     keep_small_kind(crate::allocators::DIRECT, number, (lease, list), held);
 }
 
+/// [`Host::texture_send`]'s closed lists (the mip handles' copies, then the texture events'
+/// uploads), sent to the graphics queue in one `ExecuteCommandLists` call ([`TexSends::send`])
+/// and kept for submission `number` after it (adapted from `Glypto/Sauce` `2b7940a`,
+/// GPL-3.0-or-later).
+struct TexSends {
+    number: u64,
+    closed: Vec<Option<ID3D12CommandList>>,
+    smalls: Vec<Small>,
+}
+
+impl TexSends {
+    fn new(number: u64) -> Self {
+        Self { number, closed: Vec::new(), smalls: Vec::new() }
+    }
+
+    fn add(&mut self, list: ID3D12CommandList, small: Small) {
+        self.closed.push(Some(list));
+        self.smalls.push(small);
+    }
+
+    fn send(&mut self, host: &Host) {
+        if !self.closed.is_empty() {
+            let closed = std::mem::take(&mut self.closed);
+            crate::submitzones::host(|| {
+                // SAFETY: closed lists of the layer's graphics queue; their resources
+                // are kept until the submission finishes (`keep_small`, the parts' retires).
+                unsafe { host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&closed) };
+            });
+            host.card_sent(crate::queues::GRAPHICS);
+        }
+        for small in self.smalls.drain(..) {
+            keep_small(self.number, small, Vec::new());
+        }
+    }
+}
+
+impl Drop for TexSends {
+    fn drop(&mut self) {
+        if !self.closed.is_empty() {
+            tracing::error!(lists = self.closed.len(), "texture sends: closed lists dropped without being sent");
+            self.closed.clear();
+        }
+        for small in self.smalls.drain(..) {
+            keep_small(self.number, small, Vec::new());
+        }
+    }
+}
+
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
 fn keep_copy(number: u64, (lease, list): Small) {
@@ -2028,6 +2076,41 @@ pub fn on_clear_background_thread_handle(clear: fn(*mut std::ffi::c_void)) {
 /// falls back to `std::thread::available_parallelism()`).
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Physical frame cores and logical background processors reported by placement.
+static STREAM_TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
+
+/// Records the frame core count and background logical processor count on
+/// hybrid CPUs (ported from `skuza/vodka` #4905 / `6c649490`, GPL-3.0-or-later).
+pub fn set_stream_topology(frame: usize, background: usize) {
+    let _ = STREAM_TOPOLOGY.set((frame, background));
+}
+
+/// Only expand a worker pool when placement found a separate background mask.
+/// In particular, preserve primary-core placement on homogeneous SMT machines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerCpus {
+    pub(crate) frame: usize,
+    pub(crate) unbound: usize,
+}
+
+impl WorkerCpus {
+    pub(crate) fn current() -> Self {
+        let frame = effective_frame_threads();
+        let background = STREAM_TOPOLOGY.get().map_or(0, |t| t.1);
+        let available = std::thread::available_parallelism().map_or(frame, |n| n.get());
+        Self::new(frame, background, available)
+    }
+
+    pub(crate) fn new(frame: usize, background: usize, available: usize) -> Self {
+        let unbound = if background == 0 {
+            frame
+        } else {
+            frame.saturating_add(background).min(available)
+        };
+        Self { frame, unbound }
+    }
+}
+
 /// Records the number of logical processors bound to title/frame threads
 /// (`vx_hle::modules::placement`), so adaptive thresholds such as
 /// `VICTORYX_SEND_AS_PREPARED` scale to the actual frame CPU set.
@@ -2183,6 +2266,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    if removed {
+        crate::pipeline::purge_recent_after_tdr();
+    }
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]
@@ -3412,11 +3498,217 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+/// Views of twins the pass reads. With `VICTORYX_DEPTH_PLANE_LEASE` (default
+/// ON), slots are leased per recording (`PlaneSlotPool` / `PlaneSlotsLease`)
+/// and returned only after GPU completion via `Deferred::clear` + `retire`; if
+/// all `PLANE_VIEWS` primary slots are in flight, remaining subresources spill
+/// to an on-demand overflow descriptor heap held by the same lease so no mip or
+/// slice is skipped and no view still to be read is overwritten. With
+/// `VICTORYX_DEPTH_PLANE_LEASE=0`, falls back to the ring (`next`).
 const PLANE_VIEWS: u32 = 256;
+
+fn depth_plane_lease_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORYX_DEPTH_PLANE_LEASE").ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("no")
+        });
+        if !on {
+            tracing::info!("depth planes: VICTORYX_DEPTH_PLANE_LEASE=0, using ring slots");
+        }
+        on
+    })
+}
+
+/// Overflow fallback counters: `[0]` heaps allocated, `[1]` subresources served.
+static PLANE_OVERFLOW: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+struct PlaneOverflowHeap {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    #[cfg(feature = "diagnostics")]
+    step: u32,
+    #[cfg(feature = "diagnostics")]
+    count: u32,
+}
+
+// SAFETY: D3D12 descriptor heaps are free-threaded COM interfaces.
+unsafe impl Send for PlaneOverflowHeap {}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for PlaneOverflowHeap {
+    fn drop(&mut self) {
+        for i in 0..self.count {
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.cpu + (u64::from(i) * u64::from(self.step)) as usize,
+            };
+            crate::shows::wrote(cpu, None, "a pass's overflow heap was retired");
+        }
+    }
+}
+
+struct PlaneSlotPool {
+    capacity: u32,
+    free: parking_lot::Mutex<std::collections::VecDeque<u32>>,
+}
+
+impl PlaneSlotPool {
+    fn new(capacity: u32) -> Self {
+        Self {
+            capacity,
+            free: parking_lot::Mutex::new((0..capacity).collect()),
+        }
+    }
+
+    fn take_up_to(&self, count: usize) -> Vec<u32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut free = self.free.lock();
+        let take = count.min(free.len());
+        let mut slots = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(slot) = free.pop_front() {
+                slots.push(slot);
+            }
+        }
+        slots
+    }
+
+    fn return_slots(&self, slots: impl IntoIterator<Item = u32>) {
+        let mut free = self.free.lock();
+        for slot in slots {
+            debug_assert!(slot < self.capacity);
+            free.push_back(slot);
+        }
+    }
+
+    fn acquire_plan<H, E>(
+        self: &std::sync::Arc<Self>,
+        total: u32,
+        make_overflow: impl FnOnce(u32) -> Result<H, E>,
+    ) -> (PlaneSlotsLease<H>, u32, Option<E>)
+    where
+        H: Send + 'static,
+    {
+        let primary = self.take_up_to(total as usize);
+        let primary_count = primary.len() as u32;
+        let overflow_needed = total.saturating_sub(primary_count);
+        let mut lease = PlaneSlotsLease {
+            pool: std::sync::Arc::clone(self),
+            slots: primary,
+            overflow: None,
+        };
+        if overflow_needed == 0 {
+            return (lease, 0, None);
+        }
+        match make_overflow(overflow_needed) {
+            Ok(heap) => {
+                lease.overflow = Some(heap);
+                (lease, overflow_needed, None)
+            }
+            Err(err) => (lease, 0, Some(err)),
+        }
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        self.free.lock().len()
+    }
+}
+
+struct RetiredPlaneSlots {
+    pool: std::sync::Arc<PlaneSlotPool>,
+    slots: Vec<u32>,
+}
+
+impl Drop for RetiredPlaneSlots {
+    fn drop(&mut self) {
+        if !self.slots.is_empty() {
+            self.pool.return_slots(self.slots.drain(..));
+        }
+    }
+}
+
+struct PlaneSlotsLease<H: Send + 'static = PlaneOverflowHeap> {
+    pool: std::sync::Arc<PlaneSlotPool>,
+    slots: Vec<u32>,
+    overflow: Option<H>,
+}
+
+impl<H: Send + 'static> Drop for PlaneSlotsLease<H> {
+    fn drop(&mut self) {
+        let slots = std::mem::take(&mut self.slots);
+        let overflow = self.overflow.take();
+        if slots.is_empty() && overflow.is_none() {
+            return;
+        }
+        retire((
+            (!slots.is_empty()).then(|| RetiredPlaneSlots {
+                pool: std::sync::Arc::clone(&self.pool),
+                slots,
+            }),
+            overflow,
+        ));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneInitialHeap {
+    Primary,
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneDrawSlot {
+    Primary(u32),
+    Overflow { slot: u32, rebind: bool },
+}
+
+fn plan_plane_pass_draws(
+    slices: u32,
+    mips: u32,
+    primary_slots: &[u32],
+    overflow_count: u32,
+    mut bind_initial: impl FnMut(PlaneInitialHeap),
+    mut emit: impl FnMut(u32, u32, PlaneDrawSlot),
+) {
+    let primary_count = primary_slots.len();
+    let drawable = primary_count.saturating_add(overflow_count as usize);
+    if drawable == 0 || slices == 0 || mips == 0 {
+        return;
+    }
+    bind_initial(if primary_count > 0 {
+        PlaneInitialHeap::Primary
+    } else {
+        PlaneInitialHeap::Overflow
+    });
+    let mut index = 0usize;
+    'draws: for slice in 0..slices {
+        for mip in 0..mips {
+            if index >= drawable {
+                break 'draws;
+            }
+            let placement = if index < primary_count {
+                PlaneDrawSlot::Primary(primary_slots[index])
+            } else {
+                let slot = (index - primary_count) as u32;
+                PlaneDrawSlot::Overflow {
+                    slot,
+                    rebind: slot == 0 && primary_count > 0,
+                }
+            };
+            index += 1;
+            emit(slice, mip, placement);
+        }
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -3427,6 +3719,7 @@ struct PlanePass {
     gpu: u64,
     step: u32,
     next: AtomicU32,
+    slots: std::sync::Arc<PlaneSlotPool>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -3461,6 +3754,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 next: AtomicU32::new(0),
+                slots: std::sync::Arc::new(PlaneSlotPool::new(PLANE_VIEWS)),
                 made: Mutex::default(),
             })
         }
@@ -3611,10 +3905,11 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
+    let list = &host_list.list;
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
@@ -3634,84 +3929,323 @@ fn record_plane_pass(
     };
     let slices = u32::from(of.DepthOrArraySize);
     let mips = u32::from(of.MipLevels);
-    if slices == 0 || mips == 0 {
+    let total = slices.saturating_mul(mips);
+    if total == 0 {
         return;
     }
-    // Bind invariant descriptor heap, root signature, PSO and topology once
-    // before the (slice, mip) loop instead of re-binding on every subresource.
-    // SAFETY: an open list; the pass's heap, root signature and pipeline live
-    // for the process.
+    let mut draws: Vec<(u32, u32, usize, u64, Option<ID3D12DescriptorHeap>)> =
+        Vec::with_capacity(total as usize);
+    let mut lease: Option<PlaneSlotsLease> = None;
+    if depth_plane_lease_on() {
+        let (leased, overflow_count, overflow_err) = pass.slots.acquire_plan(total, |count| {
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain shader-visible descriptor heap creation and handle queries.
+            unsafe {
+                let heap: ID3D12DescriptorHeap =
+                    host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: count,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })?;
+                Ok::<_, windows::core::Error>(PlaneOverflowHeap {
+                    cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    gpu: heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                    #[cfg(feature = "diagnostics")]
+                    step: pass.step,
+                    #[cfg(feature = "diagnostics")]
+                    count,
+                    heap,
+                })
+            }
+        });
+        if let Some(e) = overflow_err {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    slots = PLANE_VIEWS,
+                    "depth planes: primary view slots are all in flight and overflow descriptor heap creation failed; remaining subresources skipped (said once)"
+                );
+            });
+        }
+        if overflow_count > 0 {
+            PLANE_OVERFLOW[0].fetch_add(1, Ordering::Relaxed);
+            PLANE_OVERFLOW[1].fetch_add(u64::from(overflow_count), Ordering::Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    slots = PLANE_VIEWS,
+                    overflow_views = overflow_count,
+                    "depth planes: all primary view slots in flight; spilling remaining subresources to an on-demand overflow descriptor heap (said once)"
+                );
+            });
+        }
+        let overflow = leased.overflow.as_ref().map(|o| (o.heap.clone(), o.cpu, o.gpu));
+        plan_plane_pass_draws(
+            slices,
+            mips,
+            &leased.slots,
+            overflow_count,
+            |_| {},
+            |slice, mip, placement| {
+                let first = draws.is_empty();
+                match placement {
+                    PlaneDrawSlot::Primary(slot) => {
+                        let offset = u64::from(slot) * u64::from(pass.step);
+                        let bind = first.then(|| pass.views.clone());
+                        draws.push((slice, mip, pass.cpu + offset as usize, pass.gpu + offset, bind));
+                    }
+                    PlaneDrawSlot::Overflow { slot, rebind } => {
+                        let (heap, cpu, gpu) =
+                            overflow.as_ref().expect("overflow draw requires allocated overflow heap");
+                        let offset = u64::from(slot) * u64::from(pass.step);
+                        let bind = (first || rebind).then(|| heap.clone());
+                        draws.push((slice, mip, cpu + offset as usize, gpu + offset, bind));
+                    }
+                }
+            },
+        );
+        lease = Some(leased);
+    } else {
+        for slice in 0..slices {
+            for mip in 0..mips {
+                let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+                let bind = draws.is_empty().then(|| pass.views.clone());
+                draws.push((
+                    slice,
+                    mip,
+                    pass.cpu + (slot * pass.step) as usize,
+                    pass.gpu + u64::from(slot * pass.step),
+                    bind,
+                ));
+            }
+        }
+    }
+    if draws.is_empty() {
+        return;
+    }
+    // SAFETY: an open list; the first heap, root signature and pipeline are live.
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        if let Some(heap) = draws[0].4.take() {
+            list.SetDescriptorHeaps(&[Some(heap)]);
+        }
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    for slice in 0..slices {
-        for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: mip,
-                        MipLevels: 1,
-                        FirstArraySlice: slice,
-                        ArraySize: 1,
-                        ..Default::default()
-                    },
-                },
-            };
-            let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
-                Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
-                        MipSlice: mip,
-                        FirstArraySlice: slice,
-                        ArraySize: 1,
-                    },
-                },
-                ..Default::default()
-            };
-            let target = host.dsv(depth, Some(&target));
-            let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
-            unsafe {
-                host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
-                crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetGraphicsRootDescriptorTable(0, gpu);
-                list.OMSetRenderTargets(0, None, false, Some(&target));
-                list.RSSetViewports(&[D3D12_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: width as f32,
-                    Height: height as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                }]);
-                list.RSSetScissorRects(&[RECT {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                }]);
-                list.DrawInstanced(3, 1, 0, 0);
-            }
-            crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
+    for (slice, mip, cpu, gpu, bind) in draws {
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
+        if let Some(heap) = bind {
+            // SAFETY: an open list; heap is held by the lease until GPU completion.
+            unsafe { list.SetDescriptorHeaps(&[Some(heap)]) };
         }
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: mip,
+                    MipLevels: 1,
+                    FirstArraySlice: slice,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                    MipSlice: mip,
+                    FirstArraySlice: slice,
+                    ArraySize: 1,
+                },
+            },
+            ..Default::default()
+        };
+        let target = host.dsv(depth, Some(&target));
+        let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
+        // SAFETY: an open list; live resources and descriptor slot.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(plane, Some(&view), cpu);
+            crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+            list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.OMSetRenderTargets(0, None, false, Some(&target));
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(lease) = lease
+        && (!lease.slots.is_empty() || lease.overflow.is_some())
+    {
+        host_list.hold(Box::new(lease));
+    }
+}
+
+#[cfg(test)]
+mod plane_pass_slot_pool_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct MockOverflowHeap {
+        slots: u32,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for MockOverflowHeap {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn mock(n: u32, dropped: &Arc<AtomicBool>) -> Result<MockOverflowHeap, &'static str> {
+        Ok(MockOverflowHeap { slots: n, dropped: Arc::clone(dropped) })
+    }
+
+    struct Submissions {
+        _lock: parking_lot::MutexGuard<'static, ()>,
+        was: (u64, u64),
+    }
+
+    impl Submissions {
+        fn set(started: u64, finished: u64) -> Self {
+            static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+            let lock = LOCK.lock();
+            let was = (STARTED.0.swap(started, Ordering::SeqCst), FINISHED.0.swap(finished, Ordering::SeqCst));
+            Self { _lock: lock, was }
+        }
+    }
+
+    impl Drop for Submissions {
+        fn drop(&mut self) {
+            STARTED.0.store(self.was.0, Ordering::SeqCst);
+            FINISHED.0.store(self.was.1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn exhausts_all_256_primary_slots_then_overflows_with_zero_skips() {
+        let _idle = Submissions::set(10, 10);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+
+        let mut active_lists: Vec<Deferred> = Vec::new();
+        let mut live_primary = BTreeSet::new();
+        for count in [100u32, 100, 50] {
+            let overflow_calls = AtomicUsize::new(0);
+            let unused = Arc::new(AtomicBool::new(false));
+            let (lease, overflow_count, err) = pool.acquire_plan(count, |n| {
+                overflow_calls.fetch_add(1, Ordering::SeqCst);
+                mock(n, &unused)
+            });
+            assert!(err.is_none());
+            assert_eq!(overflow_count, 0);
+            assert_eq!(overflow_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(lease.slots.len(), count as usize);
+            for &slot in &lease.slots {
+                assert!(slot < PLANE_VIEWS);
+                assert!(live_primary.insert(slot));
+            }
+            let mut deferred = Deferred::default();
+            deferred.held.push(Box::new(lease));
+            active_lists.push(deferred);
+        }
+        assert_eq!(pool.available(), 6);
+
+        let boundary_dropped = Arc::new(AtomicBool::new(false));
+        let unlocked = AtomicBool::new(false);
+        let (boundary, boundary_overflow, err) = pool.acquire_plan(16, |n| {
+            assert_eq!(n, 10);
+            unlocked.store(pool.free.try_lock().is_some(), Ordering::SeqCst);
+            mock(n, &boundary_dropped)
+        });
+        assert!(err.is_none());
+        assert!(unlocked.load(Ordering::SeqCst));
+        assert_eq!((boundary.slots.len(), boundary_overflow, pool.available()), (6, 10, 0));
+        for &slot in &boundary.slots {
+            assert!(live_primary.insert(slot));
+        }
+
+        let mut initial = Vec::new();
+        let mut drawn = Vec::new();
+        plan_plane_pass_draws(4, 4, &boundary.slots, boundary_overflow, |h| initial.push(h), |s, m, p| {
+            drawn.push((s, m, p))
+        });
+        assert_eq!(initial, vec![PlaneInitialHeap::Primary]);
+        assert_eq!(drawn.len(), 16);
+        assert_eq!(drawn[6].2, PlaneDrawSlot::Overflow { slot: 0, rebind: true });
+
+        let full_dropped = Arc::new(AtomicBool::new(false));
+        let (full, full_overflow, err) = pool.acquire_plan(12, |n| mock(n, &full_dropped));
+        assert!(err.is_none());
+        assert!(full.slots.is_empty());
+        assert_eq!(full.overflow.as_ref().map(|h| h.slots), Some(12));
+        let mut initial = Vec::new();
+        let mut drawn = Vec::new();
+        plan_plane_pass_draws(3, 4, &full.slots, full_overflow, |h| initial.push(h), |s, m, p| drawn.push((s, m, p)));
+        assert_eq!(initial, vec![PlaneInitialHeap::Overflow]);
+
+        drop(full);
+        assert!(full_dropped.load(Ordering::SeqCst));
+        drop(boundary);
+        assert!(boundary_dropped.load(Ordering::SeqCst));
+        for mut deferred in active_lists {
+            deferred.clear();
+        }
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+    }
+
+    #[test]
+    fn slots_and_overflow_come_back_only_once_in_flight_submissions_finish() {
+        let _in_flight = Submissions::set(20, 20);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (lease, overflow_count, err) = pool.acquire_plan(264, |n| mock(n, &dropped));
+        assert!(err.is_none());
+        assert_eq!((lease.slots.len(), overflow_count, pool.available()), (256, 8, 0));
+        let mut list = Deferred::default();
+        list.held.push(Box::new(lease));
+
+        STARTED.0.store(22, Ordering::SeqCst);
+        bury(20);
+        assert_eq!(pool.available(), 0);
+        list.clear();
+        assert_eq!(pool.available(), 0);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        FINISHED.0.store(21, Ordering::SeqCst);
+        bury(21);
+        assert_eq!(pool.available(), 0);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        FINISHED.0.store(22, Ordering::SeqCst);
+        bury(22);
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }
 
@@ -8056,48 +8590,56 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let resident_count = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + resident_count;
         if total > 0 {
+            // Submit committed buffer objects and fed-heap copies BEFORE
+            // `sparse::send` / `copies_behind_tiles` so SDMA starts transferring
+            // them immediately while Graphics is still finishing frame N-1.
+            // Neither `up` nor `heap` targets sparse tile-mapped pieces
+            // (adapted from `Glypto/Sauce` `b34bfb9`, GPL-3.0-or-later).
+            if resident_count > 0 {
+                let mut resident_copies: Vec<CopyRef<'_>> = Vec::with_capacity(resident_count);
+                for send in &up {
+                    resident_copies.push(CopyRef {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: send.at,
+                        len: send.len,
+                    });
+                }
+                if let Some((ref queued, ref buffer)) = heap {
+                    for q in queued {
+                        resident_copies.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
+                    }
+                }
+                self.copy_send_refs(number, &resident_copies);
+            }
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
-            }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: send.at,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+                let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(pieces.len());
+                for c in &pieces {
+                    piece_copies.push(CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
                     });
                 }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
-            if !pieces.is_empty() {
+                self.copy_send_refs(number, &piece_copies);
+                drop(piece_copies);
                 crate::pieces::sent(&pieces);
             }
             let mut retired_bytes: usize = pieces
@@ -8520,8 +9062,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let t0 = std::time::Instant::now();
         // The mip handles' first: a handle's slots are made again after its
-        // texture's copies, under the same holds.
-        self.mips_send(number);
+        // texture's copies, under the same holds. Both parts' lists go to the
+        // graphics queue in one `ExecuteCommandLists` call (`TexSends::send`).
+        let mut sends = TexSends::new(number);
+        self.mips_send(number, &mut sends);
         #[cfg(feature = "diagnostics")]
         let t1 = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -8531,8 +9075,9 @@ impl Host {
             {
                 drain_counts = (drained.uploads.len(), drained.mirrors.len(), drained.unbind.len());
             }
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, &mut sends);
         }
+        sends.send(self);
         #[cfg(feature = "diagnostics")]
         let t2 = std::time::Instant::now();
         let due = crate::texevents::due();
@@ -8569,7 +9114,7 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, sends: &mut TexSends) {
         #[cfg(feature = "diagnostics")]
         let m0 = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -8618,7 +9163,7 @@ impl Host {
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
             let sent = unsafe {
-                (|| -> windows::core::Result<()> {
+                (|| -> windows::core::Result<ID3D12CommandList> {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
@@ -8643,22 +9188,20 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                    crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
+                        Ok(list.cast()?)
+                    })
                 })()
             };
-            if let Err(e) = sent {
-                fail(format_args!("the texture events' uploads could not be sent ({e})"));
-            }
+            let closed = match sent {
+                Ok(c) => c,
+                Err(e) => fail(format_args!("the texture events' uploads could not be sent ({e})")),
+            };
             for (h, _) in &textures {
                 h.set_sent(number);
             }
-            keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            sends.add(closed, (lease, list));
         }
         #[cfg(feature = "diagnostics")]
         let m1 = std::time::Instant::now();
@@ -8707,7 +9250,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, sends: &mut TexSends) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -8861,7 +9404,7 @@ impl Host {
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<ID3D12CommandList> {
                 let mut d3d_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
                 if !steps.is_empty() {
                     let mut states: Vec<D3D12_RESOURCE_STATES> = seen.iter().map(|s| s.state).collect();
@@ -8947,17 +9490,16 @@ impl Host {
                     list.ResourceBarrier(&d3d_barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+                crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                    Ok(list.cast()?)
+                })
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the mip handles' copies could not be sent ({e})"));
-        }
+        let closed = match sent {
+            Ok(c) => c,
+            Err(e) => fail(format_args!("the mip handles' copies could not be sent ({e})")),
+        };
         for s in &seen {
             s.hosted.drained();
         }
@@ -8971,8 +9513,7 @@ impl Host {
             // sent from here on (`crate::mips::level_image`).
             crate::mips::sent(*handle);
         }
-        keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        sends.add(closed, (lease, list));
         // Until this submission has finished (it is counted started).
         if !buffers.is_empty() {
             retire_release(retired_bytes, buffers);
@@ -11503,10 +12044,6 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11558,8 +12095,14 @@ impl Host {
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
+        // concurrently with texture_send/sparse/card_before/Touch::of prep work.
         self.signal_copies();
+        // Textures of the title's events (`crate::texevents`): submitted after
+        // copy-queue uploads + signal_copies() so SDMA transfers overlap with
+        // `texture_send` CPU prep and GPU texture uploads on GRAPHICS
+        // (adapted from `Glypto/Sauce` `5fd1990`, GPL-3.0-or-later).
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.texture_send(this_submission);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -12900,7 +13443,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures7(&self.list7, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures7(&self.list7, &[back]);
         });
@@ -14811,6 +15354,44 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// Whether a card wait's `WaitForSingleObject` result is the event signalled
+/// (`Ok(true)`) or a timeout (`Ok(false)`); `WAIT_FAILED` and any other
+/// result are errors the wait ends the run on.
+fn wait_ended(
+    result: windows::Win32::Foundation::WAIT_EVENT,
+) -> Result<bool, windows::Win32::Foundation::WAIT_EVENT> {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    if result == WAIT_OBJECT_0 {
+        Ok(true)
+    } else if result == WAIT_TIMEOUT {
+        Ok(false)
+    } else {
+        Err(result)
+    }
+}
+
+/// Waits up to `ms` for `event`: true when the card signalled it, false on a
+/// timeout; a failed wait ends the run with the host's error code.
+fn waited(event: HANDLE, ms: u32, what: &str) -> bool {
+    use windows::Win32::Foundation::{GetLastError, WAIT_FAILED};
+    // SAFETY: an event of ours.
+    match wait_ended(unsafe { WaitForSingleObject(event, ms) }) {
+        Ok(signalled) => signalled,
+        Err(result) => {
+            // SAFETY: reads this thread's last error.
+            let error = if result == WAIT_FAILED {
+                unsafe { GetLastError() }.0
+            } else {
+                0
+            };
+            fail(format_args!(
+                "host wait failed while {what} waited for the card: {:#x} (error {error})",
+                result.0
+            ));
+        }
+    }
+}
+
 /// Diagnostics: the rest of a wait for the card that already took long, in
 /// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
@@ -14819,8 +15400,7 @@ fn unfinished_flights() {
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if waited(event, 1000, what) {
             return;
         }
         // SAFETY: a plain query.
@@ -14843,8 +15423,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if waited(event, 10_000, what) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
@@ -14859,8 +15438,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
         let started = std::time::Instant::now();
         let mut said = false;
         loop {
-            // SAFETY: an event of ours.
-            if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+            if waited(event, 1000, what) {
                 if said {
                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
                 }
@@ -14888,6 +15466,66 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 fail(format_args!("host GPU device removed while {what} waited for the card"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::{on_failure, wait_card, wait_ended};
+    use std::panic::catch_unwind;
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, WAIT_ABANDONED_0, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+    fn report(text: &str) -> ! {
+        panic!("host failure: {text}");
+    }
+
+    #[test]
+    fn wait_ended_separates_signal_and_timeout_from_failures() {
+        assert_eq!(wait_ended(WAIT_OBJECT_0), Ok(true));
+        assert_eq!(wait_ended(WAIT_TIMEOUT), Ok(false));
+        assert_eq!(wait_ended(WAIT_FAILED), Err(WAIT_FAILED));
+        assert_eq!(wait_ended(WAIT_ABANDONED_0), Err(WAIT_ABANDONED_0));
+        assert_eq!(wait_ended(WAIT_EVENT(7)), Err(WAIT_EVENT(7)));
+    }
+
+    #[test]
+    fn wait_ended_follows_the_host_wait_contract() {
+        // SAFETY: plain event APIs on an event of this test's own.
+        unsafe {
+            let event = CreateEventW(None, false, false, None).expect("event");
+            assert_eq!(wait_ended(WaitForSingleObject(event, 0)), Ok(false));
+            SetEvent(event).expect("set");
+            assert_eq!(wait_ended(WaitForSingleObject(event, 0)), Ok(true));
+            // A null handle makes the host return WAIT_FAILED at once.
+            assert_eq!(
+                wait_ended(WaitForSingleObject(HANDLE::default(), 0)),
+                Err(WAIT_FAILED)
+            );
+            let _ = CloseHandle(event);
+        }
+    }
+
+    #[test]
+    fn wait_card_fails_the_run_on_a_failed_wait() {
+        on_failure(report);
+        // A null event handle makes the wait fail with ERROR_INVALID_HANDLE (6).
+        let result = catch_unwind(|| wait_card(HANDLE::default(), "a test wait"));
+        let panic = result.expect_err("wait_card returned on WAIT_FAILED");
+        let text = panic
+            .downcast_ref::<String>()
+            .map_or("", String::as_str)
+            .to_owned();
+        assert!(
+            text.contains("host wait failed while a test wait waited for the card"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("error 6"),
+            "expected ERROR_INVALID_HANDLE, got: {text}"
+        );
     }
 }
 
@@ -17435,15 +18073,49 @@ fn window_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+/// The smallest client area a foreign window must have to be presented to.
+const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+
+/// The class of a standard Win32 dialog (`MessageBox`, `DialogBox`): `#32770`.
+fn is_dialog_class(class: &[u16]) -> bool {
+    class.iter().copied().eq("#32770".encode_utf16())
+}
+
+/// Filters out tool, overlay, no-activate, transparent, dialog, and tiny mod
+/// windows so the swap chain presents to a real game window (adapted from
+/// `jotaroxyz/vodka-rdna4` `bfdcf45`, GPL-3.0-or-later; Revive intentionally
+/// avoids `SetPropW` window properties in `vx-hle`).
+fn plausible_game_window(ex_style: u32, dialog: bool, width: i32, height: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+    !dialog
+        && ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) == 0
+        && width >= MIN_FOREIGN_WINDOW.0
+        && height >= MIN_FOREIGN_WINDOW.1
+}
+
 fn title_window() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetClassNameW, GetClientRect, GetWindowLongPtrW,
+    };
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
+            if process != windows::Win32::System::Threading::GetCurrentProcessId()
+                || !IsWindowVisible(hwnd).as_bool()
             {
+                return true.into();
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut class = [0u16; 16];
+            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            let dialog = is_dialog_class(&class[..len.min(class.len())]);
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            if plausible_game_window(ex_style, dialog, client.right - client.left, client.bottom - client.top) {
                 *(found.0 as *mut Option<HWND>) = Some(hwnd);
                 return false.into();
             }
@@ -17454,6 +18126,35 @@ fn title_window() -> Option<HWND> {
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::{is_dialog_class, plausible_game_window};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+
+    #[test]
+    fn a_mod_window_is_never_presented_to() {
+        assert!(!plausible_game_window(0, false, 1, 1));
+        assert!(!plausible_game_window(0, false, 64, 64));
+        assert!(!plausible_game_window(WS_EX_TOOLWINDOW.0, false, 2560, 1440));
+        assert!(!plausible_game_window(WS_EX_NOACTIVATE.0, false, 2560, 1440));
+        assert!(!plausible_game_window(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0, false, 2560, 1440));
+        assert!(!plausible_game_window(0, true, 720, 420));
+        assert!(plausible_game_window(0, false, 2458, 1353));
+    }
+
+    #[test]
+    fn only_the_dialog_class_counts_as_a_dialog() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert!(is_dialog_class(&utf16("#32770")));
+        assert!(!is_dialog_class(&utf16("#3277")));
+        assert!(!is_dialog_class(&utf16("#327700")));
+        assert!(!is_dialog_class(&utf16("ReviveWindow")));
+        assert!(!is_dialog_class(&[]));
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.

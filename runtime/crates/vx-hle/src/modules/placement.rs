@@ -395,12 +395,13 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// code runs.
 pub fn start() {
     if let Some(binding) = binding() {
-        let primary_threads = match binding {
-            Binding::CpuSets(plan, _) => plan.primary_ids.len(),
-            Binding::AffinityMask(mask) => mask.count_ones() as usize,
+        let (primary_threads, background_threads) = match binding {
+            Binding::CpuSets(plan, _) => (plan.primary_ids.len(), plan.background_ids.len()),
+            Binding::AffinityMask(mask) => (mask.count_ones() as usize, 0),
         };
         if primary_threads > 0 {
             vx_gpu::set_frame_threads(primary_threads);
+            vx_gpu::set_stream_topology(primary_threads, background_threads);
         }
         vx_gpu::on_frame_thread(frame_thread);
         vx_gpu::on_background_thread(background_thread);

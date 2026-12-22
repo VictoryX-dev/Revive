@@ -643,6 +643,19 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. Ported from MrEikka/jaxe (`735b23a2`, GPL-3.0-or-later).
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). As a 2D array such a read gets nothing: the host gives a program
+/// an empty view where the bound one has another shape, and far streetlamps lose their light
+/// (from upstream vodka; PandaChanMan#1221). What each reads: with the entries. On unless
+/// `VICTORYX_CUBE_ARRAYS=0`.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORYX_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -664,6 +677,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`]: the byte offset of the program's cube array sample.
+    pub cube_array_sample: Option<usize>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -707,6 +722,7 @@ fn lowering_of_with_uint(h: u64, uint_enabled: bool) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
         // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD
         // hosts; NVIDIA breaks tiled shadows under R32_UINT (vodka #1159 / MiniXS #691).
         uint_buffer: (uint_enabled
@@ -728,6 +744,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_array_sample: None,
             uint_buffer: None,
         }) };
 }
@@ -904,6 +921,7 @@ fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
             ordered_views,
             exchanged_adds,
             bounded_scalar_reads,
+            cube_array_sample,
             uint_buffer,
         } = l;
         f.u64(4);
@@ -927,6 +945,10 @@ fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
         // Only when on, so the digest of every program the list does not name stays as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(13);
+            f.usize(offset);
         }
         any = true;
     }
@@ -1038,7 +1060,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
@@ -1051,6 +1073,7 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1199,5 +1222,20 @@ mod tests {
         assert!(CODE.iter().filter(|r| r.len == 2112 && r.fnv == 0x377a_8d97_4fb8_631f).count() == 2);
         assert!(crate::SWITCHES.contains(&"VICTORYX_SUN_TILE_PACK"));
         assert!(crate::SWITCHES.contains(&"VICTORYX_WATER_TAPS"));
+        assert!(crate::SWITCHES.contains(&"VICTORYX_CUBE_ARRAYS"));
+    }
+}
+
+#[cfg(test)]
+mod cube_array_tests {
+    use super::{CUBE_ARRAYS, cube_arrays_on, lowering_of};
+
+    #[test]
+    fn far_lamp_programs_sample_a_cube_array_at_their_offset() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, cube_arrays_on().then_some(offset));
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
     }
 }

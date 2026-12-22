@@ -1215,3 +1215,93 @@ fn say(at: &str) {
 pub(crate) fn report() {
     say("the diagnostics report");
 }
+
+const TDR_PURGE_WINDOW: Duration = Duration::from_secs(180);
+
+fn tdr_purge_enabled() -> bool {
+    !std::env::var("VICTORYX_CACHE_PURGE_AFTER_TDR").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn purge_recent_in_dir(entries: Option<&Path>, cache_dir: Option<&Path>, max_age: Duration) -> u64 {
+    let mut removed = 0u64;
+    let now = std::time::SystemTime::now();
+    if let Some(dir) = entries
+        && let Ok(read) = std::fs::read_dir(dir)
+    {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let recent = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age <= max_age);
+            if recent && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if let Some(root) = cache_dir {
+        let pack = root.join("pack-v1.bin");
+        if pack.is_file() && std::fs::remove_file(&pack).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Removes recently written pipeline blobs and `pack-v1.bin` after a GPU
+/// device-removed/TDR fault so a bad blob cannot cause a crash loop
+/// (`VICTORYX_CACHE_PURGE_AFTER_TDR`, default on; ported from Bogdy v3.1.0,
+/// GPL-3.0-or-later).
+pub(crate) fn purge_recent_after_tdr() {
+    if !tdr_purge_enabled() {
+        return;
+    }
+    let removed = purge_recent_in_dir(entries_dir(), dir().map(PathBuf::as_path), TDR_PURGE_WINDOW);
+    if removed > 0 {
+        tracing::warn!(
+            removed,
+            window_s = TDR_PURGE_WINDOW.as_secs(),
+            "pipeline blobs: purged recent blobs and pack-v1.bin after TDR/device-removed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tdr_purge_tests {
+    use super::*;
+
+    #[test]
+    fn tdr_purge_removes_only_recent_blobs_and_pack_file() {
+        let base = std::env::temp_dir().join(format!("vx-tdr-purge-test-{}", std::process::id()));
+        let entries = base.join("entries");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&entries).unwrap();
+        let fresh = entries.join("fresh.blob");
+        let stale = entries.join("stale.blob");
+        let pack = base.join("pack-v1.bin");
+        std::fs::write(&fresh, b"fresh").unwrap();
+        std::fs::write(&stale, b"stale").unwrap();
+        std::fs::write(&pack, b"pack").unwrap();
+        // Make `stale` 10 minutes old.
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let removed = purge_recent_in_dir(Some(&entries), Some(&base), Duration::from_secs(180));
+        assert_eq!(removed, 2);
+        assert!(!fresh.exists());
+        assert!(!pack.exists());
+        assert!(stale.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

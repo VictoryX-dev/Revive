@@ -10,8 +10,10 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod framepace;
+
 use std::cell::RefCell;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -125,6 +127,8 @@ fn sleep_precise(dur: Duration) {
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: the blocking wait before each present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -138,6 +142,7 @@ struct Clock {
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+static PACER: LazyLock<Mutex<framepace::Pacer>> = LazyLock::new(|| Mutex::new(framepace::Pacer::default()));
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
@@ -209,6 +214,7 @@ fn selected_interval(interval: Duration) -> Duration {
 fn start_clock(interval: Duration) {
     let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
     *clock() = Some(Clock { start: Instant::now(), interval, first });
+    *PACER.lock().unwrap_or_else(|e| e.into_inner()) = framepace::Pacer::default();
 }
 
 /// The title's settings applied a frame-rate cap of `rate` frames a second
@@ -325,6 +331,23 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    let generating = crate::dlssfg::running().is_some() || crate::slfg::live();
+    let mut flip_guard = if kind == FLIP && generating {
+        if let Ok(mut pacer) = PACER.try_lock() {
+            *pacer = framepace::Pacer::default();
+        }
+        None
+    } else if kind == FLIP && limit >= interval && !even_pacing() && framepace::enabled() {
+        PACER.try_lock().ok()
+    } else {
+        None
+    };
+    if let Some(pacer) = flip_guard.as_mut() {
+        let title_us = u32::try_from(interval.as_micros()).unwrap_or(u32::MAX);
+        if let Some(hold) = pacer.arrived(Instant::now(), title_us) {
+            wait = wait.max(hold);
+        }
+    }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         sleep_precise(limit);
@@ -332,6 +355,9 @@ pub(crate) extern "system" fn wait(
     } else {
         sleep_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if let Some(pacer) = flip_guard.as_mut() {
+            pacer.released(Instant::now());
+        }
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
@@ -355,6 +381,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         vx_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::resource::reap_evicted_held_tick();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

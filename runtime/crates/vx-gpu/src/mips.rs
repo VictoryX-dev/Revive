@@ -1829,6 +1829,19 @@ struct Store {
     evicted: Vec<Arc<Hosted>>,
 }
 
+/// Bytes treated as already free during `Store::trim` (`Vilocity 5b2118a4`).
+/// When usage is already over `target()`, holes inside partially-used texture
+/// blocks free nothing the budget sees, so only in-flight dropped bytes count.
+#[inline]
+fn counted_free_for(over_target: bool, going: u64, texheap_bytes: Option<[u64; 2]>) -> Option<u64> {
+    if over_target {
+        Some(going)
+    } else {
+        let [heaps, taken] = texheap_bytes?;
+        Some(heaps.saturating_sub(taken) + going)
+    }
+}
+
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
@@ -1949,9 +1962,8 @@ impl Store {
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked != 0
-            && let Some([heaps, taken]) = crate::texheap::bytes()
+            && let Some(mut free) = counted_free_for(f.used > f.target(), going, crate::texheap::bytes())
         {
-            let mut free = heaps.saturating_sub(taken) + going;
             while free < asked {
                 let Some(bytes) = self.drop_oldest(frame) else { break };
                 free += bytes;
@@ -4059,5 +4071,17 @@ mod whole_levels_stay_tests {
              parking_lot::RwLock={rwlock_ms:.2} ms ({:.2}x)",
             mutex_ms / rwlock_ms
         );
+    }
+
+    #[test]
+    fn over_target_trim_ignores_fragmented_texheap_holes() {
+        use super::counted_free_for;
+        const MIB: u64 = 1 << 20;
+        // Over target: holes (512 MiB) do NOT count; only in-flight drops (64 MiB) do.
+        assert_eq!(counted_free_for(true, 64 * MIB, Some([2048 * MIB, 1536 * MIB])), Some(64 * MIB));
+        assert_eq!(counted_free_for(true, 0, None), Some(0));
+        // Under target: holes count alongside in-flight drops to avoid needless thrashing.
+        assert_eq!(counted_free_for(false, 64 * MIB, Some([2048 * MIB, 1536 * MIB])), Some(576 * MIB));
+        assert_eq!(counted_free_for(false, 64 * MIB, None), None);
     }
 }

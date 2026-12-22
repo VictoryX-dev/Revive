@@ -60,6 +60,42 @@ fn cmul_acc_scalar(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn use_avx2() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::env::var_os("VICTORYX_INTEL_SIMD").is_none_or(|v| v != "0")
+    })
+}
+
+/// Separate operations preserve scalar rounding rather than using FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn cmul_avx2<const ACCUMULATE: bool>(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_load_ps, _mm256_mul_ps, _mm256_store_ps, _mm256_sub_ps,
+    };
+    const _: () = assert!(HALF_BINS.is_multiple_of(8));
+    for b in (0..HALF_BINS).step_by(8) {
+        // SAFETY: Spectrum is 64-byte aligned; each 8-float chunk is in bounds.
+        unsafe {
+            let xr = _mm256_load_ps(x.re.as_ptr().add(b));
+            let xi = _mm256_load_ps(x.im.as_ptr().add(b));
+            let hr = _mm256_load_ps(h.re.as_ptr().add(b));
+            let hi = _mm256_load_ps(h.im.as_ptr().add(b));
+            let mut re = _mm256_sub_ps(_mm256_mul_ps(xr, hr), _mm256_mul_ps(xi, hi));
+            let mut im = _mm256_add_ps(_mm256_mul_ps(xr, hi), _mm256_mul_ps(xi, hr));
+            if ACCUMULATE {
+                re = _mm256_add_ps(_mm256_load_ps(dst.re.as_ptr().add(b)), re);
+                im = _mm256_add_ps(_mm256_load_ps(dst.im.as_ptr().add(b)), im);
+            }
+            _mm256_store_ps(dst.re.as_mut_ptr().add(b), re);
+            _mm256_store_ps(dst.im.as_mut_ptr().add(b), im);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn cmul_first_avx512(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
     use std::arch::x86_64::{
@@ -86,9 +122,7 @@ unsafe fn cmul_first_avx512(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn cmul_acc_avx512(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
-    use std::arch::x86_64::{
-        _mm512_fmadd_ps, _mm512_fnmadd_ps, _mm512_load_ps, _mm512_store_ps,
-    };
+    use std::arch::x86_64::{_mm512_fmadd_ps, _mm512_fnmadd_ps, _mm512_load_ps, _mm512_store_ps};
     const _: () = assert!(HALF_BINS.is_multiple_of(16));
     let mut b = 0;
     while b < HALF_BINS {
@@ -176,6 +210,8 @@ impl ConvolutionState {
         let head = self.ring_head;
         #[cfg(target_arch = "x86_64")]
         let use_avx512 = has_avx512bw();
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = !use_avx512 && use_avx2();
         {
             let x0 = &self.ring[head];
             let h0 = &self.ir_partitions[0];
@@ -183,6 +219,8 @@ impl ConvolutionState {
             if use_avx512 {
                 // SAFETY: `has_avx512bw()` verified AVX-512F/BW support at runtime.
                 unsafe { cmul_first_avx512(&mut self.fft_buf, x0, h0) };
+            } else if use_avx2 {
+                unsafe { cmul_avx2::<false>(&mut self.fft_buf, x0, h0) };
             } else {
                 cmul_first_scalar(&mut self.fft_buf, x0, h0);
             }
@@ -196,6 +234,8 @@ impl ConvolutionState {
             if use_avx512 {
                 // SAFETY: `has_avx512bw()` verified AVX-512F/BW support at runtime.
                 unsafe { cmul_acc_avx512(&mut self.fft_buf, x_part, ir_part) };
+            } else if use_avx2 {
+                unsafe { cmul_avx2::<true>(&mut self.fft_buf, x_part, ir_part) };
             } else {
                 cmul_acc_scalar(&mut self.fft_buf, x_part, ir_part);
             }
@@ -227,6 +267,32 @@ mod tests {
 
     use super::*;
     use crate::modules::dsp::test_desc;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_complex_products_match_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut x = Spectrum::ZERO;
+        let mut h = Spectrum::ZERO;
+        let mut scalar = Spectrum::ZERO;
+        let mut vector = Spectrum::ZERO;
+        for b in 0..HALF_BINS {
+            x.re[b] = (b as f32 - 400.0) * 0.03125;
+            x.im[b] = (b as f32 + 3.0) * -0.00390625;
+            h.re[b] = (b as f32 + 17.0) * 0.001;
+            h.im[b] = (b as f32 - 313.0) * 0.007;
+        }
+        cmul_first_scalar(&mut scalar, &x, &h);
+        unsafe { cmul_avx2::<false>(&mut vector, &x, &h) };
+        assert_eq!(scalar.re.map(f32::to_bits), vector.re.map(f32::to_bits));
+        assert_eq!(scalar.im.map(f32::to_bits), vector.im.map(f32::to_bits));
+        cmul_acc_scalar(&mut scalar, &h, &x);
+        unsafe { cmul_avx2::<true>(&mut vector, &h, &x) };
+        assert_eq!(scalar.re.map(f32::to_bits), vector.re.map(f32::to_bits));
+        assert_eq!(scalar.im.map(f32::to_bits), vector.im.map(f32::to_bits));
+    }
 
     #[test]
     fn convolution_bin_scale_and_gain_ramp() {

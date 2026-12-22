@@ -6,7 +6,7 @@ use super::*;
 use crate::settings::DisplayChoice;
 use crate::theme::{Icon, RowMarks};
 
-/// The two profiles of the Settings page: one click sets several game settings at once.
+/// The profiles of the Settings page: one click sets several game settings at once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Profile {
     /// The picture that measured best for looks and frame rate together (`recommend::best`).
@@ -14,6 +14,8 @@ pub(super) enum Profile {
     /// More frames: the settings recommended for this card and screen (`recommend::settings`),
     /// with the console and stream budget on auto and a 60 fps cap.
     Performance,
+    /// High safe visual settings on the Series X 6,236 MiB texture pool (`recommend::ps5_pro`).
+    Ps5Pro,
 }
 
 impl Profile {
@@ -21,6 +23,7 @@ impl Profile {
         match self {
             Profile::Quality => "Quality",
             Profile::Performance => "Performance",
+            Profile::Ps5Pro => "PS5 Pro",
         }
     }
 }
@@ -46,6 +49,7 @@ impl LauncherApp {
                 let series_s = self.d.plan.decisions.console == crate::profile::Console::SeriesS;
                 crate::recommend::settings(&self.hw, series_s)
             }
+            Profile::Ps5Pro => crate::recommend::ps5_pro(&self.hw),
         }
     }
 
@@ -54,6 +58,7 @@ impl LauncherApp {
         match p {
             Profile::Quality => self.apply_best(),
             Profile::Performance => self.apply_recommended(),
+            Profile::Ps5Pro => self.apply_ps5_pro(),
         }
     }
 

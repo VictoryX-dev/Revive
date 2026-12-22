@@ -78,6 +78,75 @@ pub fn best(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
     out
 }
 
+/// The "PS5 Pro" preset: high safe graphics settings from Tequila/VODKA, running
+/// on the Series X texture pool (6,236 MiB). Leaves HDR, gamma, display mode,
+/// resolution, and frame rate cap as the player set them. AMD gets FSR Quality
+/// with Anti-Lag 2 off; NVIDIA gets DLSS Quality with Reflex on.
+pub fn ps5_pro(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
+    let nvidia = vendor(hw) == VENDOR_NVIDIA;
+    let amd = vendor(hw) == VENDOR_AMD;
+    let mut out = vec![
+        ("upscaler", if nvidia { "dlss" } else { "fsr" }),
+        ("upscaler_mode", "quality"),
+        ("upscaler_sharpening", "0.2"),
+        ("motion_blur", "off"),
+        ("bvh_quality", "ultra"),
+        ("rt_directional_shadows", "default"),
+        ("rt_lod_light_shadows", "on"),
+        ("rt_dynamic_shadows", "on"),
+        ("global_illumination_quality", "high"),
+        ("reflection_quality", "high"),
+        ("mirror_quality", "high"),
+        ("directional_shadow_quality", "high"),
+        ("local_shadow_quality", "high"),
+        ("shadow_soft_shadows", "high"),
+        ("directional_screen_space_shadow_quality", "0"),
+        ("lighting_quality", "high"),
+        ("particle_quality", "high"),
+        ("subsurface_scatter_quality", "high"),
+        ("tessellation", "high"),
+        ("texture_quality", "high"),
+        ("volumetrics_quality", "medium"),
+        ("water_quality", "high"),
+        ("async_compute_enabled", "off"),
+        ("damage_models_enabled", "on"),
+        ("decal_quality", "high"),
+        ("decoration_texture_shift", "0"),
+        ("deepsurface_quality", "high"),
+        ("fur_display_quality", "high"),
+        ("hair_gpu_memory_budget", "high"),
+        ("hair_simulation_quality", "high"),
+        ("texture_streaming_quality", "high"),
+        ("people_texture_limit", "high"),
+        ("people_props_texture_limit", "high"),
+        ("pom_quality", "high"),
+        ("shadow_alpha_shadow_quality", "high"),
+        ("shadow_alpha_tinted_shadows", "on"),
+        ("shadow_grass_shadows", "high"),
+        ("shadow_long_shadows", "on"),
+        ("shadow_particle_shadows", "on"),
+        ("tree_tessellation_enabled", "off"),
+        ("vehicle_texture_limit", "ultra"),
+        ("vehicle_hd_count", "2"),
+        ("volumetrics_lighting_quality", "medium"),
+        ("volumetrics_raymarch_resolution_unclamped", "off"),
+        ("water_lighting_quality", "high"),
+        ("water_simulation_quality", "high"),
+        ("water_surface_wave_sim_quality", "high"),
+        ("weapon_texture_limit", "medium"),
+        ("map_msaa", "on"),
+        ("vrs_enabled", "off"),
+        ("timecycle_quality", "medium"),
+    ];
+    if nvidia {
+        out.push(("reflex", "on"));
+    }
+    if amd {
+        out.push(("antilag2", ANTI_LAG_2));
+    }
+    out
+}
+
 /// Anti-Lag 2 in both presets: off, and said, so a preset applied over an earlier one that
 /// turned it on turns it off again. On an RX 9070 XT it lowered the frame rate and made the
 /// streaming hitches bigger: it drains the GPU's queue, so a slow CPU frame has no queued frame
@@ -171,5 +240,25 @@ mod tests {
         hw.gpus = vec![strix];
         hw.selected_gpu = Some(0);
         assert!(pc_warnings(&hw).is_empty(), "{:?}", pc_warnings(&hw));
+    }
+
+    #[test]
+    fn ps5_pro_uses_valid_settings_and_vendor_upscaler() {
+        let hw = owner_pc();
+        let list = ps5_pro(&hw);
+        assert!(list.contains(&("upscaler", "fsr")));
+        assert!(list.contains(&("upscaler_mode", "quality")));
+        assert!(list.contains(&("antilag2", "off")));
+        assert!(list.contains(&("bvh_quality", "ultra")));
+        assert!(list.contains(&("rt_lod_light_shadows", "on")));
+        assert!(list.contains(&("shadow_long_shadows", "on")));
+        assert!(list.contains(&("vehicle_texture_limit", "ultra")));
+        assert!(!list.iter().any(|(k, _)| *k == "hdr" || *k == "frame_rate"));
+        for (k, _) in &list {
+            assert!(
+                crate::gamesettings::SETTINGS.iter().any(|s| s.key == *k),
+                "unknown PS5 Pro setting key: {k}"
+            );
+        }
     }
 }

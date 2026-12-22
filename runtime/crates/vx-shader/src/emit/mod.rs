@@ -160,7 +160,8 @@ pub use shader::{
     SAMPLER_SPACE, SHIFT_PACK_SHIFT, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY,
     SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_SLOT_MASK, USER_DATA_SPACE,
     USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS, USER_QUAD_MASK, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    USER_VIEW_BIAS, USER_WINDOW_NIGHT, USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED,
+    VIEW_STRIDE_BITS,
     heap_view_slot, is_direct_constant_slot, set_view_heap_limit, set_view_title_limit,
     view_heap_limit, view_title_limit,
 };
@@ -1897,13 +1898,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_for(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
