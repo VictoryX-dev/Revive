@@ -326,3 +326,156 @@ mod tests {
         assert!(text.contains(".exe+0x"), "{text}");
     }
 }
+
+#[cfg(test)]
+mod samples_more_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn current() -> Thread {
+        // SAFETY: the calling thread's id.
+        open(unsafe { GetCurrentThreadId() }).expect("open current thread")
+    }
+
+    #[test]
+    fn worth_only_bypasses_the_stop_threshold_while_running() {
+        assert!(!worth(RAN - 1, true, true));
+        assert!(worth(RAN, true, true));
+        assert!(!worth(RAN - 1, true, false));
+        assert!(!worth(RAN_AFTER_A_STOP - 1, false, true));
+        assert!(worth(RAN_AFTER_A_STOP, false, true));
+        assert!(worth(RAN_AFTER_A_STOP, false, false));
+    }
+
+    #[test]
+    fn pause_is_a_repeatable_generator_of_the_same_seed() {
+        let (mut a, mut b) = (7u64, 7u64);
+        let first: Vec<_> = (0..20).map(|_| pause(&mut a)).collect();
+        let second: Vec<_> = (0..20).map(|_| pause(&mut b)).collect();
+        assert_eq!(first, second);
+        assert_ne!(a, 7);
+        assert!(first.iter().all(
+            |d| d.as_micros() >= u128::from(LOOK_US.0) && d.as_micros() < u128::from(LOOK_US.1)
+        ));
+        assert_ne!(first[0], first[1]);
+    }
+
+    #[test]
+    fn write_prints_working_threads_with_share_and_waiting_stops_taken_off() {
+        let make = |name: &str, first, last, running, waiting, base| {
+            let mut t = current();
+            t.name = name.into();
+            t.first = first;
+            t.last = last;
+            t.running = running;
+            t.waiting = waiting;
+            t.base = base;
+            t
+        };
+        let threads = HashMap::from([
+            (42, make("busy", 1_000, 6_000, 2, 0, 8)),
+            (43, make("tiny", 0, 499, 0, 0, 8)),
+            (44, make("held", 0, 74_000 + 600, 0, 2, 0)),
+            (45, make("saturating", 100, 200, 0, 1, 15)),
+        ]);
+        let stacks: Stacks = HashMap::new();
+        let mut out = Vec::new();
+        write(
+            &mut out,
+            (10, 20, 40),
+            1_000_000,
+            &threads,
+            &stacks,
+            &mut Names::new(),
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "section\t10\t20\t40");
+        assert!(!text.contains("tiny"), "{text}");
+        assert!(
+            lines.contains(&"thread\t42\t0.0050\t2\t0\t8\tbusy"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"thread\t44\t0.0006\t0\t2\t0\theld"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"thread\t45\t0.0000\t0\t1\t15\tsaturating"),
+            "{text}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("thread\t")).count(),
+            3
+        );
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn write_numbers_each_frame_once_across_stacks() {
+        let (a, b, c) = (0x1111usize, 0x2222usize, 0x3333usize);
+        let stacks: Stacks = HashMap::from([
+            ((7, vec![a as u64, b as u64]), [3, 0]),
+            ((8, vec![b as u64, c as u64]), [1, 2]),
+        ]);
+        let threads = HashMap::new();
+        let mut out = Vec::new();
+        write(
+            &mut out,
+            (100, 200, 5),
+            500,
+            &threads,
+            &stacks,
+            &mut Names::new(),
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("section\t100\t200\t5"));
+        let mut frames = Vec::new();
+        let mut found_stacks = Vec::new();
+        for line in lines {
+            let parts: Vec<_> = line.split('\t').collect();
+            if parts[0] == "frame" {
+                let id: usize = parts[1].parse().unwrap();
+                let at: usize = match parts[2].strip_prefix("0x") {
+                    Some(hex) => usize::from_str_radix(hex, 16).unwrap(),
+                    None => {
+                        usize::from_str_radix(parts[2].rsplit_once("+0x").unwrap().1, 16).unwrap()
+                    }
+                };
+                frames.push((id, at));
+            } else if parts[0] == "stack" {
+                let id: u32 = parts[1].parse().unwrap();
+                let counts = (
+                    parts[2].parse::<u32>().unwrap(),
+                    parts[3].parse::<u32>().unwrap(),
+                );
+                found_stacks.push((id, counts, line.to_string()));
+            } else {
+                panic!("unexpected line {line}");
+            }
+        }
+        assert_eq!(frames.len(), 3);
+        let by_id: HashMap<usize, usize> = frames.iter().map(|&(id, at)| (id, at)).collect();
+        assert_eq!(by_id.len(), frames.len());
+        assert_eq!(
+            by_id.values().copied().collect::<HashSet<_>>(),
+            HashSet::from([a, b, c])
+        );
+        assert_eq!(found_stacks.len(), 2);
+        assert!(found_stacks.iter().all(|(_, _, l)| l.starts_with("stack\t7\t3\t0") || l.starts_with("stack\t8\t1\t2")));
+        let line7 = &found_stacks.iter().find(|(id, _, _)| *id == 7).unwrap().2;
+        let line8 = &found_stacks.iter().find(|(id, _, _)| *id == 8).unwrap().2;
+        let ids = |line: &str| -> Vec<usize> {
+            line.split('\t')
+                .skip(4)
+                .map(|s| s.parse().unwrap())
+                .collect()
+        };
+        let id_of = |at: usize| frames.iter().find(|(_, v)| *v == at).unwrap().0;
+        assert_eq!(ids(line7), [id_of(a), id_of(b)]);
+        assert_eq!(ids(line8), [id_of(b), id_of(c)]);
+    }
+}
