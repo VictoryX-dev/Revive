@@ -922,13 +922,12 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// ran on (#353: Dyll-Dot found the form and wrote the switch; #430: 88 minutes on the
 /// RX 6950 XT). Why the driver faults on it is not known.
 ///
-/// The other form is the one a program falls back to when the first does not translate:
-/// a killed lane is no quad partner past the kill, so derivatives at the edge of an
-/// alpha-tested surface can differ.
+/// Early exit is also the fallback when the first form does not translate. It loses
+/// texture derivatives at alpha-tested edges. On native AMD RDNA 4, keep the helpers
+/// until export without reading a live mask, except for five known unsafe programs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on an AMD host under Windows, none on another
-    /// (nor under Wine, [`live_quads_host`]).
+    /// Not set, or not readable: use the host's default discard policy.
     ByHost,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
@@ -990,7 +989,7 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
 }
 
 impl NoLiveQuads {
-    /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
+    /// Whether to avoid reading the live mask for pixel program `hash`.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
             NoLiveQuads::ByHost => host_amd,
@@ -1000,9 +999,25 @@ impl NoLiveQuads {
         }
     }
 
-    /// What the translation cache keys: nothing when no program is taken, so the keys of
-    /// the hosts and runs it changes nothing for stay as they were.
-    fn key(&self, host_amd: bool) -> Option<String> {
+    /// The automatic RDNA 4 path keeps neighbours for implicit texture gradients
+    /// on tree silhouettes. Explicit choices retain their existing semantics:
+    /// `all` restores immediate exit on every program.
+    fn keep_helpers(&self, native_amd: bool, rdna4: bool) -> bool {
+        matches!(self, Self::ByHost) && native_amd && rdna4
+    }
+
+    fn keep_helpers_for(&self, native_amd: bool, rdna4: bool, hash: u64) -> bool {
+        self.keep_helpers(native_amd, rdna4) && !amd_unsafe_kills_go_on(hash)
+    }
+
+    /// Both the pipeline manifest and the shader cache use this effective policy.
+    /// An explicit list containing just the five exclusions still reads the
+    /// live mask on the other programs, so it needs a different key.
+    fn key(&self, host_amd: bool, rdna4: bool) -> Option<String> {
+        if self.keep_helpers(host_amd, rdna4) {
+            let early = AMD_UNSAFE_KILLS_GO_ON.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>();
+            return Some(format!("rdna4-export-except:{}", early.join(",")));
+        }
         match self {
             NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
@@ -1047,11 +1062,11 @@ pub fn amd_unsafe_kills_go_on(hash: u64) -> bool {
 }
 
 /// `VICTORYX_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
-/// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
+/// cache's key and the log. The host's vendor is read
 /// at each call (`set_host_amd`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
     let asked = no_live_quads();
-    asked.key(live_quads_host()).or_else(|| {
+    asked.key(live_quads_host(), lower::host_amd_rdna4()).or_else(|| {
         (matches!(asked, NoLiveQuads::ByHost) && lower::host_is_amd())
             .then(|| "amd-unsafe".to_owned())
     })
@@ -1079,7 +1094,7 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
-/// one `VICTORYX_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
+/// one `VICTORYX_NO_LIVE_QUADS` explicitly takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
@@ -1087,14 +1102,21 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let hash = by_hash::hash(c);
-    let leave_at_kill = no_live_quads().takes(live_quads_host(), hash)
-        || (matches!(no_live_quads(), NoLiveQuads::ByHost)
+    let asked = no_live_quads();
+    let native_amd = live_quads_host();
+    let avoid_quad_reads = asked.takes(native_amd, hash)
+        || (matches!(asked, NoLiveQuads::ByHost)
             && lower::host_is_amd()
             && amd_unsafe_kills_go_on(hash));
-    if leave_at_kill && !structure::live_quad_sources(p).is_empty() {
-        return structure::without_live_quads(|| translate_structured(c, native, p));
-    }
-    match translate_structured(c, native, p) {
+    let result = if avoid_quad_reads && !structure::live_quad_sources(p).is_empty() {
+        if !asked.keep_helpers_for(native_amd, lower::host_amd_rdna4(), hash) {
+            return structure::without_live_quads(|| translate_structured(c, native, p));
+        }
+        lower::with_kills_going_on(|| translate_structured(c, native, p))
+    } else {
+        translate_structured(c, native, p)
+    };
+    match result {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));
             structure::without_live_quads(|| translate_structured(c, native, p))
@@ -2256,12 +2278,12 @@ mod no_live_quads_tests {
     /// one it changes something for is never served the other form's.
     #[test]
     fn the_cache_key_differs_exactly_where_the_translations_do() {
-        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
+        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd, false);
         // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
         assert_eq!(key(None, false), None);
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
-        // An AMD host's default is `all`, and is keyed as `all` asked for is.
+        // An older native AMD host's default is `all`, keyed as an explicit `all`.
         assert_eq!(key(None, true).as_deref(), Some("all"));
         assert_eq!(key(Some("ALL"), false), key(None, true));
         assert_eq!(key(Some("1"), true), key(None, true));
@@ -2279,8 +2301,40 @@ mod no_live_quads_tests {
             for amd in [false, true] {
                 let asked = parse_no_live_quads(value);
                 let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
-                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
+                assert_eq!(asked.key(amd, false).is_some(), takes_some, "{value:?} amd={amd}");
             }
+        }
+    }
+
+    #[test]
+    fn rdna4_keeps_helpers_only_by_default_on_native_amd_and_excludes_unsafe_programs() {
+        let ordinary = 0x1111_2222_3333_4444;
+        let auto = parse_no_live_quads(None);
+        assert!(auto.keep_helpers_for(true, true, ordinary));
+        assert!(!auto.keep_helpers_for(true, false, ordinary));
+        assert!(!auto.keep_helpers_for(false, true, ordinary));
+        for hash in super::AMD_UNSAFE_KILLS_GO_ON {
+            assert!(auto.takes(true, hash));
+            assert!(!auto.keep_helpers_for(true, true, hash));
+        }
+        for word in ["all", "1", "0", "1111222233334444", "43fc2af1f70920f1"] {
+            let explicit = parse_no_live_quads(Some(word));
+            assert!(!explicit.keep_helpers_for(true, true, ordinary), "{word}");
+            assert_eq!(explicit.key(true, true), explicit.key(true, false));
+        }
+    }
+
+    #[test]
+    fn rdna4_cache_separates_export_from_early_exit_and_quad_reads() {
+        let auto = parse_no_live_quads(None);
+        let key = auto.key(true, true).unwrap();
+        let exclusions = NoLiveQuads::Named(super::AMD_UNSAFE_KILLS_GO_ON.to_vec());
+        assert_ne!(key, exclusions.key(true, true).unwrap());
+        assert_ne!(key, NoLiveQuads::All.key(true, true).unwrap());
+        assert_ne!(key, auto.key(true, false).unwrap());
+        assert_eq!(auto.key(false, true), None);
+        for hash in super::AMD_UNSAFE_KILLS_GO_ON {
+            assert!(key.contains(&format!("{hash:016x}")));
         }
     }
 

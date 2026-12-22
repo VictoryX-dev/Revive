@@ -3584,8 +3584,17 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_lists`].
     static LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep neighbours available for derivatives until the pixel export discards
+/// the killed lanes. Avoid reading the quad's live mask on the AMD driver.
+/// Adapted from lalatarkas, VGLALALA/vodka-rdna #11 (larp #3535, GPL-3.0-or-later).
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&KILLS_GO_ON, true, f)
 }
 
 /// Runs `f` with every table's constant view read through the lists
@@ -8962,9 +8971,13 @@ impl<'a> Lower<'a> {
         if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
         }
-        let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
+        // A divergent branch already keeps every helper through export. Use
+        // the same path for a whole quad when its mask cannot be read safely.
+        let together = !KILLS_GO_ON.get()
+            && self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st))
+                .as_ref().is_some_and(|w| w[self.cur_ir]);
         let live = self.x.st.masks.get(&v).copied();
-        let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
+        let (true, Some(live)) = (together, live) else {
             if self.quad_live_on.insert(v) {
                 LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
             }
@@ -22312,6 +22325,20 @@ mod cmp_class_and_rcp_tests {
 mod worker_unwind {
     use super::*;
     use std::panic::{catch_unwind, panic_any};
+
+    #[test]
+    fn continued_kills_do_not_leak_into_the_next_translation() {
+        assert!(!KILLS_GO_ON.get());
+        with_kills_going_on(|| {
+            assert!(KILLS_GO_ON.get());
+            with_kills_going_on(|| assert!(KILLS_GO_ON.get()));
+            assert!(KILLS_GO_ON.get());
+        });
+        assert!(!KILLS_GO_ON.get());
+        let failed = catch_unwind(|| with_kills_going_on(|| panic_any(KILLS_GO_ON.get())));
+        assert_eq!(failed.unwrap_err().downcast_ref::<bool>(), Some(&true));
+        assert!(!KILLS_GO_ON.get());
+    }
 
     fn modes() -> [bool; 11] {
         [

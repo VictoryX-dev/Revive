@@ -470,6 +470,40 @@ which licence. Nothing listed here is presented as ReVIve's own.
   - Not taken: `BOGDY_COPY_SLAB_REUSE` (tied to an unexplained GPU hang there) and the changes
     that alter the picture (anisotropy, night shadow levels).
 
+## Graphics test build, 2026-12-22
+
+The following work was adapted for this build under GPL-3.0-or-later.
+
+- The tiled local-light water pass follows [Elijah-J’s contribution](https://github.com/skuza-oss/vodka/pull/2585)
+  as integrated in [VODKA b487da3](https://github.com/skuza-oss/vodka/commit/b487da39f130d5f50d24be1eafbdd304084c4671).
+  ReVIve retains its 32-lane waves and both descriptor heap sizes.
+- Water pass ordering and loader support come from
+  [HombaGay420’s VODKA port](https://github.com/skuza-oss/vodka/pull/2671)
+  of [aptenstudio’s change](https://github.com/larpcity/larp/pull/6825),
+  following [PixelFoundry2932’s investigation](https://github.com/larpcity/larp/issues/6799).
+  This test build enables the change for the verified image by default.
+- The volume texture layout follows [oVolkra’s VODKA port](https://github.com/skuza-oss/vodka/pull/991)
+  of [LARP #4123](https://github.com/larpcity/larp/pull/4123).
+  The BC5 and RGBA8 address regressions draw on
+  [Exxxy’s tests](https://github.com/skuza-oss/vodka/pull/1628).
+- The RDNA 4 foliage translation and offline comparison test follow
+  [lalatarkas’s work](https://github.com/VGLALALA/vodka-rdna/pull/11),
+  [LARP #3535](https://github.com/larpcity/larp/pull/3535) and
+  [the five exclusions in vodka-rdna](https://github.com/VGLALALA/vodka-rdna/pull/63).
+  The texture view tracking revises the earlier vodka-rdna copy check (`098203d`).
+- The reflection lighting order follows
+  [VODKA 7de8424](https://github.com/skuza-oss/vodka/commit/7de8424a4d108dd868cf8b025f5b03a2d759c763)
+  after [Baboi2’s investigation](https://github.com/skuza-oss/vodka/pull/5123)
+  and larp-ultimate v0.7 (GPL-3.0-or-later).
+- The barrier before distant window draws follows BUZZARDGTA and Obuk0’s
+  [VODKA #4360](https://github.com/skuza-oss/vodka/pull/4360), integrated in
+  [ae22008](https://github.com/skuza-oss/vodka/commit/ae220087fe4f3a239ae85b5e062467bb7e8b3201)
+  (GPL-3.0-or-later).
+
+This combined runtime is distributed under GPL version 3, including the
+GPL-3.0-only contributions listed above. ReVIve’s own contributions remain
+GPL-3.0-or-later. Bundled libraries retain their respective terms.
+
 ## AI-assisted engineering
 
 ReVIve is developed with substantial AI assistance. AI coding assistants wrote

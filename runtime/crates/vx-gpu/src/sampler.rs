@@ -236,7 +236,6 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     let f = |i: usize| f32::from_bits(words[i]);
     let native_bias = f(11);
     let bias = title_bias(words);
-    note_bias(native_bias, f(12), bias);
     let desc = Fields {
         mag: words[1],
         min: words[2],
@@ -251,7 +250,9 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         border: [f(17), f(18), f(19), f(20)],
     }
     .host(aniso_point_mip);
-    crate::dlss::adjust_sampler_mip_bias(desc, native_bias)
+    let adjusted = crate::dlss::adjust_sampler_mip_bias(desc, native_bias);
+    note_bias(native_bias, f(12), adjusted.MipLODBias);
+    adjusted
 }
 
 #[cfg(test)]

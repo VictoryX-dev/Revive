@@ -79,8 +79,9 @@
 //! waits for ends its `ExecuteCommandLists` call
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
-//! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
+//! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer also orders the
+//! clamp's scratch ([`Wait::ClampAfter`]) and the distant windows' visibility
+//! and indirect arguments ([`Wait::WindowVisibility`], [`Wait::WindowMask`]).
 //!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
@@ -1463,6 +1464,10 @@ pub(crate) enum Wait {
     /// victory-bogdy V2.7.0 (GPL-3.0-only), `BOGDY_AMD_NIGHT_BARRIER`, after the
     /// community's PR #72 to victory-bogdy.
     WindowVisibility,
+    /// Before the distant windows' indirect draw, order the culling writes
+    /// against both the argument fetch and the shader reads. Adapted from
+    /// skuza-oss/vodka ae22008 (#4360, BUZZARDGTA and Obuk0, GPL-3.0-or-later).
+    WindowMask,
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
@@ -1491,6 +1496,8 @@ impl Wait {
     /// what follows reads, to the access that follows.
     /// - After the window visibility dispatch: its compute writes before;
     ///   anything after (draws and execute-indirect included).
+    /// - Before the distant window draw, ALL_SHADING also covers a compute
+    ///   pass expanding the indirect rectangle arguments.
     /// - After the clamp: its compute writes before; the fetch after.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
@@ -1507,6 +1514,16 @@ impl Wait {
             Wait::WindowVisibility => {
                 Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] }
             }
+            Wait::WindowMask => Global {
+                sync: [
+                    SYNC_COMPUTE_SHADING,
+                    SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING,
+                ],
+                access: [
+                    ACCESS_UNORDERED_ACCESS,
+                    ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE,
+                ],
+            },
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1523,6 +1540,7 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::WindowVisibility => "after the window visibility dispatch",
+            Wait::WindowMask => "before a distant window draw",
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1535,6 +1553,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
@@ -1557,12 +1576,26 @@ const WINDOW_VISIBILITY_SHADER: &str = "a1f6cdf8874960a9";
 /// The switch of [`night_window_barrier_on`].
 pub(crate) const NIGHT_WINDOW_BARRIER_VAR: &str = "VICTORYX_NIGHT_WINDOW_BARRIER";
 
-/// Whether `value` of `VICTORYX_NIGHT_WINDOW_BARRIER` leaves the barrier on:
-/// on unless `0`/`off`/`false`/`no`.
+/// Both window waits default on and accept `0`/`off`/`false`/`no` independently.
 fn night_window_barrier_for(value: Option<&str>) -> bool {
     !value
         .map(str::trim)
         .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+/// Read only for `PS_DistantWindowEmissivesDeferred` indirect draws.
+#[cold]
+pub(crate) fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("VICTORYX_WINDOW_FENCE").ok();
+        let on = night_window_barrier_for(value.as_deref());
+        tracing::info!(
+            on,
+            "distant windows: barrier before indirect draws (VICTORYX_WINDOW_FENCE)"
+        );
+        on
+    })
 }
 
 /// `VICTORYX_NIGHT_WINDOW_BARRIER` (on by default; `0`/`off`/`false`/`no` =
@@ -2576,7 +2609,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
-    const COUNTERS: usize = 35;
+    pub(crate) const SITE_WINDOW_MASK: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2744,7 +2778,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp, {:.1} after the window visibility dispatch; {:.1} of these between \
+             clamp, {:.1} after the window visibility dispatch, {:.1} before distant window draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2755,6 +2789,7 @@ pub(crate) mod stats {
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
             c[SITE_WINDOW_VISIBILITY],
+            c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2781,6 +2816,25 @@ mod tests {
         assert!(Wait::after_compute("a1f6cdf8874960a9", false).is_none());
         assert!(Wait::after_compute("577248728544d74b", true).is_none());
         assert!(Wait::after_compute("A1F6CDF8874960A9", true).is_none(), "the hash is logged lowercase");
+    }
+
+    #[test]
+    fn window_mask_wait_covers_indirect_and_shader_reads() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let order = Wait::WindowMask.global();
+        assert!(order.orders_indirect() && order.global_takes());
+        let readers = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        assert_eq!(
+            order.sync,
+            [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, readers as u32]
+        );
+        let reads =
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+        assert_eq!(
+            order.access,
+            [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]
+        );
     }
 
     #[test]

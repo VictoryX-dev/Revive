@@ -265,6 +265,19 @@ fn order_compute_output(list: &HostList, p: &HostPipeline) {
     }
 }
 
+/// The distant window mask's indirect draw reads both arguments and
+/// instances written by culling. Consult the switch only for this program.
+/// Adapted from skuza-oss/vodka ae22008 (#4360, BUZZARDGTA, design by
+/// Obuk0, GPL-3.0-or-later).
+#[inline]
+fn needs_window_mask_wait<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7"; // PS_DistantWindowEmissivesDeferred
+    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
+}
+
 /// Default-on runtime optimization flag.
 fn opt_flag(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| {
@@ -10198,6 +10211,18 @@ impl State {
         let parts = based
             .filter(|_| split_n > 0)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Order the reads before refreshing either argument buffer or
+        // expanding rectangles. This runtime's wait() records only the GPU
+        // barrier, so invalidate the list's cached input snapshots here too.
+        if needs_window_mask_wait(
+            p.stages
+                .iter()
+                .map(|s| (s.shader.stage, s.shader.hash.as_str())),
+            crate::barriers::window_fence_enabled,
+        ) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+            list.bump_indirect_epoch();
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -11124,6 +11149,33 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_mask_wait_is_only_for_the_distant_window_pixel_shader() {
+        for geometry in ["vertex", "mesh"] {
+            let stages = [
+                (geometry, "1111111111111111"),
+                ("pixel", "a09dcf112c9345a7"),
+            ];
+            assert!(needs_window_mask_wait(stages.into_iter(), || true));
+            assert!(!needs_window_mask_wait(stages.into_iter(), || false));
+        }
+        let others: [&[(&str, &str)]; 5] = [
+            &[],
+            &[("compute", "a1f6cdf8874960a9")],
+            &[("compute", "a09dcf112c9345a7")],
+            &[("mesh", "a09dcf112c9345a7"), ("pixel", "0000000000000000")],
+            &[
+                ("vertex", "1111111111111111"),
+                ("pixel", "a09dcf112c9345a6"),
+            ],
+        ];
+        for stages in others {
+            assert!(!needs_window_mask_wait(stages.iter().copied(), || {
+                panic!("unexpected window switch check for {stages:?}")
+            }));
+        }
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {

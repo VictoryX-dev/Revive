@@ -2960,10 +2960,14 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         if let Some(programs) = vx_shader::emit::no_live_quads_key() {
-            tracing::info!(
-                programs,
-                "shader translation: killed pixels leave at the kill, not with their quad (VICTORYX_NO_LIVE_QUADS; 0 turns it off)"
-            );
+            if programs.starts_with("rdna4-export-except:") {
+                tracing::info!(
+                    programs,
+                    "shader translation: RDNA 4 helpers stay until export except for unsafe programs (VICTORYX_NO_LIVE_QUADS=all restores early exit)"
+                );
+            } else {
+                tracing::info!(programs, "shader translation: early pixel exit (VICTORYX_NO_LIVE_QUADS)");
+            }
         }
         let unread = vx_shader::emit::no_live_quads_unread();
         if !unread.is_empty() {
@@ -3545,14 +3549,39 @@ struct Named {
     /// together.
     last: u32,
     seen: u32,
-    /// A command of the list writes it, or a barrier of the title's in the
-    /// list takes it to a layout the title writes it in.
-    write: bool,
+    contents: TextureContents,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, contents: TextureContents::default() }
+    }
+}
+
+/// One recording's writes to a texture, including transitions into a writable
+/// layout and pool clears. A copied view remembers which source version it
+/// holds. Reading the source or refreshing a sibling view cannot change that.
+#[derive(Default)]
+struct TextureContents {
+    writes: u64,
+    /// Host copy address (held in `named` until reset), or zero for no copy.
+    source: usize,
+    source_writes: u64,
+}
+
+impl TextureContents {
+    fn written(&mut self) {
+        self.writes += 1;
+        self.source = 0;
+    }
+
+    fn copied_from(&mut self, source: usize, writes: u64) {
+        self.source = source;
+        self.source_writes = writes;
+    }
+
+    fn current(&self, source: usize, writes: u64) -> bool {
+        self.source == source && self.source_writes == writes
     }
 }
 
@@ -5994,7 +6023,7 @@ impl Touch {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.contents.writes != 0;
             }
             {
                 let deferred = list.deferred();
@@ -13233,32 +13262,36 @@ impl HostList {
         }
     }
 
-    /// Read-only check for [`crate::texture::alias`]: whether `placed` has not
-    /// been copied in this list yet or `source` was last used outside
-    /// `TEXTURE_READ`, without mutating `first_use` or `uses` bookkeeping.
-    /// Ported from `VGLALALA/vodka-rdna` `098203d` (GPL-3.0-or-later).
-    pub(crate) fn needs_alias_copy(
-        &self,
-        placed: usize,
-        source: Option<&std::sync::Arc<crate::resource::HostTexture>>,
-    ) -> bool {
-        if !self.deferred().textures.contains(&placed) {
-            return true;
-        }
-        let Some(copy) = source else {
-            return false;
-        };
-        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
-        let slot = used_lately_slot(copy_ptr);
-        if !cfg!(feature = "diagnostics")
-            && copy.rest().is_none()
-            && self.used_lately_copy[slot].load(Ordering::Acquire) == copy_ptr
-            && use_class(self.used_lately_wanted[slot].load(Ordering::Acquire)) == TEXTURE_READ
-        {
-            return false;
-        }
+    /// The read-only check before a placed-view copy (after
+    /// `VGLALALA/vodka-rdna` `098203d`, GPL-3.0-or-later). Compare versions
+    /// because another view may have read the source since a write.
+    pub(crate) fn alias_current(&self, placed: &crate::resource::HostTexture, source: &crate::resource::HostTexture) -> bool {
+        let source = std::ptr::from_ref(source) as usize;
+        let placed = std::ptr::from_ref(placed) as usize;
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-        named.get(&copy_ptr).is_none_or(|n| n.last != TEXTURE_READ)
+        named.get(&placed).is_some_and(|view| {
+            named.get(&source).is_some_and(|src| view.contents.current(source, src.contents.writes))
+        })
+    }
+
+    /// Called only after recording the copy. Both textures are held by
+    /// `uses` until `clear` drops the entries and their versions together.
+    pub(crate) fn alias_copied(&self, placed: &crate::resource::HostTexture, source: &crate::resource::HostTexture) {
+        let source = std::ptr::from_ref(source) as usize;
+        let placed = std::ptr::from_ref(placed) as usize;
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let writes = named[&source].contents.writes;
+        named.get_mut(&placed).expect("alias destination held by uses").contents.copied_from(source, writes);
+    }
+
+    /// A write supersedes any cached read even if the write itself is
+    /// ineligible for the last-use cache.
+    fn texture_written(&self, key: usize, contents: &mut TextureContents) {
+        contents.written();
+        let slot = &self.used_lately_copy[used_lately_slot(key)];
+        if slot.load(Ordering::Acquire) == key {
+            slot.store(0, Ordering::Release);
+        }
     }
 
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
@@ -13294,11 +13327,11 @@ impl HostList {
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         self.flush_pending_barriers();
         let legal = legal_for(copy.flags(), wanted);
-        // The same use as the list's last one of this texture: nothing to note, not another
-        // use ([`HostList::used_lately_copy`]). Not for the layer's own textures, writes the
-        // copy back follows, or diagnostics builds (they look at every use).
+        // Only reads can repeat without changing the texture's version. Check
+        // the requested state because UAV writes to a depth twin are stripped
+        // from the depth texture's legal state. Diagnostics inspect every use.
         let copy_at = std::sync::Arc::as_ptr(copy) as usize;
-        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && wanted & WRITE_STATES == 0;
         let place = used_lately_slot(copy_at);
         if cacheable && self.used_lately(place, copy_at, wanted) {
             return false;
@@ -13340,14 +13373,17 @@ impl HostList {
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
             }
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
-            n.write |= write;
+            if write {
+                self.texture_written(key, &mut n.contents);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -13376,8 +13412,7 @@ impl HostList {
     /// Batched read-only `SHADER_READ` variant of [`Self::uses`] for non-placed
     /// title textures (`copy.rest().is_none()`) in non-diagnostics builds: updates
     /// `self.named` and `used_lately` for every texture in `copies` under a single
-    /// mutex lock. Updating `used_lately` prevents stale `DEPTH_WRITE` hits on
-    /// subsequent binds across both AMD and NVIDIA GPUs.
+    /// mutex lock. Like a single read, these leave the write version intact.
     /// Adapted from `larpcity/larp#4241` (GPL-3.0-or-later).
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn uses_shader_read_batch(
@@ -13460,7 +13495,11 @@ impl HostList {
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
+            if written {
+                self.texture_written(key, &mut n.contents);
+            }
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -13657,7 +13696,9 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            let key = std::sync::Arc::as_ptr(depth) as usize;
+            let n = named.entry(key).or_insert_with(|| Named::of(depth));
+            self.texture_written(key, &mut n.contents);
         }
         self.mark_work();
         crate::cardzones::own(self, "layer: depth textures and their twins");
@@ -14086,7 +14127,9 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            let key = std::sync::Arc::as_ptr(depth) as usize;
+            let n = named.entry(key).or_insert_with(|| Named::of(depth));
+            self.texture_written(key, &mut n.contents);
         }
         self.twin_repeat_clear();
         true
@@ -22715,6 +22758,58 @@ mod merged_prelude_tests {
             let _ = windows::Win32::Foundation::CloseHandle(event);
             host.device.GetDeviceRemovedReason().expect("the device stays");
         }
+    }
+}
+
+#[cfg(test)]
+mod alias_copy_tests {
+    use super::pix_test_support::mock_host_list;
+    use super::*;
+
+    #[test]
+    fn a_write_invalidates_the_cached_read_and_each_copy_independently() {
+        let (list, _log) = mock_host_list();
+        let key = 123;
+        let slot = used_lately_slot(key);
+        let mut source = TextureContents::default();
+        let mut a = TextureContents::default();
+        let mut b = TextureContents::default();
+        assert!(!a.current(key, source.writes));
+        a.copied_from(key, source.writes);
+        b.copied_from(key, source.writes);
+        assert!(a.current(key, source.writes) && b.current(key, source.writes));
+
+        let read = || {
+            list.used_lately_wanted[slot].store(TEXTURE_READ, Ordering::Release);
+            list.used_lately_copy[slot].store(key, Ordering::Release);
+        };
+        read();
+        assert!(list.used_lately(slot, key, TEXTURE_READ));
+        list.texture_written(key, &mut source);
+        assert!(!list.used_lately(slot, key, TEXTURE_READ));
+        assert!(!a.current(key, source.writes) && !b.current(key, source.writes));
+
+        // A later read, even the one that refreshes B, cannot refresh A.
+        read();
+        b.copied_from(key, source.writes);
+        assert!(b.current(key, source.writes));
+        assert!(!a.current(key, source.writes));
+        a.copied_from(key, source.writes);
+        assert!(a.current(key, source.writes));
+        list.texture_written(key, &mut source);
+        assert!(!a.current(key, source.writes) && !b.current(key, source.writes));
+    }
+
+    #[test]
+    fn a_new_source_or_an_overwritten_view_needs_another_copy() {
+        let mut view = TextureContents::default();
+        view.copied_from(1, 5);
+        assert!(!view.current(2, 5));
+        view.written();
+        assert!(!view.current(1, 5));
+        view.copied_from(2, 5);
+        assert!(view.current(2, 5));
+        assert!(!view.current(1, 5));
     }
 }
 

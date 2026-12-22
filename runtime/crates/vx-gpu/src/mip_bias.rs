@@ -1,5 +1,6 @@
 //! `VICTORYX_MIP_BIAS`: opt-in texture LOD bias policy for the title's dynamic
-//! samplers (`CreateSamplerX` / `CreateSampler`), off by default.
+//! samplers (`CreateSamplerX` / `CreateSampler`). The graphics test build
+//! also softens the title's -1 secondary bias at 1:1 FSR on RDNA 4.
 //!
 //! Adapted from `skuza-oss/vodka` `mip_bias.rs` and `larpcity/larp#6566`
 //! (GPL-3.0-or-later), with console secondary-bias deduplication so enabling
@@ -7,7 +8,7 @@
 //! `LOD_BIAS_SEC` upscaler bias in word 12.
 //!
 //! Modes (`VICTORYX_MIP_BIAS`):
-//! - unset / `off`: leaves the title's own bias (`words[11] + clamp(words[12])`)
+//! - explicit `off`: leaves the title's own bias (`words[11] + clamp(words[12])`)
 //!   untouched at the cost of a single `OnceLock` read.
 //! - `auto`: NVIDIA DLSS Programming Guide §3.5 formula
 //!   `NativeBias + log2(render / display) - 1.0` while an upscaler
@@ -336,7 +337,25 @@ pub(crate) fn report() {
 /// descriptor built by [`crate::sampler::console`]. `native_bias` is console
 /// word 11 (before console word 12 `LOD_BIAS_SEC` was added).
 pub(crate) fn adjust_console(desc: D3D12_SAMPLER_DESC, native_bias: f32) -> D3D12_SAMPLER_DESC {
+    // The title supplies a full extra mip at 1:1. This can make thin, repeating
+    // facade details shimmer as the camera moves. Keep explicit user settings,
+    // primary artistic bias, upscaled modes and non-colour samplers unchanged.
+    static DEFAULTS: OnceLock<bool> = OnceLock::new();
+    if desc.MipLODBias == native_bias - 1.0
+        && *DEFAULTS.get_or_init(|| std::env::var_os(SWITCH).is_none() && std::env::var_os("VICTORYX_SECONDARY_BIAS").is_none())
+        && vx_shader::emit::host_amd_rdna4()
+        && crate::dlss::upscaler() == crate::dlss::FSR
+    {
+        return native_fsr_sampler(desc, native_bias, crate::dlss::mip_bias_ratio());
+    }
     adjust_inner(desc, Some(native_bias))
+}
+
+fn native_fsr_sampler(desc: D3D12_SAMPLER_DESC, native_bias: f32, ratio: Option<f32>) -> D3D12_SAMPLER_DESC {
+    if ratio != Some(1.0) || desc.MipLODBias != native_bias - 1.0 || !native_bias.is_finite() {
+        return desc;
+    }
+    apply_mode(desc, Mode::AutoSoft, ratio, Some(native_bias)).0
 }
 
 /// Applies the configured `VICTORYX_MIP_BIAS` policy to a standard D3D12
@@ -463,6 +482,29 @@ mod tests {
         let (out_off, verdict_off) = apply_mode(desc, Mode::Offset(-0.5), None, Some(native));
         assert_eq!(verdict_off, Verdict::Changed);
         assert!(close(out_off.MipLODBias, -1.335 - 0.5), "got {}", out_off.MipLODBias);
+    }
+
+    #[test]
+    fn native_fsr_relaxes_only_the_one_level_offset_on_filtered_colour() {
+        let desc = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MipLODBias: -0.75,
+            MaxLOD: 12.0,
+            ..Default::default()
+        };
+        assert_eq!(native_fsr_sampler(desc, 0.25, Some(1.0)).MipLODBias, 0.25);
+        for scale in [None, Some(0.667), Some(0.999), Some(1.01)] {
+            assert_eq!(native_fsr_sampler(desc, 0.25, scale).MipLODBias, -0.75);
+        }
+        assert_eq!(native_fsr_sampler(desc, 0.0, Some(1.0)).MipLODBias, -0.75);
+        for protected in [
+            D3D12_SAMPLER_DESC { MaxLOD: 0.0, ..desc },
+            D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_POINT, ..desc },
+            D3D12_SAMPLER_DESC { ComparisonFunc: D3D12_COMPARISON_FUNC_LESS, ..desc },
+        ] {
+            assert_eq!(native_fsr_sampler(protected, 0.25, Some(1.0)).MipLODBias, -0.75);
+        }
     }
 
     #[test]

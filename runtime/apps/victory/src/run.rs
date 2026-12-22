@@ -241,6 +241,8 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    // SAFETY: the title image is mapped and no title thread has started.
+    unsafe { vx_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::phase_queue_room(&hash, image.base());
