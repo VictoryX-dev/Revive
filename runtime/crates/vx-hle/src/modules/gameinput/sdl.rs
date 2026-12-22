@@ -680,3 +680,112 @@ mod tests {
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
     }
 }
+
+#[cfg(test)]
+mod sdl_more_tests {
+    use super::*;
+
+    #[test]
+    fn buttons_from_maps_each_sdl_button_to_its_own_bit() {
+        let mut all = 0;
+        for &(button, bit) in &BUTTONS {
+            assert_eq!(buttons_from(|b| b == button), bit, "button {button}");
+            all |= bit;
+        }
+        assert_eq!(buttons_from(|_| true), all);
+        assert_eq!(BUTTONS.iter().filter(|(_, bit)| *bit == VIEW).count(), 2);
+        assert_eq!(
+            all,
+            A | B
+                | X
+                | Y
+                | VIEW
+                | MENU
+                | LEFT_STICK
+                | RIGHT_STICK
+                | LEFT_SHOULDER
+                | RIGHT_SHOULDER
+                | UP
+                | DOWN
+                | LEFT
+                | RIGHT
+        );
+        assert_eq!(all.count_ones(), 14);
+        assert_eq!(buttons_from(|b| b < 5), A | B | X | Y | VIEW);
+        assert_eq!(buttons_from(|b| b == 5), 0);
+    }
+
+    #[test]
+    fn raw_state_scales_sticks_and_triggers_and_inverts_y() {
+        let raw = Raw {
+            buttons: A | RIGHT_STICK,
+            axes: [16384, -16384, -16384, 16384, 16384, 0],
+        };
+        let s = raw.state();
+        assert_eq!(s.buttons, raw.buttons);
+        let v = 16384.0f32 / 32767.0;
+        assert_eq!(s.left_x, v);
+        assert_eq!(s.left_y, v);
+        assert_eq!(s.right_x, -v);
+        assert_eq!(s.right_y, -v);
+        assert_eq!(s.left_trigger, v);
+        assert_eq!(s.right_trigger, 0.0);
+
+        let zero = Raw::default().state();
+        assert_eq!((zero.buttons, zero.left_x, zero.left_y), (0, 0.0, 0.0));
+        assert_eq!(
+            (
+                zero.right_x,
+                zero.right_y,
+                zero.left_trigger,
+                zero.right_trigger
+            ),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn raw_state_clamps_the_axes_to_unit_range() {
+        let s = Raw {
+            buttons: 0,
+            axes: [i16::MIN, i16::MAX, i16::MAX, i16::MIN, i16::MIN, i16::MAX],
+        }
+        .state();
+        assert_eq!(s.left_x, -1.0);
+        assert_eq!(s.left_y, -1.0);
+        assert_eq!(s.right_x, 1.0);
+        assert_eq!(s.right_y, 1.0);
+        assert_eq!(s.left_trigger, 0.0);
+        assert_eq!(s.right_trigger, 1.0);
+
+        let s = Raw {
+            buttons: 0,
+            axes: [i16::MAX, i16::MIN, i16::MIN, i16::MAX, i16::MAX, i16::MIN],
+        }
+        .state();
+        assert_eq!(s.left_x, 1.0);
+        assert_eq!(s.left_y, 1.0);
+        assert_eq!(s.right_x, -1.0);
+        assert_eq!(s.right_y, -1.0);
+        assert_eq!(s.left_trigger, 1.0);
+        assert_eq!(s.right_trigger, 0.0);
+    }
+
+    #[test]
+    fn raw_down_puts_the_xinput_buttons_and_half_travel_triggers_in_place() {
+        let with = |buttons, axes| Raw { buttons, axes }.down();
+        assert_eq!(with(0, [0; AXES]), 0);
+        assert_eq!(with(0, [0, 0, 0, 0, 16383, 16383]), 0);
+        assert_eq!(with(0, [0, 0, 0, 0, 16384, 0]), 1 << 16);
+        assert_eq!(with(0, [0, 0, 0, 0, 0, 16384]), 1 << 17);
+        assert_eq!(with(0, [0, 0, 0, 0, 16384, 16384]), (1 << 16) | (1 << 17));
+        assert_eq!(with(0, [0, 0, 0, 0, -16384, -16384]), 0);
+
+        assert_eq!(with(UP | DOWN | LEFT | RIGHT, [0; AXES]), 0x000F);
+        assert_eq!(with(MENU | VIEW, [0; AXES]), 0x0030);
+        assert_eq!(with(LEFT_STICK | RIGHT_STICK, [0; AXES]), 0x00C0);
+        assert_eq!(with(LEFT_SHOULDER | RIGHT_SHOULDER, [0; AXES]), 0x0300);
+        assert_eq!(with(A | B | X | Y, [0; AXES]), 0xF000);
+        assert_eq!(with(A | B | X | Y, [0, 0, 0, 0, 16384, 16384]), 0x3_F000);
+    }
+}
