@@ -2058,3 +2058,635 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod pressure_more_tests {
+    use super::super::super::{Attr, Bin, Cast, Module, Term, V, pred};
+    use super::super::{ALL, NON_UNIFORM_INDEX};
+    use super::{CseScope, DescMode, Key, LicmMode, OptConfig, SinkRematMode};
+    use crate::emit::by_hash::OptProfile;
+
+    fn id(v: V) -> u32 {
+        match v {
+            V::Inst(i) => i,
+            other => panic!("not an instruction: {other:?}"),
+        }
+    }
+
+    fn fid(v: V) -> u32 {
+        match v {
+            V::Func(i) => i,
+            other => panic!("not a function: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opt_config_maps_every_profile_and_auto_picks_by_pressure() {
+        let base = OptConfig {
+            cse: CseScope::AllCrossBlock,
+            dom_loads: true,
+            licm: LicmMode::Full,
+            descriptors: DescMode::Full,
+            sink_remat: SinkRematMode::None,
+            wide_shifted_loads: false,
+        };
+        let wide = OptConfig {
+            wide_shifted_loads: true,
+            ..base
+        };
+        let balanced = OptConfig {
+            cse: CseScope::LocalPressureOps,
+            dom_loads: false,
+            licm: LicmMode::CappedHeader12,
+            descriptors: DescMode::CappedLoop4_2,
+            sink_remat: SinkRematMode::None,
+            wide_shifted_loads: false,
+        };
+        let aggressive = OptConfig {
+            cse: CseScope::AllBlockLocal,
+            dom_loads: false,
+            licm: LicmMode::None,
+            descriptors: DescMode::None,
+            sink_remat: SinkRematMode::None,
+            wide_shifted_loads: false,
+        };
+        let no_fixed = OptConfig {
+            cse: CseScope::NoFixedCrossBlock,
+            dom_loads: false,
+            licm: LicmMode::Full,
+            descriptors: DescMode::None,
+            sink_remat: SinkRematMode::None,
+            wide_shifted_loads: false,
+        };
+        let no_hoist = OptConfig {
+            licm: LicmMode::None,
+            descriptors: DescMode::None,
+            ..base
+        };
+        let remat = SinkRematMode::CrossBlockAndRemat;
+        let sink = SinkRematMode::CrossBlockRematAndIntraBlock;
+
+        let profiles = [
+            (OptProfile::Auto, base),
+            (OptProfile::Standard, base),
+            (OptProfile::Balanced, balanced),
+            (OptProfile::Aggressive, aggressive),
+            (OptProfile::NoFixed, no_fixed),
+            (OptProfile::NoHoist, no_hoist),
+            (
+                OptProfile::RematOnly,
+                OptConfig {
+                    sink_remat: remat,
+                    ..base
+                },
+            ),
+            (
+                OptProfile::BalancedRemat,
+                OptConfig {
+                    sink_remat: remat,
+                    ..balanced
+                },
+            ),
+            (
+                OptProfile::BalancedSinkRemat,
+                OptConfig {
+                    sink_remat: sink,
+                    ..balanced
+                },
+            ),
+            (
+                OptProfile::AggressiveRemat,
+                OptConfig {
+                    sink_remat: remat,
+                    ..aggressive
+                },
+            ),
+            (
+                OptProfile::AggressiveSinkRemat,
+                OptConfig {
+                    sink_remat: sink,
+                    ..aggressive
+                },
+            ),
+            (
+                OptProfile::NoHoistRemat,
+                OptConfig {
+                    sink_remat: remat,
+                    ..no_hoist
+                },
+            ),
+            (
+                OptProfile::NoFixedRemat,
+                OptConfig {
+                    sink_remat: remat,
+                    ..no_fixed
+                },
+            ),
+            (OptProfile::WideLoads, wide),
+            (
+                OptProfile::BalancedWide,
+                OptConfig {
+                    wide_shifted_loads: true,
+                    ..balanced
+                },
+            ),
+            (
+                OptProfile::BalancedRematWide,
+                OptConfig {
+                    sink_remat: remat,
+                    wide_shifted_loads: true,
+                    ..balanced
+                },
+            ),
+            (
+                OptProfile::BalancedSinkRematWide,
+                OptConfig {
+                    sink_remat: sink,
+                    wide_shifted_loads: true,
+                    ..balanced
+                },
+            ),
+            (
+                OptProfile::NoHoistWide,
+                OptConfig {
+                    wide_shifted_loads: true,
+                    ..no_hoist
+                },
+            ),
+            (
+                OptProfile::AggressiveSinkRematWide,
+                OptConfig {
+                    sink_remat: sink,
+                    wide_shifted_loads: true,
+                    ..aggressive
+                },
+            ),
+            (
+                OptProfile::LoopOnlyDesc,
+                OptConfig {
+                    descriptors: DescMode::LoopOnly,
+                    ..base
+                },
+            ),
+            (
+                OptProfile::LoopOnlyDescWide,
+                OptConfig {
+                    descriptors: DescMode::LoopOnly,
+                    wide_shifted_loads: true,
+                    ..base
+                },
+            ),
+        ];
+        assert_eq!(profiles.len(), 21);
+
+        let mut m = Module::default();
+        m.set_pixel_stage();
+        // No blocks yet: Auto cannot read a pressure, so it stays Standard.
+        for &(profile, want) in &profiles {
+            assert_eq!(m.opt_config_for(ALL, profile), want, "{profile:?}");
+        }
+        assert_eq!(m.opt_config_for(0, OptProfile::Auto), base);
+
+        // One empty block: peak 0 is under LOW_PRESSURE_WIDE_MAX (56), so Auto is WideLoads when a
+        // pressure pass runs, and Standard when the passes read no pressure at all.
+        let b = m.new_block();
+        m.terminate(b, Term::Ret);
+        assert_eq!(m.opt_config_for(ALL, OptProfile::Auto), wide);
+        assert_eq!(m.opt_config_for(super::super::DEAD, OptProfile::Auto), wide);
+        assert_eq!(m.opt_config_for(0, OptProfile::Auto), base);
+        // An explicit profile is never guessed from pressure.
+        assert_eq!(m.opt_config_for(ALL, OptProfile::Standard), base);
+        assert_eq!(m.opt_config_for(ALL, OptProfile::Balanced), balanced);
+    }
+
+    #[test]
+    fn schedule_room_needs_five_free_registers_under_a_limit() {
+        for peak in 0..=35 {
+            assert!(Module::schedule_room(peak), "{peak}");
+        }
+        for peak in 36..=40 {
+            assert!(!Module::schedule_room(peak), "{peak}");
+        }
+        for peak in 41..=43 {
+            assert!(Module::schedule_room(peak), "{peak}");
+        }
+        for peak in 44..=48 {
+            assert!(!Module::schedule_room(peak), "{peak}");
+        }
+        for peak in 49..=59 {
+            assert!(Module::schedule_room(peak), "{peak}");
+        }
+        for peak in 60..=64 {
+            assert!(!Module::schedule_room(peak), "{peak}");
+        }
+        for peak in 65..=75 {
+            assert!(Module::schedule_room(peak), "{peak}");
+        }
+        for peak in 76..=200 {
+            assert!(!Module::schedule_room(peak), "{peak}");
+        }
+        assert!(!Module::schedule_room(usize::MAX));
+    }
+
+    #[test]
+    fn key_of_commutes_only_the_integer_forms() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let f1 = m.f32(0);
+        let f2 = m.f32(0x3f80_0000);
+        let key = |m: &Module, v: V| m.key_of(&m.insts[id(v) as usize]);
+
+        let add = m.bin(b, Bin::Add, c1, c2);
+        let add_swapped = m.bin(b, Bin::Add, c2, c1);
+        let want = Key::Bin(Bin::Add as u8, 0, c1, c2);
+        assert_eq!(key(&m, add), Some(want));
+        assert_eq!(
+            key(&m, add_swapped),
+            Some(Key::Bin(Bin::Add as u8, 0, c1, c2))
+        );
+        assert_eq!(key(&m, add), key(&m, add_swapped));
+
+        // Float arithmetic is not reordered by value number, nor is a non-commuting op.
+        let fadd = m.bin(b, Bin::Add, f1, f2);
+        let fadd_swapped = m.bin(b, Bin::Add, f2, f1);
+        assert_ne!(key(&m, fadd), key(&m, fadd_swapped));
+        let fadd_repeat = m.bin(b, Bin::Add, f1, f2);
+        assert_eq!(key(&m, fadd), key(&m, fadd_repeat));
+        let sub = m.bin(b, Bin::Sub, c1, c2);
+        let sub_swapped = m.bin(b, Bin::Sub, c2, c1);
+        assert_ne!(key(&m, sub), key(&m, sub_swapped));
+        // The fast-math flags are part of the key.
+        let fmf0 = m.bin_fmf(b, Bin::Add, c1, c2, 0);
+        let fmf1 = m.bin_fmf(b, Bin::Add, c1, c2, 1);
+        assert_ne!(key(&m, fmf0), key(&m, fmf1));
+        assert_eq!(
+            key(&m, sub),
+            Some(Key::Bin(Bin::Sub as u8, 0, c1, c2)),
+            "Sub is never canonicalised"
+        );
+
+        let tr = m.cast(b, Cast::Trunc, c1, i8t);
+        assert_eq!(key(&m, tr), Some(Key::Cast(Cast::Trunc as u8, i8t, c1)));
+        let cmp = m.cmp(b, pred::OEQ, c1, c2);
+        assert_eq!(key(&m, cmp), Some(Key::Cmp(pred::OEQ, c1, c2)));
+        let sel = m.select(b, cmp, add, sub);
+        assert_eq!(key(&m, sel), Some(Key::Select(cmp, add, sub)));
+        let phi = m.phi(b, i32t);
+        assert_eq!(key(&m, phi), None);
+
+        let sig = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(sig);
+        let binary = m.function("dx.op.binary.i32", sig, Some(Attr::ReadNone), false);
+        let sig4 = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        m.ptr(sig4);
+        let tertiary = m.function("dx.op.tertiary.i32", sig4, Some(Attr::ReadNone), false);
+
+        let c37 = m.i32(37);
+        let c38 = m.i32(38);
+        let c41 = m.i32(41);
+        let c48 = m.i32(48);
+        let c47 = m.i32(47);
+        let iv = m.call(b, binary, vec![c38, add, c1]); // value; call returning i32
+        let bin1 = m.call(b, binary, vec![c38, iv, c1]);
+        let bin1_swapped = m.call(b, binary, vec![c38, c1, iv]);
+        assert_eq!(key(&m, bin1), key(&m, bin1_swapped));
+        assert_eq!(
+            key(&m, bin1),
+            Some(Key::Call(fid(binary), vec![c38, c1, iv]))
+        );
+        let bin_37 = m.call(b, binary, vec![c37, iv, c1]);
+        let bin_37_swapped = m.call(b, binary, vec![c37, c1, iv]);
+        assert_eq!(key(&m, bin_37), key(&m, bin_37_swapped), "37..=40 commute");
+        let bin_41 = m.call(b, binary, vec![c41, iv, c1]);
+        let bin_41_swapped = m.call(b, binary, vec![c41, c1, iv]);
+        assert_ne!(key(&m, bin_41), key(&m, bin_41_swapped));
+        let ter_48 = m.call(b, tertiary, vec![c48, iv, c1, c2]);
+        let ter_48_swapped = m.call(b, tertiary, vec![c48, c1, iv, c2]);
+        assert_eq!(key(&m, ter_48), key(&m, ter_48_swapped));
+        let ter_47 = m.call(b, tertiary, vec![c47, iv, c1, c2]);
+        let ter_47_swapped = m.call(b, tertiary, vec![c47, c1, iv, c2]);
+        assert_ne!(key(&m, ter_47), key(&m, ter_47_swapped));
+        // Two arguments instead of three: the opcode does not make it commute.
+        let short1 = m.call(b, binary, vec![c38, iv]);
+        let short_swapped = m.call(b, binary, vec![c38, c1]);
+        assert_ne!(
+            key(&m, short1),
+            key(&m, short_swapped),
+            "two arguments never swap"
+        );
+    }
+    #[test]
+    fn sink_remat_classes_follow_the_op_and_the_constant_operands() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let ft = m.float();
+        let i32_sig = m.func_ty(i32t, vec![]);
+        m.ptr(i32_sig);
+        let plain = m.function("plain", i32_sig, None, false);
+        let f_sig = m.func_ty(ft, vec![i32t]);
+        m.ptr(f_sig);
+        let load_in = m.function("dx.op.loadInput.f32", f_sig, Some(Attr::ReadNone), false);
+        let unary_sig = m.func_ty(ft, vec![i32t, ft]);
+        m.ptr(unary_sig);
+        let unary = m.function("dx.op.unary.f32", unary_sig, Some(Attr::ReadNone), false);
+        let binary_sig = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(binary_sig);
+        let binary = m.function("dx.op.binary.i32", binary_sig, Some(Attr::ReadNone), false);
+        let cbuf_sig = m.func_ty(ft, vec![i32t, i32t, i32t]);
+        m.ptr(cbuf_sig);
+        let cbuf = m.function(
+            "dx.op.cbufferLoadLegacy.f32",
+            cbuf_sig,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let sample_sig = m.func_ty(ft, vec![i32t]);
+        m.ptr(sample_sig);
+        let sample = m.function(
+            "dx.op.sampleLevel.f32",
+            sample_sig,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let ch_sig = m.func_ty(i32t, vec![]);
+        m.ptr(ch_sig);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            ch_sig,
+            Some(Attr::ReadNone),
+            false,
+        );
+
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c3 = m.i32(3);
+        let c6 = m.i32(6);
+        let c36 = m.i32(36);
+        let c37 = m.i32(37);
+        let c83 = m.i32(83);
+        let fvar = m.call(b, load_in, vec![c0]);
+        let fvar2 = m.call(b, load_in, vec![c1]);
+        let iv = m.call(b, plain, vec![]);
+        let iv2 = m.call(b, plain, vec![c0]);
+        let effects = m.effects();
+
+        let class = |m: &Module, v: V| {
+            let i = id(v);
+            (
+                m.is_sinkable_pure(&effects, i),
+                m.is_remat_zero_or_one_cycle(&effects, i),
+                m.is_remat_cheap(&effects, i),
+            )
+        };
+
+        // Plain int add: one constant operand remats at one cycle; two values only cheaply.
+        let add_const = m.bin(b, Bin::Add, iv, c1);
+        assert_eq!(class(&m, add_const), (true, true, true));
+        let add_two = m.bin(b, Bin::Add, iv, iv2);
+        assert_eq!(class(&m, add_two), (true, false, true));
+        // Integer Mul is pure but neither one-cycle nor cheap in this policy.
+        let mul_int = m.bin(b, Bin::Mul, iv, c1);
+        assert_eq!(class(&m, mul_int), (true, false, false));
+        // A 1-bit add is not count as an integer remat candidate (bits > 1 guard).
+        let cmp = m.cmp(b, pred::OGT, iv, iv2);
+        let add_i1 = m.bin(b, Bin::Add, cmp, cmp);
+        assert_eq!(class(&m, add_i1), (true, false, false));
+        // Float: `0 - x` remats at one cycle, `x - 0`, + and * only cheaply (when pure).
+        let f0 = m.f32(0);
+        let fsub0 = m.bin(b, Bin::Sub, f0, fvar);
+        assert_eq!(class(&m, fsub0), (true, true, true));
+        let fsub_x0 = m.bin(b, Bin::Sub, fvar, f0);
+        assert_eq!(class(&m, fsub_x0), (true, false, true));
+        let fadd = m.bin(b, Bin::Add, fvar, fvar2);
+        assert_eq!(class(&m, fadd), (true, false, true));
+        let fmul = m.bin(b, Bin::Mul, fvar, fvar2);
+        assert_eq!(class(&m, fmul), (true, false, true));
+        // Casts remat at one cycle unless they narrow to a 1-bit value.
+        let tr8 = m.cast(b, Cast::Trunc, iv, i8t);
+        assert_eq!(class(&m, tr8), (true, true, true));
+        let tr1 = m.cast(b, Cast::Trunc, iv, i1t);
+        assert_eq!(class(&m, tr1), (true, false, false));
+        // Compare and select: pure; select is cheap on wider integers only.
+        assert_eq!(class(&m, cmp), (true, false, false));
+        let sel = m.select(b, cmp, iv, c1);
+        assert_eq!(class(&m, sel), (true, false, true));
+        let sel1 = m.select(b, cmp, cmp, cmp);
+        assert_eq!(class(&m, sel1), (true, false, false));
+        // Calls: loadInput and saturating unary (83..=86) are never sunk; other unary is pure.
+        assert_eq!(class(&m, fvar), (false, false, false));
+        let neg = m.call(b, unary, vec![c6, fvar]);
+        assert_eq!(class(&m, neg), (true, false, false));
+        let sat = m.call(b, unary, vec![c83, fvar]);
+        assert_eq!(class(&m, sat), (false, false, false));
+        let bid_with_const = m.call(b, binary, vec![c37, iv, c1]);
+        assert_eq!(class(&m, bid_with_const), (true, true, true));
+        let bid_no_const = m.call(b, binary, vec![c37, iv, iv2]);
+        assert_eq!(class(&m, bid_no_const), (true, false, false));
+        let bid_36 = m.call(b, binary, vec![c36, iv, c1]);
+        assert_eq!(class(&m, bid_36), (true, false, false));
+        let bid_two_args = m.call(b, binary, vec![c37, c1]);
+        assert_eq!(class(&m, bid_two_args), (true, false, false));
+        // Plain calls write; ReadOnly sampled reads are not pure; cbufferLoadLegacy is.
+        assert_eq!(class(&m, iv), (false, false, false));
+        let sampled = m.call(b, sample, vec![c0]);
+        assert_eq!(class(&m, sampled), (false, false, false));
+        let cb = m.call(b, cbuf, vec![c0, c0, c3]);
+        assert_eq!(class(&m, cb), (true, false, false));
+        // Phi classifies as Lanes, never pure.
+        let phi = m.phi(b, i32t);
+        assert_eq!(class(&m, phi), (false, false, false));
+
+        // is_const_cbuf_load: legacy load whose third argument is an integer constant.
+        assert!(m.is_const_cbuf_load(id(cb)));
+        let cb_var = m.call(b, cbuf, vec![c0, c0, iv]);
+        assert!(!m.is_const_cbuf_load(id(cb_var)));
+        assert!(!m.is_const_cbuf_load(id(sampled)));
+        assert!(!m.is_const_cbuf_load(id(add_const)));
+        // is_pressure_local_op: const int binops, const cbuf loads, heap handles and annotations.
+        assert!(m.is_pressure_local_op(id(add_const)));
+        assert!(
+            !m.is_pressure_local_op(id(mul_int)),
+            "Mul is not a pressure-local op"
+        );
+        assert!(!m.is_pressure_local_op(id(add_two)));
+        assert!(!m.is_pressure_local_op(id(cmp)));
+        assert!(m.is_pressure_local_op(id(cb)));
+        assert!(!m.is_pressure_local_op(id(cb_var)));
+        let handle = m.call(b, create_heap, vec![]);
+        assert!(m.is_pressure_local_op(id(handle)));
+        let ann_sig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(ann_sig);
+        let annotate = m.function("dx.op.annotateHandle", ann_sig, Some(Attr::ReadNone), false);
+        let ann_ok = m.call(b, annotate, vec![c0, handle]);
+        assert!(m.is_pressure_local_op(id(ann_ok)));
+        let ann_bad = m.call(b, annotate, vec![c0, iv]);
+        assert!(!m.is_pressure_local_op(id(ann_bad)));
+    }
+
+    #[test]
+    fn peak_live_and_liveness_bits_follow_cross_block_use() {
+        assert_eq!(Module::default().peak_live_scalars(), 0);
+
+        // One block: two independent sums feed a third; the join keeps both sums live at once.
+        let mut one = Module::default();
+        let b = one.new_block();
+        let c1 = one.i32(1);
+        let c2 = one.i32(2);
+        let c3 = one.i32(3);
+        let c4 = one.i32(4);
+        let i32t = one.int(32);
+        let sig = one.func_ty(i32t, vec![i32t]);
+        one.ptr(sig);
+        let plain = one.function("plain", sig, None, false);
+        let x = one.bin(b, Bin::Add, c1, c2);
+        let y = one.bin(b, Bin::Add, c3, c4);
+        let s = one.bin(b, Bin::Add, x, y);
+        one.call(b, plain, vec![s]);
+        one.terminate(b, Term::Ret);
+        assert_eq!(one.peak_live_scalars(), 2);
+
+        // Diamond: `p` is defined in the entry and read on both arms; the branch cond is local.
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let t = m.new_block();
+        let f = m.new_block();
+        let sig = m.func_ty(i32t, vec![i32t]);
+        m.ptr(sig);
+        let plain = m.function("plain", sig, None, false);
+        let c1 = m.i32(1);
+        let p = m.bin(entry, Bin::Add, c1, c2);
+        let cond = m.cmp(entry, pred::OEQ, p, c1);
+        m.terminate(entry, Term::CondBr(cond, t, f));
+        m.call(t, plain, vec![p]);
+        m.terminate(t, Term::Ret);
+        m.call(f, plain, vec![p]);
+        m.terminate(f, Term::Ret);
+        assert_eq!(m.peak_live_scalars(), 2);
+
+        let tree = m.dominator_tree();
+        let (cross_idx, words, live_in, live_out, peak_in_blk, peak) =
+            m.compute_liveness_info(&tree);
+        assert_eq!(peak, 2);
+        assert_eq!(words, 1, "only p crosses blocks");
+        assert_eq!(peak_in_blk, vec![2, 1, 1]);
+        let pid = id(p) as usize;
+        assert_ne!(cross_idx[pid], u32::MAX);
+        let bit = 1u64 << (cross_idx[pid] & 63);
+        assert_eq!(live_out[entry], bit, "p is live out of the entry");
+        assert_eq!(
+            live_in[entry] & bit,
+            0,
+            "p is defined in the entry, not live in"
+        );
+        assert_eq!(live_in[t], bit);
+        assert_eq!(live_in[f], bit);
+        assert_eq!(live_out[t], 0);
+        assert_eq!(live_out[f], 0);
+        // The entry's branch condition is local, so it has no cross-block index.
+        assert_eq!(cross_idx[id(cond) as usize], u32::MAX);
+    }
+
+    #[test]
+    fn descriptor_op_gates_arithmetic_shifts_and_casts() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i64t = m.int(64);
+        let sig = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(sig);
+        let binary = m.function("dx.op.binary.i32", sig, Some(Attr::ReadNone), false);
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c31 = m.i32(31);
+        let c32 = m.i32(32);
+        let c37 = m.i32(37);
+
+        let c41 = m.i32(41);
+        let f0 = m.f32(0);
+        let iv = m.bin(b, Bin::Sub, c1, c0);
+        let helper = Some((false, None));
+        let target = Some((true, None));
+
+        let add = m.bin(b, Bin::Add, iv, c0);
+        let sub = m.bin(b, Bin::Sub, iv, c0);
+        let mul = m.bin(b, Bin::Mul, iv, c0);
+        let and = m.bin(b, Bin::And, iv, c0);
+        let or = m.bin(b, Bin::Or, iv, c0);
+        let xor = m.bin(b, Bin::Xor, iv, c0);
+        let fadd = m.bin(b, Bin::Add, f0, f0);
+        let shl = m.bin(b, Bin::Shl, iv, c31);
+        let lshr = m.bin(b, Bin::LShr, iv, c31);
+        let ashr = m.bin(b, Bin::AShr, iv, c31);
+        let shl_32 = m.bin(b, Bin::Shl, iv, c32);
+        let shl_var = m.bin(b, Bin::Shl, iv, iv);
+        let bitcast = m.cast(b, Cast::Bitcast, iv, i32t);
+        let trunc = m.cast(b, Cast::Trunc, iv, i8t);
+        let zext = m.cast(b, Cast::ZExt, iv, i64t);
+        let sext = m.cast(b, Cast::SExt, iv, i64t);
+        let fp2ui = m.cast(b, Cast::FpToUi, f0, i32t);
+        let cmp = m.cmp(b, pred::OEQ, iv, c0);
+        let sel = m.select(b, cmp, iv, c0);
+        let bin_call = m.call(b, binary, vec![c37, iv, c0]);
+        let bin_call_41 = m.call(b, binary, vec![c41, iv, c0]);
+
+        let mut kinds = vec![0u8; m.insts.len()];
+        for &i in &[
+            add, sub, mul, and, or, xor, shl, lshr, ashr, bitcast, trunc, zext, sext, cmp, sel,
+            bin_call,
+        ] {
+            assert_eq!(
+                m.descriptor_op(id(i), &kinds),
+                helper,
+                "{:?}",
+                m.insts[id(i) as usize].op
+            );
+        }
+        assert_eq!(m.descriptor_op(id(fadd), &kinds), None);
+        assert_eq!(
+            m.descriptor_op(id(shl_32), &kinds),
+            None,
+            "a shift by the width is not a helper"
+        );
+        assert_eq!(
+            m.descriptor_op(id(shl_var), &kinds),
+            None,
+            "a variable shift is not a helper"
+        );
+        assert_eq!(m.descriptor_op(id(fp2ui), &kinds), None);
+        assert_eq!(
+            m.descriptor_op(id(bin_call_41), &kinds),
+            None,
+            "only opcodes 37..=40 are helpers"
+        );
+
+        // The non-uniform index mark excludes the instruction from every unification/move.
+        kinds[id(add) as usize] = NON_UNIFORM_INDEX;
+        assert_eq!(m.descriptor_op(id(add), &kinds), None);
+        // Other bits (the uniform mark) do not exclude it.
+        kinds[id(add) as usize] = 1;
+        assert_eq!(m.descriptor_op(id(add), &kinds), helper);
+        // createHandleFromHeap with a uniform constant is a target, not a helper.
+        let ch_sig = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        m.ptr(ch_sig);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            ch_sig,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let u0 = m.bool(false);
+        let u1 = m.bool(true);
+        let heap = m.call(b, create_heap, vec![c0, c0, c0, u0]);
+        let heap_non_uniform = m.call(b, create_heap, vec![c0, c0, c0, u1]);
+        kinds = vec![0u8; m.insts.len()];
+        assert_eq!(m.descriptor_op(id(heap), &kinds), target);
+        assert_eq!(m.descriptor_op(id(heap_non_uniform), &kinds), None);
+    }
+}
