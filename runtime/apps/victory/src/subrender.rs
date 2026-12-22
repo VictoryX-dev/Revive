@@ -524,10 +524,67 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_48), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49B), 0x0329_8510);
+        assert_eq!(target_of(SITE_LIGHT_62EB), REFLECTION_LIGHTING_RVA);
         assert_eq!(target_of(SITE_LIGHT_63B4), 0x052D_22E0);
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_6D), 0x0036_9A50);
+    }
+
+    #[test]
+    fn reflection_lighting_waits_for_the_producer_even_without_a_mirror() {
+        use std::{sync::mpsc, time::Duration};
+        // This is the only test exercising the live lighting synchronization.
+        // B reaches reflections before the producer, skipping the optional mirror.
+        for early_exit in [false, true] {
+            let epoch = light_sync_reset();
+            let (started, ready) = mpsc::channel();
+            let (bound, result) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                TLS_LIGHT_ROLE.set(2);
+                TLS_LIGHT_EPOCH.set(epoch);
+                reflection_lighting_in_order(
+                    || {
+                        started.send(()).unwrap();
+                        light_wait_past_46();
+                    },
+                    || bound.send(7).unwrap(),
+                );
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let before = result.recv_timeout(Duration::from_millis(25));
+            if early_exit {
+                light_signal_part_a_done();
+            } else {
+                light_signal_past_46();
+            }
+            assert_eq!(before, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(result.recv_timeout(Duration::from_secs(5)), Ok(7));
+            worker.join().unwrap();
+        }
+        // No producer in a newer frame can hold a stale worker.
+        let stale = light_sync_reset();
+        light_sync_reset();
+        let (sent, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            TLS_LIGHT_ROLE.set(2);
+            TLS_LIGHT_EPOCH.set(stale);
+            reflection_lighting_in_order(light_wait_past_46, || sent.send(()).unwrap());
+        });
+        let outcome = received.recv_timeout(Duration::from_secs(5));
+        light_signal_part_a_done();
+        worker.join().unwrap();
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[test]
+    fn only_b_waits_before_reflection_lighting() {
+        for role in [0, 1, 3, 4] {
+            let previous = TLS_LIGHT_ROLE.replace(role);
+            let result = reflection_lighting_in_order(|| panic!("unexpected wait by role {role}"), || 9);
+            TLS_LIGHT_ROLE.set(previous);
+            assert_eq!(result, 9);
+        }
     }
 
     struct Credits {
@@ -2058,6 +2115,7 @@ const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0
 const SITE_LIGHT_48: CallSitePatch = CallSitePatch { name: "light_at_48", rva: 0x015B_5C14, expected: [0xE8, 0x37, 0x3E, 0xDB, 0xFE] };
 const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x015B_5C66, expected: [0xE8, 0xE5, 0x3D, 0xDB, 0xFE] };
 const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva: 0x015B_6207, expected: [0xE8, 0x04, 0x23, 0xCE, 0x01] };
+const SITE_LIGHT_62EB: CallSitePatch = CallSitePatch { name: "light_at_62eb", rva: 0x015B_62EB, expected: [0xE8, 0x30, 0x40, 0xFE, 0x01] };
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
@@ -3506,8 +3564,9 @@ fn lighting_prof_enabled() -> bool {
 //   - Part B (`0x49..0x4b`): injected right after Part A/A2 in `run_phases`'s
 //     ring so RAGE 9 allocates adjacent GPU command lists in exact submission
 //     order with native `rage_tex_track` cross-list barrier resolution. Waits
-//     for `PAST_46` before `49b` (`0x15b6207`), signals `PART_B_DONE` at
-//     `0x15b63b4`, and jumps to Epilog (or finishes `0x4e..0x53` in 2-way mode).
+//     for `PAST_46` before the optional mirror pass (`0x15b6207`) and, with
+//     split fixes, before reflection lighting (`0x15b62eb`). Signals `PART_B_DONE`
+//     at `0x15b63b4` and jumps to Epilog (or finishes `0x4e..0x53` in 2-way mode).
 //   - Part C (`0x15b63ab..0x53`): runs `LockRT(1)` + `0x4e..0x53` + Epilog.
 
 #[repr(C, align(64))]
@@ -4649,6 +4708,29 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     f(a, b, c, d)
 }
 
+const REFLECTION_LIGHTING_RVA: usize = 0x0359_A320;
+
+/// Part A / A2 binds global block 0x2F before marker 0x47. If Part B wins
+/// the first bind, the block's setter replaces its ray-length view with
+/// scene depth, making reflected sky flash on glass. The branch at 0x15b61f4
+/// skips the wait at 0x15b6207 when there is no mirror on screen.
+/// Adapted from skuza-oss/vodka 7de8424a (#5123, Baboi2, GPL-3.0-or-later).
+extern "system" fn light_at_62eb() -> u64 {
+    // SAFETY: SITE_LIGHT_62EB verifies the retail call to this no-argument function.
+    let light: extern "system" fn() -> u64 =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + REFLECTION_LIGHTING_RVA) };
+    reflection_lighting_in_order(light_wait_past_46, || light())
+}
+
+#[inline]
+fn reflection_lighting_in_order<T>(wait: impl FnOnce(), light: impl FnOnce() -> T) -> T {
+    if TLS_LIGHT_ROLE.with(Cell::get) == 2 {
+        // The existing wait also returns on A / A2 exit or an epoch change.
+        wait();
+    }
+    light()
+}
+
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
 /// waits for `PART_A_DONE`; in 3/4-way mode, Part C syncs at `0x15b63b4` via
 /// `VICTORYX_LIGHTING_3WAY_SYNC` (default `past46`; `none` turns three ways off).
@@ -5331,6 +5413,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         if free_ok && want_light_split {
             // The fixes' sites go in with the 2-way ones, all or none.
             let fixes = split_fixes_enabled();
+            let reflection_order = fixes && parse_split_fixes(std::env::var("VICTORYX_REFLECTION_ORDER").ok().as_deref());
             let mut sites = vec![
                 (SITE_LIGHT_3F, jump(vx_light_at_3f as *const () as usize)),
                 (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
@@ -5342,6 +5425,9 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
             if fixes {
                 sites.push((SITE_LIGHT_VP, call(vx_light_vp as *const () as usize)));
                 sites.push((SITE_MIRROR_WEIGHTS, call(light_mirror_weights as *const () as usize)));
+            }
+            if reflection_order {
+                sites.push((SITE_LIGHT_62EB, call(light_at_62eb as *const () as usize)));
             }
             let two_way = verify_byte_checks(base, &LIGHT_2WAY_TARGET_CHECKS)
                 .and_then(|()| verify_byte_checks(base, fix_checks))
@@ -5389,7 +5475,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         }
                     }
                     tracing::info!(
-                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?} fixes={}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
+                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?} fixes={} reflection_order={reflection_order}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
                         lighting_3way_sync(),
                         split_fixes_enabled(),
                     );

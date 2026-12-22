@@ -491,6 +491,14 @@ The following work was adapted for this build under GPL-3.0-or-later.
   [LARP #3535](https://github.com/larpcity/larp/pull/3535) and
   [the five exclusions in vodka-rdna](https://github.com/VGLALALA/vodka-rdna/pull/63).
   The texture view tracking revises the earlier vodka-rdna copy check (`098203d`).
+- The reflection lighting order follows
+  [VODKA 7de8424](https://github.com/skuza-oss/vodka/commit/7de8424a4d108dd868cf8b025f5b03a2d759c763)
+  after [Baboi2’s investigation](https://github.com/skuza-oss/vodka/pull/5123)
+  and larp-ultimate v0.7 (GPL-3.0-or-later).
+- The barrier before distant window draws follows BUZZARDGTA and Obuk0’s
+  [VODKA #4360](https://github.com/skuza-oss/vodka/pull/4360), integrated in
+  [ae22008](https://github.com/skuza-oss/vodka/commit/ae220087fe4f3a239ae85b5e062467bb7e8b3201)
+  (GPL-3.0-or-later).
 
 This combined runtime is distributed under GPL version 3, including the
 GPL-3.0-only contributions listed above. ReVIve’s own contributions remain

@@ -63,6 +63,8 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_NO_LIVE_QUADS` | In this build `all` restores early pixel discard on native RDNA 4 if the foliage change causes problems |
 | `VICTORYX_MIP_BIAS` | In this build `off` restores the original texture detail bias at 1:1 FSR on RDNA 4 |
 | `VICTORYX_RT` | `0` turns host ray tracing off |
+| `VICTORYX_REFLECTION_ORDER` | With split lighting fixes enabled, wait for the reflection inputs before lighting the glass even when the mirror pass is skipped. Set `0` to skip this wait alone. |
+| `VICTORYX_WINDOW_FENCE` | Wait before drawing distant window lights from the visibility list. Set `0` to skip this wait independently of the earlier culling barrier. |
 | `VICTORYX_PRESENT_QUEUE` | `0` puts swap-chain presents back on the graphics queue instead of the dedicated high-priority present queue (on by default) |
 | `VICTORYX_NIGHT_WINDOW_BARRIER` | On by default: one barrier after each dispatch of the window visibility culling program, so the lit windows' visibility list is written before it is read (against building windows and lights flickering at night; ordering only, exact); `0` leaves it out. After victory-bogdy V2.7.0 |
 | `VICTORYX_TEX_KEEP_HOT` | Off by default: `1` makes the trims of kept mip textures drop the ones never taken back before the ones taken back (bytes kept and the picture unchanged; fewer textures read again). After victory-bogdy V2.7.0 |
