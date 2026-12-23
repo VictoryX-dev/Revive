@@ -59,3 +59,56 @@ pub(crate) fn record(found: Census) {
 pub(crate) fn take() -> Census {
     LAST.take()
 }
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    #[test]
+    fn census_take_clears_and_wanted_does_not_filter_stored_reports() {
+        let _ = take();
+        let empty = take();
+
+        let sample = Census {
+            quad_lane_reads: 3,
+            watchdog_only_discard: true,
+            exec_votes: 7,
+            exec_selects: 2,
+        };
+        record(sample);
+        let read = take();
+        let cleared = take();
+
+        let newer = Census {
+            quad_lane_reads: 9,
+            watchdog_only_discard: false,
+            exec_votes: 0,
+            exec_selects: 1,
+        };
+        record(Census {
+            exec_votes: 99,
+            ..Default::default()
+        });
+        record(newer);
+        let overwritten = take();
+
+        let saved = wanted();
+        set_wanted(true);
+        let on = wanted();
+        set_wanted(false);
+        let off = wanted();
+        record(sample);
+        let read_while_off = take();
+        set_wanted(saved);
+        let restored = wanted();
+
+        assert_eq!(empty, Census::default());
+        assert_eq!(read, sample);
+        assert_eq!(cleared, Census::default());
+        assert_eq!(overwritten, newer);
+        assert_eq!(read_while_off, sample);
+        assert!(on);
+        assert!(!off);
+        assert_eq!(restored, saved);
+    }
+}
