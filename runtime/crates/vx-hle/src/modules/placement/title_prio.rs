@@ -174,4 +174,54 @@ mod tests {
         assert_eq!(adjusted(Some(0x1234), 1), 1);
         assert_eq!(adjusted(None, 1), 1);
     }
+#[test]
+fn created_records_only_the_wrapper_entry_with_a_live_thread_id() {
+    use std::ptr;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
+
+    let old_on = ON.swap(false, Relaxed);
+    let old_base = BASE.swap(0x1000_0000, Relaxed);
+    let old_entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // SAFETY: caller-thread pseudo handle.
+    let thread = unsafe { GetCurrentThread() };
+    // SAFETY: caller-thread id.
+    let id = unsafe { GetCurrentThreadId() };
+    let mut first: usize = 0x1000_1234;
+    let mut second: usize = 0x1000_5678;
+    let start = (0x1000_0000usize).wrapping_add(START_WRAPPER);
+    let first_ptr = ptr::from_mut(&mut first).cast::<c_void>();
+    let second_ptr = ptr::from_mut(&mut second).cast::<c_void>();
+
+    created(thread, start as *const c_void, first_ptr);
+    let while_off = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+
+    ON.store(true, Relaxed);
+    ENTRIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(HashMap::from([(id.wrapping_add(1), 42)]));
+    created(ptr::null_mut(), start as *const c_void, first_ptr);
+    created(thread, start as *const c_void, ptr::null_mut());
+    created(thread, start.wrapping_add(1) as *const c_void, first_ptr);
+    created(thread, (0x1000_0000usize) as *const c_void, first_ptr);
+    let before_valid = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    created(thread, start as *const c_void, first_ptr);
+    created(thread, start as *const c_void, second_ptr);
+    let recorded = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    *ENTRIES.lock().unwrap_or_else(|e| e.into_inner()) = old_entries;
+    BASE.store(old_base, Relaxed);
+    ON.store(old_on, Relaxed);
+
+    assert_ne!(id, 0);
+    assert!(while_off, "off stores no entry");
+    assert_eq!(
+        before_valid,
+        Some(HashMap::from([(id.wrapping_add(1), 42)]))
+    );
+    assert_eq!(
+        recorded,
+        Some(HashMap::from([(id.wrapping_add(1), 42), (id, 0x5678)]))
+    );
+}
 }
