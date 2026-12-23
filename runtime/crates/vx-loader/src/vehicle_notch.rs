@@ -313,3 +313,92 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod notch_more_tests {
+    use super::*;
+
+    #[test]
+    fn notch_more_decide_gate_classes_and_exact_threshold_edges() {
+        let mut recorded = 0.25;
+        assert!(!decide(10, false, true, 0.9, &mut recorded));
+        assert_eq!(
+            recorded, 0.25,
+            "gate off keeps the record even for class 10"
+        );
+        assert!(!decide(12, false, false, 0.25, &mut recorded));
+        assert_eq!(recorded, 0.25);
+
+        assert!(decide(9, true, false, 0.9, &mut recorded));
+        assert_eq!(recorded, 0.25, "classes 9..=11 do not record");
+        assert!(decide(11, true, true, -2.0, &mut recorded));
+        assert_eq!(recorded, 0.25);
+
+        recorded = 0.0;
+        assert!(decide(12, true, false, 0.0, &mut recorded));
+        assert_eq!(recorded, 0.0);
+        assert!(decide(12, true, false, 0.1f32.next_down(), &mut recorded));
+        assert_eq!(recorded, 0.0);
+        assert!(!decide(12, true, false, 0.1, &mut recorded));
+        assert_eq!(recorded, -1.0, "the upper edge is exclusive");
+        recorded = 0.0;
+        assert!(decide(12, true, false, (-0.1f32).next_up(), &mut recorded));
+        assert_eq!(recorded, 0.0);
+        assert!(!decide(12, true, false, -0.1, &mut recorded));
+        assert_eq!(recorded, -1.0, "the lower edge is exclusive");
+
+        recorded = 0.0;
+        assert!(!decide(12, true, false, 0.1f32.next_up(), &mut recorded));
+        assert_eq!(recorded, -1.0);
+        recorded = 0.0;
+        assert!(!decide(
+            12,
+            true,
+            false,
+            (-0.1f32).next_down(),
+            &mut recorded
+        ));
+        assert_eq!(recorded, -1.0);
+
+        recorded = 0.0;
+        assert!(decide(255, true, true, 0.7, &mut recorded));
+        assert_eq!(recorded, 0.7, "other classes record when geared");
+        assert!(decide(255, true, false, 0.7, &mut recorded));
+        assert_eq!(recorded, 0.7);
+        assert!(decide(255, true, false, 0.71, &mut recorded));
+        assert_eq!(recorded, 0.7);
+        assert!(!decide(255, true, false, 0.81, &mut recorded));
+        assert_eq!(recorded, -1.0);
+    }
+
+    #[test]
+    fn notch_more_throttle_reads_the_pad_trigger_without_a_pad_or_nonfinite_values() {
+        let old = PAD.swap(0, Ordering::Relaxed);
+        assert_eq!(throttle(), -1.0, "no pad object");
+
+        let mut storage = [0u64; 16];
+        let pad = storage.as_mut_ptr().cast::<u8>();
+        assert!(storage.as_ptr() as usize % 4 == 0);
+        // SAFETY: the test owns `storage`; +0x4c is aligned and within 128 bytes.
+        let at = unsafe { pad.add(0x4c).cast::<f32>() };
+        PAD.store(pad as usize, Ordering::Relaxed);
+        let cases = [
+            (0.3, 0.3),
+            (1.5, 1.0),
+            (-2.0, -1.0),
+            (f32::NAN, -1.0),
+            (f32::INFINITY, -1.0),
+            (f32::NEG_INFINITY, -1.0),
+        ];
+        let mut got = Vec::new();
+        for &(value, _) in &cases {
+            // SAFETY: `at` points into the live, aligned `storage` buffer.
+            unsafe { at.write(value) };
+            got.push(throttle());
+        }
+        PAD.store(old, Ordering::Relaxed);
+        for (case, seen) in cases.into_iter().zip(got) {
+            assert_eq!(seen, case.1, "trigger value {:?}", case.0);
+        }
+    }
+}
