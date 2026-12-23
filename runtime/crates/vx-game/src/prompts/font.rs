@@ -373,4 +373,86 @@ mod tests {
 
         assert_eq!(contours(&bytes), None);
     }
+
+#[test]
+fn contours_accept_empty_input_and_reject_bad_polygon_sizes_or_kinds() {
+    assert_eq!(contours(&[]), Some(Vec::new()));
+
+    let mut short = Vec::new();
+    short.extend(15u32.to_le_bytes());
+    short.extend([0u8; 11]);
+    assert_eq!(short.len(), 15);
+    assert_eq!(contours(&short), None);
+
+    let mut header_only = Vec::new();
+    header_only.extend(16u32.to_le_bytes());
+    header_only.extend([0u8; 12]);
+    assert_eq!(
+        contours(&header_only),
+        Some(vec![Contour {
+            start: [0.0, 0.0],
+            edges: Vec::new(),
+        }])
+    );
+
+    // A line record with no points is accepted and adds no edges.
+    let mut zero_points = Vec::new();
+    zero_points.extend(20u32.to_le_bytes());
+    zero_points.extend([0u8; 12]);
+    zero_points.extend(1u16.to_le_bytes());
+    zero_points.extend(0u16.to_le_bytes());
+    assert_eq!(
+        contours(&zero_points),
+        Some(vec![Contour {
+            start: [0.0, 0.0],
+            edges: Vec::new(),
+        }])
+    );
+
+    // A curve kind other than line or quadratic spline is refused.
+    let mut unknown = Vec::new();
+    unknown.extend(28u32.to_le_bytes());
+    unknown.extend([0u8; 4]);
+    unknown.extend(point(0, 0));
+    unknown.extend(3u16.to_le_bytes());
+    unknown.extend(1u16.to_le_bytes());
+    unknown.extend(point(EM_PIXELS, 0));
+    assert_eq!(unknown.len(), 28);
+    assert_eq!(contours(&unknown), None);
+
+    let mut overflow = Vec::new();
+    overflow.extend(u32::MAX.to_le_bytes());
+    overflow.extend([0u8; 12]);
+    assert_eq!(contours(&overflow), None);
+}
+
+#[test]
+fn contours_close_open_lines_once_and_read_each_polygon_separately() {
+    let em = EM_PIXELS;
+    let mut bytes = Vec::new();
+    bytes.extend(36u32.to_le_bytes());
+    bytes.extend([0u8; 4]);
+    bytes.extend(point(0, 0));
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(point(em, 0));
+    bytes.extend(point(0, 0));
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend([0u8; 4]);
+    bytes.extend(point(em, em));
+    assert_eq!(bytes.len(), 52);
+    assert_eq!(
+        contours(&bytes),
+        Some(vec![
+            Contour {
+                start: [0.0, 0.0],
+                edges: vec![Edge::Line([1.0, 0.0]), Edge::Line([0.0, 0.0]),],
+            },
+            Contour {
+                start: [1.0, 1.0],
+                edges: Vec::new(),
+            },
+        ])
+    );
+}
 }
