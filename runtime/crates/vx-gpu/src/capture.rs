@@ -1642,3 +1642,153 @@ mod packed_bgr_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod capture_more_tests {
+    use super::{chunk, half, small_float, to_rgba};
+
+    #[test]
+    fn capture_more_chunk_writes_length_kind_data_and_crc() {
+        let mut png = vec![0xAA, 0xBB];
+        chunk(&mut png, b"IEND", &[]);
+        assert_eq!(&png[..2], [0xAA, 0xBB]);
+        assert_eq!(&png[2..6], [0, 0, 0, 0]);
+        assert_eq!(&png[6..10], b"IEND");
+        let crc = vx_formats::deflate::crc32(0, b"IEND");
+        assert_eq!(&png[10..14], crc.to_be_bytes());
+        assert_eq!(png.len(), 14);
+
+        let mut png = Vec::new();
+        chunk(&mut png, b"tEXt", b"ab");
+        assert_eq!(&png[..4], [0, 0, 0, 2]);
+        assert_eq!(&png[4..8], b"tEXt");
+        assert_eq!(&png[8..10], b"ab");
+        let crc = vx_formats::deflate::crc32(0, b"tEXtab");
+        assert_eq!(&png[10..14], crc.to_be_bytes());
+        assert_eq!(png.len(), 14);
+    }
+
+    #[test]
+    fn capture_more_eight_bit_rows_swap_bgra_and_keep_padded_pitch() {
+        for (format, bgra) in [
+            (27, false),
+            (32, false),
+            (87, true),
+            (88, true),
+            (90, true),
+            (93, true),
+        ] {
+            let px = [10u8, 20, 30, 40];
+            let expected = if bgra {
+                [30, 20, 10, 255]
+            } else {
+                [10, 20, 30, 255]
+            };
+            assert_eq!(
+                to_rgba(format, 1, 1, 4, &px),
+                Some(expected.to_vec()),
+                "{format}"
+            );
+        }
+        let rows = [
+            &[1u8, 2, 3, 4, 5, 6, 7, 8, 0xEE, 0xEE, 0xEE, 0xEE][..],
+            &[9, 10, 11, 12, 13, 14, 15, 16, 0xDD, 0xDD, 0xDD, 0xDD][..],
+        ]
+        .concat();
+        assert_eq!(
+            to_rgba(28, 2, 2, 12, &rows),
+            Some([1, 2, 3, 255, 5, 6, 7, 255, 9, 10, 11, 255, 13, 14, 15, 255].to_vec())
+        );
+        assert_eq!(
+            to_rgba(93, 2, 2, 12, &rows),
+            Some([3, 2, 1, 255, 7, 6, 5, 255, 11, 10, 9, 255, 15, 14, 13, 255].to_vec())
+        );
+        assert_eq!(to_rgba(0, 1, 1, 4, &[0; 4]), None);
+        assert_eq!(to_rgba(255, 1, 1, 4, &[0; 4]), None);
+    }
+
+    #[test]
+    fn capture_more_float_formats_curve_scale_and_mark_nan_and_infinity() {
+        let f = |values: [f32; 4]| {
+            [values[0], values[1], values[2], values[3]]
+                .map(f32::to_bits)
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        let rows = [
+            f([0.0, 0.0, 0.0, 1.0]),
+            f([1.0, 1.0, 1.0, 1.0]),
+            f([4.0, 4.0, 4.0, 1.0]),
+            f([-4.0, 0.0, 0.0, 1.0]),
+            f([f32::NAN, 0.0, 0.0, 1.0]),
+            f([0.0, f32::INFINITY, 0.0, 1.0]),
+        ]
+        .concat();
+        assert_eq!(
+            to_rgba(2, 6, 1, 64, &rows),
+            Some(
+                [
+                    0, 0, 0, 255, 160, 160, 160, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 0,
+                    255, 255, 0, 255, 255, 255
+                ]
+                .to_vec()
+            )
+        );
+
+        let mut packed = Vec::new();
+        for v in [0x781e_0000u32, 0x781e_07c1] {
+            packed.extend(v.to_le_bytes());
+        }
+        assert_eq!(
+            to_rgba(26, 2, 1, 8, &packed),
+            Some([0, 255, 255, 255, 255, 0, 255, 255].to_vec())
+        );
+    }
+
+    #[test]
+    fn capture_more_half_and_small_float_specials() {
+        assert_eq!(half(0x0000).to_bits(), 0);
+        assert_eq!(half(0x8000).to_bits(), 0x8000_0000);
+        assert_eq!(half(0x0001), 2f32.powi(-24));
+        assert_eq!(half(0x03ff), 1023.0 * 2f32.powi(-24));
+        assert_eq!(half(0x0400), 2f32.powi(-14));
+        assert_eq!(half(0x3c00), 1.0);
+        assert_eq!(half(0xbc00), -1.0);
+        assert_eq!(half(0x7bff), 65504.0);
+        assert_eq!(half(0x7c00), f32::INFINITY);
+        assert_eq!(half(0xfc00), f32::NEG_INFINITY);
+        assert!(half(0x7e00).is_nan());
+        assert!(half(0xffff).is_nan());
+
+        assert_eq!(small_float(0x000, 6), 0.0);
+        assert_eq!(small_float(0x001, 6), 2f32.powi(-20));
+        assert_eq!(small_float(15 << 6, 6), 1.0);
+        assert_eq!(small_float(0x7bf, 6), 65024.0);
+        assert_eq!(small_float(0x7c0, 6), f32::INFINITY);
+        assert!(small_float(0x7c1, 6).is_nan());
+        assert_eq!(small_float(0x001, 5), 2f32.powi(-19));
+        assert_eq!(small_float(15 << 5, 5), 1.0);
+        assert_eq!(small_float(0x3df, 5), 64512.0);
+        assert_eq!(small_float(0x3e0, 5), f32::INFINITY);
+        assert!(small_float(0x3e1, 5).is_nan());
+    }
+
+    #[test]
+    fn capture_more_integer_and_grey_formats_normalise_to_the_channel_range() {
+        let words = [0u16, 32768, 65535, 0].map(u16::to_le_bytes).concat();
+        assert_eq!(to_rgba(11, 1, 1, 8, &words), Some(vec![0, 127, 255, 255]));
+        let words = [0u16, 65535, 0, 0].map(u16::to_le_bytes).concat();
+        assert_eq!(to_rgba(36, 1, 1, 8, &words), Some(vec![0, 255, 0, 255]));
+
+        let packed = [0xAA00_1000u32, 0xFF00_3000].map(u32::to_le_bytes).concat();
+        assert_eq!(
+            to_rgba(44, 2, 1, 8, &packed),
+            Some(vec![0, 0, 0, 255, 255, 255, 255, 255])
+        );
+        assert_eq!(
+            to_rgba(60, 2, 1, 2, &[10, 20]),
+            Some(vec![0, 0, 0, 255, 255, 255, 255, 255])
+        );
+    }
+}
