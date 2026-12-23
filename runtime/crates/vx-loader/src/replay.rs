@@ -543,3 +543,61 @@ mod tests {
         replay_bytes(0, 0, 0);
     }
 }
+
+#[cfg(test)]
+mod replay_more_tests {
+    use super::displaced;
+
+    fn window(bytes: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
+        let at = bytes.as_ptr() as usize;
+        // SAFETY: the test's own mapped buffer, starting at a whole instruction.
+        unsafe { displaced(at, at + bytes.len()) }
+    }
+
+    #[test]
+    fn replay_more_displaced_refuses_empty_short_and_branching_first_five() {
+        assert!(window(&[]).is_none());
+        assert!(window(&[0x90, 0x90, 0x90, 0x90]).is_none());
+        assert!(window(&[0x90, 0x90, 0x90, 0x90, 0xE9, 0, 0, 0, 0]).is_none());
+        assert!(window(&[0x90, 0x90, 0x90, 0x90, 0xEB, 0x00]).is_none());
+        assert!(window(&[0xFF, 0xD0, 0x90, 0x90, 0x90]).is_none());
+        assert!(window(&[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]).is_none());
+        assert!(window(&[0xE8, 0, 0, 0, 0]).is_some());
+    }
+
+    #[test]
+    fn replay_more_displaced_records_rip_relative_and_e8_fields() {
+        let mov_rax = [0x48, 0x8B, 0x05, 0x10, 0, 0, 0];
+        assert_eq!(window(&mov_rax), Some((mov_rax.to_vec(), vec![3])));
+        let mov_eax = [0x8B, 0x05, 0x34, 0x12, 0, 0];
+        assert_eq!(window(&mov_eax), Some((mov_eax.to_vec(), vec![2])));
+        let call = [0xE8, 0x78, 0x56, 0x34, 0x12];
+        assert_eq!(window(&call), Some((call.to_vec(), vec![1])));
+        let mut mixed = [0x90, 0x48, 0x8B, 0x05, 0x10, 0, 0, 0].to_vec();
+        assert_eq!(window(&mixed), Some((mixed.clone(), vec![4])));
+        mixed.extend([0xE8, 0, 0, 0, 0]);
+        assert_eq!(window(&mixed), Some((mixed[..8].to_vec(), vec![4])));
+        let add = [0x05, 0x78, 0x56, 0x34, 0x12];
+        assert_eq!(window(&add), Some((add.to_vec(), vec![])));
+    }
+
+    #[test]
+    fn replay_more_displaced_scans_branches_only_into_the_displaced_window() {
+        let mut prefix = [0x48, 0x8B, 0x05, 0x10, 0, 0, 0].to_vec();
+        for (tail, allowed) in [
+            (&[0xEB, 0xFD][..], false),
+            (&[0xEB, 0xFE][..], true),
+            (&[0x75, 0xFB][..], false),
+            (&[0xEB, 0xF7][..], true),
+            (&[0xE9, 0xFA, 0xFF, 0xFF, 0xFF][..], false),
+            (&[0xE8, 0xFA, 0xFF, 0xFF, 0xFF][..], true),
+            (&[0x90, 0xEB, 0xFC][..], false),
+        ] {
+            let mut bytes = prefix.clone();
+            bytes.extend(tail);
+            assert_eq!(window(&bytes).is_some(), allowed, "{tail:02x?}");
+        }
+        prefix.extend([0xEB, 0xFC]);
+        assert!(window(&prefix).is_none());
+    }
+}
