@@ -24,7 +24,7 @@ vx-tracy = { path = "crates/vx-tracy" }
 
 # External crates
 # BCPack texture decoder, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
-fast-bcpack = "=0.2.0"
+fast-bcpack = "=0.2.1"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 # No `color`: help and errors are plain text (docs/footprint.md).
