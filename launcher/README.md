@@ -27,15 +27,18 @@ Built with Rust 2024 edition, `eframe`/`egui` 0.37 (glow renderer), `windows` 0.
 | `--console auto\|series-x\|series-s`, `--cache-dir <folder>` | One-shot overrides for the headless commands above (not saved). |
 | `--screenshot <png> [--tab ...] [--dialog ...] [--size WxH]` | Renders a specific page/dialog off-screen and saves a PNG for visual checks. |
 
-## Data layout (`%LOCALAPPDATA%\VictoryX\`, which keeps its earlier name so that an update finds everything)
+## Data layout (`%LOCALAPPDATA%\ReVIve\`, isolated from other forks)
 
 | Path | Contents |
 | :--- | :--- |
 | `launcher.toml` | Saved launcher preferences (auto-saved on change; missing paths are auto-discovered). |
 | `state.json` | Launch count and cached runtime `--version` checks. |
 | `logs\run-*.log` | Per-run command line, environment, live output, and exit code. |
-| `game\data\` | `REVIVE_DATA_DIR`: saves, storage, `settings.ini`, and `menu_style.ini`. |
-| `game\cache\` | `REVIVE_CACHE_DIR`: compiled shaders and packed LZ4 pipeline blobs. |
+| `backups\` | Automatic pre-launch and manual save backups (`saves-<UTC stamp>-<why>`). |
+| `data\` | `REVIVE_DATA_DIR`: saves, storage, ReVIve-stamped `settings.ini`, and `menu_style.ini`. |
+| `cache\` | `REVIVE_CACHE_DIR`: compiled shaders and packed LZ4 pipeline blobs. |
+
+On first startup, ReVIve performs a safe one-time migration from `%LOCALAPPDATA%\VictoryX`: moving any ReVIve-only `VictoryX\game\revive-cache` to `ReVIve\cache` (never touching shared `VictoryX\game\cache`), upgrading `VictoryX\launcher.toml` (`VICTORYX_*` variables upgraded to `REVIVE_*`, legacy `VictoryX` data/cache overrides cleared), and copying game saves (`saves\` and `storage\`) without bringing over foreign `settings.ini` overrides.
 
 ## Pages
 
@@ -43,7 +46,7 @@ Around every page: the sidebar (the six pages with their number keys 1-6, a noti
 
 - **Play:** The state at a glance, the three first-run steps until they are done (find your game, **Detect settings** for this PC, play), three figures read from the run logs (time played, last played and how it ended, pipelines), **Set up for this PC** (with why: what was found and what it led to), and the launch options (console, frame-rate cap, window, **Desktop shortcut** that starts the game without the launcher).
 - **Warm-up:** Whether the pipelines are built (the cache's files and size), what the warm-up does, and, folded, **Rebuild pipelines** and importing a cache from an earlier install.
-- **Mods:** The built-in options (the ReVIve look of the F10 menu, controller support in mod menus, the RTX 30 frame generation unlock) and the `.dll`/`.asi` mods the runtime loads from its `mods` folders: turn each on or off (renamed to `.off`), add one (button or drop on the window; it goes to `%LOCALAPPDATA%\VictoryX\mods`).
+- **Mods:** The built-in options (the ReVIve look of the F10 menu, controller support in mod menus, the RTX 30 frame generation unlock) and the `.dll`/`.asi` mods the runtime loads from its `mods` folders: turn each on or off (renamed to `.off`), add one (button or drop on the window; it goes to `%LOCALAPPDATA%\ReVIve\mods`).
 - **Settings:** The **Quality** and **Performance** profiles (the recommended one tagged), then one category at a time (Display, Upscaling & frames, World & detail, Performance, Performance overlay with the HUD's preview, Controls, In-game menu, Launcher) with how many settings differ from the defaults; rarely used options behind **More options**. Each row says in one line what it does and costs, marks changes from the default and what applies at the next start, and offers the value recommended for this PC. **Export** / **Import** (one TOML file: the launcher's choices and the game's two settings files, not this PC's paths), **Reset all** (asks first), Revert and Save. Preserves comments and unknown keys in `settings.ini` and `menu_style.ini`.
 - **Tools:** **Fix problems** (symptom-based fixes and expert overrides), **Crashes & logs** (the last crash with the fix that often helps and **Make a crash report**, the runs with their logs, filtered by text and level, **Zip logs for a report** with your Windows user and computer names scrubbed), **Saves** (the save files, and backups taken before every start from the launcher, the newest ten kept, with **Restore** that asks first and backs up the saves it replaces), **This PC** (hardware, the page file with a button to Windows' own settings, the Desktop shortcut, the launcher's decisions), **Advanced** (paths, test switches, diagnostics, variables and the command).
 - **Help & about:** Versions and **Check for updates**, release notes, keyboard shortcuts, getting started with the walkthrough, and the community links.
@@ -54,16 +57,16 @@ On startup, the launcher queries the GitHub Releases API for `VictoryX-dev/Reviv
 
 1. When a newer build exists, **UPDATE TO …** appears at the bottom of the sidebar.
 2. Clicking it downloads the `.msi` into `%TEMP%\ReVIve-update\`, verifies the downloaded size, spawns a hidden detached helper (`Wait-Process` → `msiexec.exe /i "<msi>" /qb INSTALLFOLDER="<launcher_dir>"` → relaunch `revive.exe`, or `victoryx.exe` after an older Setup), and closes the launcher cleanly.
-3. Settings, saves, and pipeline caches in `%LOCALAPPDATA%\VictoryX` are untouched.
+3. Settings, saves, and pipeline caches in `%LOCALAPPDATA%\ReVIve` are untouched.
 4. Desktop shortcuts a VictoryX launcher made (`victoryx.exe --play`) whose `victoryx.exe` an update removed are pointed at `revive.exe` at the next start (`VictoryX Game.lnk` becomes `ReVIve Game.lnk`).
 
 ## What a run gets (`src/profile.rs`)
 
-Every inherited `REVIVE_*` environment variable is cleared before applying the `SWITCHES` table (unit-tested to verify every switch name exists in `runtime/`), active Fix Problems toggles, and user extra variables (which take precedence):
+Every inherited `REVIVE_*` and legacy `VICTORYX_*` environment variable is cleared before applying the `SWITCHES` table (unit-tested to verify every switch name exists in `runtime/`), active Fix Problems toggles, and user extra variables (which take precedence):
 
 | Variable | Default / behaviour |
 | :--- | :--- |
-| `REVIVE_CACHE_DIR`, `REVIVE_DATA_DIR` | `%LOCALAPPDATA%\VictoryX\game\{cache,data}` (or custom folder) |
+| `REVIVE_CACHE_DIR`, `REVIVE_DATA_DIR` | `%LOCALAPPDATA%\ReVIve\{cache,data}` (or custom folder) |
 | `REVIVE_FRAME_RATE` | `60` by default (`30`, `40`, `120`, `240`, or unset to leave to F10) |
 | `REVIVE_FSR_PATH` / `REVIVE_DLSS_PATH` | `fidelityfx\` / `dlss\` beside `revive-runtime.exe` when present |
 | `REVIVE_DS_TRIGGERS` | `1` by default (`0` or left to F10) |

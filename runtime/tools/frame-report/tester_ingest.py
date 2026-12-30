@@ -77,8 +77,16 @@ CROSS_FORK_RE = re.compile(
     r"(?<![A-Za-z0-9])(LarpMoreBetter(?:-[0-9A-Za-z._-]+)?|larpcity|ravana|tequila|jaxe|pengvin)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-PATH_VALUE_RE = re.compile(r'(?:[A-Za-z]:[/\\]|\\\\|\.\.?[/\\])[^\r\n"\'<>|;]+')
-SHARED_VX_PATH_RE = re.compile(r"victoryx[/\\]game[/\\](cache|data)\b", re.IGNORECASE)
+PATH_VALUE_RE = re.compile(r'(?:[A-Za-z]:[/\\]|\\\\|\.\.?[/\\]|%LOCALAPPDATA%[/\\])[^\r\n"\'<>|;]+', re.IGNORECASE)
+ENV_KV_RE = re.compile(r"\b((?:REVIVE|VICTORYX)_[A-Z0-9_]+)\s*=\s*(.+)$", re.IGNORECASE)
+SHARED_VX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])victoryx[/\\](?:(game)[/\\])?(cache|data)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+ISOLATED_REVIVE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])revive[/\\](cache|data)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
 UNKNOWN_SETTINGS_KEY_RE = re.compile(
     r"settings:\s*.*settings\.ini\s+line\s+\d+:\s*unknown key\s+`([^`]+)`",
     re.IGNORECASE,
@@ -291,6 +299,17 @@ def _merge_cross_fork(dst: dict[str, list[str]], src: dict[str, list[str]]) -> N
             _add_unique(bucket, src_label, limit=10)
 
 
+def _format_shared_vx_path(match: re.Match[str]) -> str:
+    leaf = match.group(2).lower()
+    if match.group(1):
+        return f"VictoryX\\game\\{leaf}"
+    return f"VictoryX\\{leaf}"
+
+
+def _env_lookup(env: dict[str, str], suffix: str) -> str:
+    return (env.get(f"REVIVE_{suffix}") or env.get(f"VICTORYX_{suffix}") or "").strip()
+
+
 def _format_nv_heap_advisor(mb: int) -> str:
     return (
         f"[advisor] NVIDIA shader heap is at default {mb} MiB "
@@ -330,14 +349,16 @@ def _parse_about_txt(text: str) -> dict[str, object]:
             )
             continue
 
-        if "=" in line and line.split("=", 1)[0].strip().upper().startswith("REVIVE_"):
-            k, v = line.split("=", 1)
-            k_up = k.strip().upper()
-            v_str = v.strip()
+        if (env_m := ENV_KV_RE.search(line)) and line.upper().startswith(
+            ("REVIVE_", "VICTORYX_", "SET ", "$ENV:")
+        ):
+            k_up = env_m.group(1).strip().upper()
+            v_str = env_m.group(2).strip().strip("\"'")
             env[k_up] = v_str
             _record_cross_fork(cross_fork_hits, v_str, k_up)
-            if sv := SHARED_VX_PATH_RE.search(v_str):
-                _add_unique(shared_vx_paths, f"VictoryX\\game\\{sv.group(1).lower()}")
+            if not ISOLATED_REVIVE_PATH_RE.search(v_str):
+                if sv := SHARED_VX_PATH_RE.search(v_str):
+                    _add_unique(shared_vx_paths, _format_shared_vx_path(sv))
 
         if not console_mode:
             if cm := CONSOLE_ARG_RE.search(line):
@@ -736,18 +757,42 @@ def _scan_log_metadata_and_events(
         if _is_exposure_warning_line(line):
             _add_unique(state["exposure_warnings"], line.strip(), limit=20)  # type: ignore[arg-type]
 
+        # Extract REVIVE_* and legacy VICTORYX_* environment lines in run-*.log headers
+        if (hdr_env := ENV_KV_RE.search(line)) and line.strip().upper().startswith(
+            ("REVIVE_", "VICTORYX_", "SET ", "$ENV:")
+        ):
+            ek = hdr_env.group(1).strip().upper()
+            ev = hdr_env.group(2).strip().strip("\"'")
+            state["log_env"][ek] = ev  # type: ignore[index]
+
         # Cross-fork path & unknown settings.ini key warnings (require filesystem path context)
-        if any(tok in low for tok in ("victoryx_", "dlss", "xess", "fsr", "shader replacements", "dstorage", "settings")):
-            env_m = re.search(r"\b(REVIVE_[A-Z0-9_]+)\s*=", line)
-            source = env_m.group(1) if env_m else "runtime log"
+        if any(
+            tok in low
+            for tok in (
+                "revive_",
+                "victoryx_",
+                "dlss",
+                "xess",
+                "fsr",
+                "shader replacements",
+                "dstorage",
+                "settings",
+                "cache",
+                "data",
+            )
+        ):
+            env_m = ENV_KV_RE.search(line)
+            source = env_m.group(1).upper() if env_m else "runtime log"
             _record_cross_fork(
                 state["cross_fork_hits"],  # type: ignore[arg-type]
                 line,
                 source,
                 require_path=not bool(env_m),
             )
-            if sv := SHARED_VX_PATH_RE.search(line):
-                _add_unique(state["shared_vx_paths"], f"VictoryX\\game\\{sv.group(1).lower()}", limit=10)  # type: ignore[arg-type]
+            check_target = env_m.group(2) if env_m else line
+            if not ISOLATED_REVIVE_PATH_RE.search(check_target):
+                if sv := SHARED_VX_PATH_RE.search(check_target):
+                    _add_unique(state["shared_vx_paths"], _format_shared_vx_path(sv), limit=10)  # type: ignore[arg-type]
         if um := UNKNOWN_SETTINGS_KEY_RE.search(line):
             _add_unique(state["unknown_settings_keys"], um.group(1), limit=50)  # type: ignore[arg-type]
 
@@ -904,6 +949,7 @@ def ingest_zip(path: Path) -> IngestRecord:
         "cross_fork_hits": {},
         "shared_vx_paths": list(about_info["shared_vx_paths"]),  # type: ignore[arg-type]
         "unknown_settings_keys": [],
+        "log_env": {},
     }
     _merge_cross_fork(state["cross_fork_hits"], about_info["cross_fork_hits"])  # type: ignore[arg-type]
 
@@ -914,8 +960,9 @@ def ingest_zip(path: Path) -> IngestRecord:
     for key, val in launcher_toml.items():
         if val and (key.endswith("_dir") or "path" in key or "cache" in key or "data" in key):
             _record_cross_fork(state["cross_fork_hits"], val, f"launcher.toml:{key}")  # type: ignore[arg-type]
-            if sv := SHARED_VX_PATH_RE.search(val):
-                _add_unique(state["shared_vx_paths"], f"VictoryX\\game\\{sv.group(1).lower()}", limit=10)  # type: ignore[arg-type]
+            if not ISOLATED_REVIVE_PATH_RE.search(val):
+                if sv := SHARED_VX_PATH_RE.search(val):
+                    _add_unique(state["shared_vx_paths"], _format_shared_vx_path(sv), limit=10)  # type: ignore[arg-type]
 
     # Extract stalled DRED mid-list breadcrumbs newest run first.
     dred_stalled: list[str] = []
@@ -972,8 +1019,28 @@ def ingest_zip(path: Path) -> IngestRecord:
         else:
             preset = "default"
 
-    dlss_preset = str(state["dlss_preset"])
-    upscaler = cfg["upscaler"] or str(state["log_upscaler"]) or "default"
+    merged_env: dict[str, str] = {
+        **state["log_env"],  # type: ignore[dict-item]
+        **about_info["env"],  # type: ignore[dict-item]
+    }
+    env_resolution = (
+        _env_lookup(merged_env, "NATIVE_OUTPUT")
+        or _env_lookup(merged_env, "NATIVE_SIZE")
+        or _env_lookup(merged_env, "RESOLUTION")
+    )
+    env_up = _env_lookup(merged_env, "UPSCALER")
+    env_up_scale = _env_lookup(merged_env, "UPSCALER_SCALE")
+    env_upscaler = f"{env_up} ({env_up_scale})" if env_up and env_up_scale else env_up
+    env_fg = _env_lookup(merged_env, "FRAME_GENERATION")
+    env_fg_gen = _env_lookup(merged_env, "FRAME_GENERATOR")
+    env_fg_state = (
+        "off"
+        if env_fg.lower() in ("0", "off")
+        else (f"{env_fg} ({env_fg_gen})" if env_fg and env_fg_gen else env_fg)
+    )
+
+    dlss_preset = str(state["dlss_preset"]) or _env_lookup(merged_env, "DLSS_PRESET")
+    upscaler = cfg["upscaler"] or env_upscaler or str(state["log_upscaler"]) or "default"
     if dlss_preset and upscaler.lower().startswith("dlss") and f"preset {dlss_preset}".lower() not in upscaler.lower():
         if upscaler.endswith(")"):
             upscaler = f"{upscaler[:-1]}, preset {dlss_preset})"
@@ -1008,6 +1075,10 @@ def ingest_zip(path: Path) -> IngestRecord:
         cross_fork_warnings.append(
             f"Shared {' & '.join(shared_vx_paths)} with cross-fork paths/settings (stale pipeline cache risk)"
         )
+    elif shared_vx_paths:
+        cross_fork_warnings.append(
+            f"Shared legacy {' & '.join(shared_vx_paths)} path (not isolated under %LOCALAPPDATA%\\ReVIve)"
+        )
 
     pso: PsoWaitSummary = state["pso"]  # type: ignore[assignment]
     return IngestRecord(
@@ -1015,10 +1086,10 @@ def ingest_zip(path: Path) -> IngestRecord:
         vendor=vendor,
         adapter=adapter,
         driver_version=driver_version,
-        resolution=cfg["resolution"] or str(state["log_resolution"]) or "default",
+        resolution=cfg["resolution"] or env_resolution or str(state["log_resolution"]) or "default",
         preset=preset,
         upscaler=upscaler,
-        fg_state=cfg["fg_state"] or "off",
+        fg_state=cfg["fg_state"] or env_fg_state or "off",
         avg_fps=chosen_perf.get("avg_fps") if chosen_perf else None,  # type: ignore[arg-type]
         low1_fps=chosen_perf.get("low1_fps") if chosen_perf else None,  # type: ignore[arg-type]
         low01_fps=chosen_perf.get("low01_fps") if chosen_perf else None,  # type: ignore[arg-type]
@@ -1284,7 +1355,7 @@ def _opt_float(row: dict[str, str], *keys: str) -> float | None:
 
 
 def summarize_gate_csv(path: Path) -> dict[str, float | int | None]:
-    """Summarize a `frame_report.py` CSV, a `tester_ingest.py` / `spots.py` CSV, or a raw `REVIVE_BENCH_CSV`."""
+    """Summarize a `frame_report.py` CSV, a `tester_ingest.py` / `spots.py` CSV, or a raw `REVIVE_BENCH_CSV` / `VICTORYX_BENCH_CSV`."""
     with path.open(encoding="utf-8-sig", newline="") as src:
         rows = list(csv.DictReader(src))
     if not rows:

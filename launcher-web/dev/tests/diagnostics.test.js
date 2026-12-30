@@ -69,7 +69,7 @@ const tests = {
     const card = await until(() => $('[data-key="hw-ready"]'), 'NVIDIA hw-ready card');
     const banner = await until(() => $('[data-key="nv-heap-banner"]'), 'pre-launch NVIDIA 512 MiB warning banner');
     ok(banner.textContent.includes('NVIDIA 512 MiB shader heap limit detected'), 'banner 512 MiB headline');
-    ok(banner.textContent.includes('Fix NVIDIA Shader Heap (2048 MB)'), 'one-click 2048 MB fix CTA');
+    ok(banner.textContent.includes('Fix NVIDIA Profile (2048 MB + DXCache)'), 'one-click 2048 MB + DXCache fix CTA');
     ok(card.textContent.includes('Action advised'), 'warn badge when nv-profile/cache need attention');
     ok(card.textContent.includes('NVIDIA RTX 30 · Ampere') && card.textContent.includes('nvngx_dlss.dll v310.2.1'), 'NVIDIA arch & DLSS DLL version');
     ok(card.querySelector('[data-act="copy-nvprofile"]'), 'nv-profile copy command button');
@@ -183,16 +183,16 @@ const tests = {
     ok(pcOpt.querySelector('[data-act="power-settings"]'), 'Tools This PC exposes Power settings button');
   },
 
-  async 'Tools > Advanced isolates default REVIVE_CACHE_DIR to revive-cache while keeping shared VictoryX data saves'() {
+  async 'Tools > Advanced isolates default REVIVE_CACHE_DIR and REVIVE_DATA_DIR to ReVIve and warns on shared VictoryX folders'() {
     const { api } = await import('../../frontend/js/main.js');
     api.go('tools', { tab: 'advanced', paths: true });
     const cacheRow = await until(() => $('[data-key="path-game_cache_dir"]'), 'Tools Advanced cache path row');
     cacheRow.querySelector('[data-act="auto"]').click();
     await until(() => cacheRow.querySelector('input').value === '', 'cache path reset to auto');
     const autoAttr = $('[data-key="path-game_cache_dir"] input').getAttribute('placeholder');
-    ok(autoAttr.includes('VictoryX\\game\\revive-cache') && !autoAttr.endsWith('VictoryX\\game\\cache'), 'auto cache path isolated to revive-cache');
+    ok(autoAttr.includes('ReVIve\\cache') && !autoAttr.endsWith('VictoryX\\game\\cache'), 'auto cache path isolated to ReVIve\\cache');
     const dataAttr = $('[data-key="path-game_data_dir"] input').getAttribute('placeholder');
-    ok(dataAttr.includes('VictoryX\\game\\data'), 'saves data folder remains shared in VictoryX\\game\\data');
+    ok(dataAttr.includes('ReVIve\\data') && !dataAttr.endsWith('VictoryX\\game\\data'), 'auto data folder isolated to ReVIve\\data');
 
     const varsFold = $('[data-key="fold-vars"] .fold-head');
     if (varsFold.getAttribute('aria-expanded') !== 'true') varsFold.click();
@@ -202,13 +202,18 @@ const tests = {
       const t = $('[data-key="vg-paths"]')?.textContent || '';
       return t.includes('REVIVE_CACHE_DIR') ? t : null;
     }, 'paths variable group');
-    ok(varsText.includes('VictoryX\\game\\revive-cache'), 'REVIVE_CACHE_DIR resolves to revive-cache');
-    ok(varsText.includes('VictoryX\\game\\data'), 'REVIVE_DATA_DIR resolves to shared data folder');
+    ok(varsText.includes('ReVIve\\cache'), 'REVIVE_CACHE_DIR resolves to ReVIve\\cache');
+    ok(varsText.includes('ReVIve\\data'), 'REVIVE_DATA_DIR resolves to isolated ReVIve\\data folder');
 
-    const input = $('[data-key="path-game_cache_dir"] input');
-    input.value = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache';
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    const cacheInput = $('[data-key="path-game_cache_dir"] input');
+    cacheInput.value = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache';
+    cacheInput.dispatchEvent(new Event('change', { bubbles: true }));
     await until(() => $('[data-key="path-game_cache_dir"] .tl-check.warn')?.textContent.includes('shared with other forks'), 'warns if legacy shared VictoryX\\game\\cache is manually configured');
+
+    const dataInput = $('[data-key="path-game_data_dir"] input');
+    dataInput.value = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data';
+    dataInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await until(() => $('[data-key="path-game_data_dir"] .tl-check.warn')?.textContent.includes('Shared legacy VictoryX data folder'), 'warns if legacy shared VictoryX\\game\\data is manually configured');
   },
 };
 

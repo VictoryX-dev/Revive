@@ -81,6 +81,488 @@ fn sync_extra_text(user: &mut UserSettings) {
     }
 }
 
+pub const SETTINGS_PROVENANCE_PREFIX: &str = "; Project ReVIve settings (schema =";
+pub const SETTINGS_PROVENANCE_STAMP: &str = "; Project ReVIve settings (schema = 1)";
+pub const SETTINGS_BACKUP_NAME: &str = "settings.before-revive.bak";
+pub const COPIED_SETTINGS_CLEANED_TOAST: &str =
+    "Cleaned copied settings.ini for your GPU — your saves were kept and incompatible foreign overrides were reset to console parity (backup: settings.before-revive.bak).";
+const KNOWN_LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "revive_vendor"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsGuardOutcome {
+    Unchanged,
+    Seeded,
+    CleanedCopied,
+    AdaptedVendor,
+}
+
+pub fn vendor_tag(vendor_id: u32) -> Option<&'static str> {
+    match vendor_id {
+        hw::VENDOR_NVIDIA => Some("nvidia"),
+        hw::VENDOR_AMD => Some("amd"),
+        hw::VENDOR_INTEL => Some("intel"),
+        _ => None,
+    }
+}
+
+fn intel_fg_choice() -> &'static str {
+    crate::gamepage::setting("frame_generator")
+        .and_then(|s| {
+            ["xefg", "xess"]
+                .into_iter()
+                .find(|cand| crate::gamesettings::parse_value(s, cand).is_some())
+        })
+        .unwrap_or("xefg")
+}
+
+fn decode_ini_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(body).trim_start_matches('\u{FEFF}').to_owned()
+}
+
+fn ini_entry(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with([';', '#', '[']) {
+        return None;
+    }
+    let (key, value) = t.split_once('=')?;
+    let value = value.split([';', '#']).next().unwrap_or("");
+    Some((key.trim(), value.trim()))
+}
+
+pub fn has_provenance_stamp(text: &str) -> bool {
+    text.trim_start_matches('\u{FEFF}')
+        .lines()
+        .any(|l| l.trim().starts_with(SETTINGS_PROVENANCE_PREFIX))
+}
+
+fn with_provenance_stamp(text: &str) -> String {
+    let trimmed = text.trim_start_matches('\u{FEFF}');
+    let mut out = if has_provenance_stamp(trimmed) {
+        trimmed.to_owned()
+    } else {
+        format!("{SETTINGS_PROVENANCE_STAMP}\n{trimmed}")
+    };
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn atomic_write_settings(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.ini");
+    let tmp = path.with_file_name(format!(".{file_name}.{}-{nanos}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create_new(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn build_seeded_settings_ini(hw: &HardwareInfo, d: &Derived) -> crate::gamesettings::Ini {
+    use crate::gamesettings::{Ini, default_text};
+    let mut ini = Ini::parse(&format!("{SETTINGS_PROVENANCE_STAMP}\n{}", default_text()));
+    let vendor_id = hw.gpu().map_or(0, |g| g.vendor_id);
+    let vram_gib = hw.gpu().map_or(0.0, |g| g.dedicated_vram as f64 / (1u64 << 30) as f64);
+    let four_k = hw.monitor.as_ref().is_some_and(|m| m.width >= 3200);
+    let series_s = d.plan.decisions.console == crate::profile::Console::SeriesS;
+
+    let upscaler = match vendor_id {
+        hw::VENDOR_NVIDIA => if d.facts.dlss { "dlss" } else { "fsr" },
+        hw::VENDOR_AMD => "fsr",
+        hw::VENDOR_INTEL => if d.facts.xess { "xess" } else { "fsr" },
+        _ => "fsr",
+    };
+    let upscaler_mode = if four_k || (vram_gib > 0.0 && vram_gib <= 8.5) {
+        "balanced"
+    } else {
+        "quality"
+    };
+    ini.set("upscaler", upscaler, Some("picture"));
+    ini.set("upscaler_mode", upscaler_mode, Some("picture"));
+    ini.set("frame_generation", "off", Some("picture"));
+    ini.set("ray_reconstruction", "off", Some("picture"));
+    if vendor_id == hw::VENDOR_NVIDIA {
+        ini.set("reflex", "on", Some("picture"));
+    } else if vendor_id == hw::VENDOR_AMD {
+        ini.set("antilag2", "off", Some("picture"));
+    }
+    ini.set(
+        "global_illumination_quality",
+        if series_s { "medium" } else { "default" },
+        Some("untested"),
+    );
+    if let Some(tag) = vendor_tag(vendor_id) {
+        ini.set("revive_vendor", tag, Some("layer"));
+    }
+    ini
+}
+
+fn has_vendor_or_sdk_conflict(
+    ini: &crate::gamesettings::Ini,
+    vendor_id: u32,
+    facts: &crate::profile::Facts,
+) -> bool {
+    let get = |k: &str| ini.get(k).unwrap_or("default").trim().to_ascii_lowercase();
+    let up = get("upscaler");
+    let fg_gen = get("frame_generator");
+    let rr = get("ray_reconstruction");
+    let reflex = get("reflex");
+    let antilag2 = get("antilag2");
+    let cvv = get("nvapi_cvv");
+
+    match vendor_id {
+        hw::VENDOR_AMD => {
+            up == "dlss"
+                || fg_gen == "dlss"
+                || rr == "on"
+                || matches!(reflex.as_str(), "on" | "boost")
+                || cvv == "on"
+                || (up == "xess" && !facts.xess && facts.fsr_upscaler)
+                || (matches!(fg_gen.as_str(), "xefg" | "xess") && !facts.xess_fg)
+        }
+        hw::VENDOR_INTEL => {
+            up == "dlss"
+                || fg_gen == "dlss"
+                || rr == "on"
+                || antilag2 == "on"
+                || matches!(reflex.as_str(), "on" | "boost")
+                || cvv == "on"
+                || (up == "xess" && !facts.xess && facts.fsr_upscaler)
+                || (matches!(fg_gen.as_str(), "xefg" | "xess") && !facts.xess_fg)
+        }
+        hw::VENDOR_NVIDIA => {
+            antilag2 == "on"
+                || (up == "dlss" && !facts.dlss && (facts.fsr_upscaler || facts.xess))
+                || (fg_gen == "dlss" && !facts.dlss && facts.fsr_upscaler)
+                || (rr == "on" && !facts.dlss)
+                || (up == "xess" && !facts.xess && (facts.dlss || facts.fsr_upscaler))
+                || (matches!(fg_gen.as_str(), "xefg" | "xess") && !facts.xess_fg)
+        }
+        _ => false,
+    }
+}
+
+fn adapt_vendor_keys(
+    ini: &mut crate::gamesettings::Ini,
+    vendor_id: u32,
+    facts: &crate::profile::Facts,
+    switching_vendor: bool,
+) {
+    let get = |ini: &crate::gamesettings::Ini, k: &str| {
+        ini.get(k).unwrap_or("default").trim().to_ascii_lowercase()
+    };
+    let up = get(ini, "upscaler");
+    let fg_gen = get(ini, "frame_generator");
+    let rr = get(ini, "ray_reconstruction");
+    let reflex = get(ini, "reflex");
+    let antilag2 = get(ini, "antilag2");
+    let cvv = get(ini, "nvapi_cvv");
+
+    match vendor_id {
+        hw::VENDOR_NVIDIA => {
+            if antilag2 == "on" {
+                ini.set("antilag2", "off", Some("picture"));
+            }
+            if switching_vendor {
+                if facts.dlss && matches!(up.as_str(), "default" | "fsr" | "xess" | "dlss") {
+                    ini.set("upscaler", "dlss", Some("picture"));
+                } else if !facts.dlss && up == "dlss" {
+                    let fallback = if facts.fsr_upscaler || !facts.xess { "fsr" } else { "xess" };
+                    ini.set("upscaler", fallback, Some("picture"));
+                } else if up == "xess" && !facts.xess {
+                    ini.set("upscaler", if facts.dlss { "dlss" } else { "fsr" }, Some("picture"));
+                }
+                if facts.dlss && matches!(fg_gen.as_str(), "fsr" | "xefg" | "xess") {
+                    ini.set("frame_generator", "dlss", Some("picture"));
+                } else if !facts.dlss && fg_gen == "dlss" {
+                    ini.set("frame_generator", "fsr", Some("picture"));
+                } else if matches!(fg_gen.as_str(), "xefg" | "xess") && !facts.xess_fg {
+                    ini.set("frame_generator", if facts.dlss { "dlss" } else { "fsr" }, Some("picture"));
+                }
+                if matches!(reflex.as_str(), "default" | "off") {
+                    ini.set("reflex", "on", Some("picture"));
+                }
+            } else {
+                if up == "dlss" && !facts.dlss && (facts.fsr_upscaler || facts.xess) {
+                    ini.set("upscaler", if facts.fsr_upscaler { "fsr" } else { "xess" }, Some("picture"));
+                } else if up == "xess" && !facts.xess && (facts.dlss || facts.fsr_upscaler) {
+                    ini.set("upscaler", if facts.dlss { "dlss" } else { "fsr" }, Some("picture"));
+                }
+                if fg_gen == "dlss" && !facts.dlss && facts.fsr_upscaler {
+                    ini.set("frame_generator", "fsr", Some("picture"));
+                } else if matches!(fg_gen.as_str(), "xefg" | "xess") && !facts.xess_fg {
+                    ini.set("frame_generator", if facts.dlss { "dlss" } else { "fsr" }, Some("picture"));
+                }
+            }
+            if !facts.dlss && rr == "on" {
+                ini.set("ray_reconstruction", "off", Some("picture"));
+            }
+        }
+        hw::VENDOR_AMD => {
+            if up == "dlss"
+                || (switching_vendor && matches!(up.as_str(), "default" | "dlss" | "xess"))
+                || (up == "xess" && !facts.xess && facts.fsr_upscaler)
+            {
+                ini.set("upscaler", "fsr", Some("picture"));
+            }
+            if fg_gen == "dlss"
+                || (switching_vendor && matches!(fg_gen.as_str(), "dlss" | "xefg" | "xess"))
+                || (matches!(fg_gen.as_str(), "xefg" | "xess") && !facts.xess_fg)
+            {
+                ini.set("frame_generator", "fsr", Some("picture"));
+            }
+            if rr == "on" {
+                ini.set("ray_reconstruction", "off", Some("picture"));
+            }
+            if matches!(reflex.as_str(), "on" | "boost") {
+                ini.set("reflex", "off", Some("picture"));
+            }
+            if cvv == "on" {
+                ini.set("nvapi_cvv", "off", Some("picture"));
+            }
+            if switching_vendor && antilag2 != "off" {
+                ini.set("antilag2", "off", Some("picture"));
+            }
+        }
+        hw::VENDOR_INTEL => {
+            let preferred_up = if facts.xess { "xess" } else { "fsr" };
+            if up == "dlss"
+                || (switching_vendor && matches!(up.as_str(), "default" | "dlss" | "fsr"))
+                || (up == "xess" && !facts.xess && facts.fsr_upscaler)
+            {
+                ini.set("upscaler", preferred_up, Some("picture"));
+            }
+            let preferred_fg = if facts.xess_fg { intel_fg_choice() } else { "fsr" };
+            if fg_gen == "dlss"
+                || (switching_vendor && matches!(fg_gen.as_str(), "dlss" | "fsr"))
+                || (matches!(fg_gen.as_str(), "xefg" | "xess") && !facts.xess_fg)
+            {
+                ini.set("frame_generator", preferred_fg, Some("picture"));
+            }
+            if rr == "on" {
+                ini.set("ray_reconstruction", "off", Some("picture"));
+            }
+            if antilag2 == "on" {
+                ini.set("antilag2", "off", Some("picture"));
+            }
+            if matches!(reflex.as_str(), "on" | "boost") {
+                ini.set("reflex", "off", Some("picture"));
+            }
+            if cvv == "on" {
+                ini.set("nvapi_cvv", "off", Some("picture"));
+            }
+        }
+        _ => {}
+    }
+
+    // Keep frame_generation consistent if upscaler ended up off/default.
+    let final_up = get(ini, "upscaler");
+    let final_fg = get(ini, "frame_generation");
+    if matches!(final_up.as_str(), "off" | "default") && !matches!(final_fg.as_str(), "off" | "default") {
+        ini.set("frame_generation", "off", Some("picture"));
+    }
+}
+
+pub fn reconcile_game_settings_in(
+    hw: &HardwareInfo,
+    d: &Derived,
+    data_dir: &Path,
+) -> std::io::Result<SettingsGuardOutcome> {
+    use crate::gamesettings::{Ini, Page, SETTINGS, default_text, parse_value, section, settings_path};
+
+    let path = settings_path(data_dir);
+    let exists = path.try_exists()?;
+    let vendor_id = hw.gpu().map_or(0, |g| g.vendor_id);
+    let current_vendor = vendor_tag(vendor_id);
+    let series_s = d.plan.decisions.console == crate::profile::Console::SeriesS;
+
+    if !exists {
+        let seeded = build_seeded_settings_ini(hw, d);
+        atomic_write_settings(&path, &with_provenance_stamp(&seeded.text()))?;
+        return Ok(SettingsGuardOutcome::Seeded);
+    }
+
+    let raw_bytes = std::fs::read(&path)?;
+    let raw_text = decode_ini_bytes(&raw_bytes);
+
+    if !has_provenance_stamp(&raw_text) {
+        let mut has_unknown_keys = false;
+        let mut has_untested_overrides = false;
+        let mut has_invalid_values = false;
+        let mut valid_picture: std::collections::BTreeMap<&'static str, &'static str> =
+            std::collections::BTreeMap::new();
+        let mut valid_layer: std::collections::BTreeMap<&'static str, String> =
+            std::collections::BTreeMap::new();
+
+        for line in raw_text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with([';', '#']) || (t.starts_with('[') && t.ends_with(']')) {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = ini_entry(line) else {
+                has_unknown_keys = true;
+                continue;
+            };
+            let mapped_k = crate::game_settings_table::renamed_key(raw_k).unwrap_or(raw_k);
+            if let Some(s) = SETTINGS.iter().find(|s| s.key == mapped_k) {
+                match parse_value(s, raw_v) {
+                    None => {
+                        has_invalid_values = true;
+                        if s.page == Page::Picture {
+                            valid_picture.insert(s.key, "default");
+                        }
+                    }
+                    Some(None) => {
+                        if s.page == Page::Picture {
+                            valid_picture.insert(s.key, "default");
+                        }
+                    }
+                    Some(Some(idx)) => {
+                        let canonical = s.choices[idx].text;
+                        if s.page == Page::Picture {
+                            valid_picture.insert(s.key, canonical);
+                        } else if !(s.key == "global_illumination_quality"
+                            && series_s
+                            && canonical.eq_ignore_ascii_case("medium"))
+                        {
+                            has_untested_overrides = true;
+                        }
+                    }
+                }
+            } else if let Some(&lk) = KNOWN_LAYER_KEYS.iter().find(|&&lk| lk == raw_k) {
+                if lk == "keep_graphics_pipelines"
+                    && !matches!(
+                        raw_v.to_ascii_lowercase().as_str(),
+                        "default" | "off" | "on" | "0" | "1" | "true" | "false" | "yes" | "no"
+                    )
+                {
+                    has_invalid_values = true;
+                } else if lk != "revive_vendor" {
+                    valid_layer.insert(lk, raw_v.to_owned());
+                }
+            } else {
+                has_unknown_keys = true;
+            }
+        }
+
+        let parsed = Ini::parse(&raw_text);
+        let unstamped_rr_on = parsed
+            .get("ray_reconstruction")
+            .is_some_and(|v| v.eq_ignore_ascii_case("on") || v == "1");
+        let vendor_conflict = has_vendor_or_sdk_conflict(&parsed, vendor_id, &d.facts);
+
+        if has_unknown_keys || has_untested_overrides || has_invalid_values || unstamped_rr_on || vendor_conflict {
+            let bak = path.with_file_name(SETTINGS_BACKUP_NAME);
+            if !bak.exists() {
+                let _ = std::fs::copy(&path, &bak);
+            }
+            let mut clean = Ini::parse(&format!("{SETTINGS_PROVENANCE_STAMP}\n{}", default_text()));
+            for (k, v) in valid_picture {
+                clean.set(k, v, Some(section(Page::Picture)));
+            }
+            if series_s {
+                clean.set("global_illumination_quality", "medium", Some(section(Page::Untested)));
+            }
+            if unstamped_rr_on || clean.get("ray_reconstruction") == Some("on") {
+                clean.set("ray_reconstruction", "off", Some(section(Page::Picture)));
+            }
+            for (lk, lv) in valid_layer {
+                clean.set(lk, &lv, Some("layer"));
+            }
+            adapt_vendor_keys(&mut clean, vendor_id, &d.facts, true);
+            if let Some(tag) = current_vendor {
+                clean.set("revive_vendor", tag, Some("layer"));
+            }
+            atomic_write_settings(&path, &with_provenance_stamp(&clean.text()))?;
+            return Ok(SettingsGuardOutcome::CleanedCopied);
+        }
+
+        // Clean unstamped ReVIve settings.ini: stamp provenance + vendor quietly.
+        let mut stamped = parsed;
+        if let Some(tag) = current_vendor {
+            stamped.set("revive_vendor", tag, Some("layer"));
+        }
+        atomic_write_settings(&path, &with_provenance_stamp(&stamped.text()))?;
+        return Ok(SettingsGuardOutcome::Unchanged);
+    }
+
+    let mut ini = Ini::parse(&raw_text);
+    let stamped_vendor = ini.get("revive_vendor").map(|v| v.trim().to_ascii_lowercase());
+    let vendor_changed = current_vendor.is_some() && stamped_vendor.as_deref() != current_vendor;
+    let conflict = has_vendor_or_sdk_conflict(&ini, vendor_id, &d.facts);
+    if vendor_changed || conflict {
+        adapt_vendor_keys(&mut ini, vendor_id, &d.facts, vendor_changed);
+        if let Some(tag) = current_vendor {
+            ini.set("revive_vendor", tag, Some("layer"));
+        }
+        atomic_write_settings(&path, &with_provenance_stamp(&ini.text()))?;
+        return Ok(SettingsGuardOutcome::AdaptedVendor);
+    }
+
+    Ok(SettingsGuardOutcome::Unchanged)
+}
+
+fn has_non_seeded_settings(hw: &HardwareInfo, d: &Derived, data: &Path) -> bool {
+    let path = crate::gamesettings::settings_path(data);
+    match path.try_exists() {
+        Ok(false) => false,
+        Err(_) => true,
+        Ok(true) => {
+            let Ok(bytes) = std::fs::read(&path) else {
+                return true;
+            };
+            let text = decode_ini_bytes(&bytes);
+            if !has_provenance_stamp(&text) {
+                return true;
+            }
+            let current = crate::gamesettings::Ini::parse(&text);
+            let seeded = build_seeded_settings_ini(hw, d);
+            for s in crate::gamesettings::SETTINGS.iter() {
+                let a = crate::gamesettings::parse_value(s, current.get(s.key).unwrap_or("default"));
+                let b = crate::gamesettings::parse_value(s, seeded.get(s.key).unwrap_or("default"));
+                if a != b {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Shared by the GUI, desktop shortcuts and headless launches. An unreadable
 /// settings path must never be treated as an empty installation.
 pub fn first_tune(hw: &HardwareInfo, user: &UserSettings, state: &State, d: &Derived) -> Option<crate::recommend::AutoTune> {
@@ -88,7 +570,7 @@ pub fn first_tune(hw: &HardwareInfo, user: &UserSettings, state: &State, d: &Der
     if state.launches != 0 || user.detected_at.is_some() || user.skip_first_tune
         || !user.extra_env.is_empty() || user.log_level.is_some() || hw.gpu().is_none()
         || crate::bundle::Choices::of(user) != crate::bundle::Choices::of(&UserSettings::default())
-        || crate::gamesettings::settings_path(data).try_exists().unwrap_or(true)
+        || has_non_seeded_settings(hw, d, data)
         || crate::gamesettings::menu_path(data).try_exists().unwrap_or(true)
         || std::fs::read_dir(crate::state::logs_dir()).is_ok_and(|files| files.flatten().any(|entry| {
             let name = entry.file_name();
@@ -111,45 +593,97 @@ pub fn save_tune(user: &mut UserSettings, data: &Path, console: ConsoleChoice, f
         next.propose(data, k, v);
     }
     next.save(data)?;
+    let path = crate::gamesettings::settings_path(data);
+    if let Ok(bytes) = std::fs::read(&path) {
+        let text = decode_ini_bytes(&bytes);
+        if !has_provenance_stamp(&text) {
+            let _ = atomic_write_settings(&path, &with_provenance_stamp(&text));
+            next = crate::gamepage::GamePage::default();
+            next.refresh(data);
+        }
+    }
     user.console = console;
     user.frame_rate = fps;
     user.detected_at = Some(crate::state::now());
     Ok(next)
 }
 
-/// Isolated default `REVIVE_CACHE_DIR` for ReVIve (`%LOCALAPPDATA%\VictoryX\game\revive-cache`).
-/// Keeps `REVIVE_DATA_DIR` (`%LOCALAPPDATA%\VictoryX\game\data`) shared for saves while never
-/// sharing `%LOCALAPPDATA%\VictoryX\game\cache` with LarpMoreBetter, Xiaohu, or older Victory builds.
-/// If `%LOCALAPPDATA%\ReVIve\cache` already holds a populated ReVIve cache before `revive-cache`
-/// has ever been created, that existing ReVIve-only cache continues to work seamlessly (and clearing
-/// `revive-cache` later never switches folders).
+fn same_win_path(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('/', "\\");
+        s.trim_end_matches('\\').to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+pub fn is_legacy_shared_victoryx_cache_in(path: &Path, local_appdata: &Path) -> bool {
+    let vx = local_appdata.join("VictoryX");
+    same_win_path(path, &vx.join("game").join("cache")) || same_win_path(path, &vx.join("cache"))
+}
+
+#[allow(dead_code)]
+pub fn is_legacy_shared_victoryx_cache(path: &Path) -> bool {
+    is_legacy_shared_victoryx_cache_in(path, &settings::local_appdata())
+}
+
+pub fn is_legacy_shared_victoryx_data_in(path: &Path, local_appdata: &Path) -> bool {
+    let vx = local_appdata.join("VictoryX");
+    same_win_path(path, &vx.join("game").join("data")) || same_win_path(path, &vx.join("data"))
+}
+
+#[allow(dead_code)]
+pub fn is_legacy_shared_victoryx_data(path: &Path) -> bool {
+    is_legacy_shared_victoryx_data_in(path, &settings::local_appdata())
+}
+
+/// Isolated default `REVIVE_CACHE_DIR` for ReVIve (`%LOCALAPPDATA%\ReVIve\cache`).
+/// Migrates an earlier `%LOCALAPPDATA%\VictoryX\game\revive-cache` folder once when
+/// `%LOCALAPPDATA%\ReVIve\cache` does not exist yet, while NEVER touching the shared
+/// `%LOCALAPPDATA%\VictoryX\game\cache` folder used by other forks.
 pub fn default_cache_dir_in(local_appdata: &Path) -> PathBuf {
-    let revive_cache = local_appdata.join("VictoryX").join("game").join("revive-cache");
-    if !revive_cache.exists() {
-        let standalone = local_appdata.join("ReVIve").join("cache");
-        if crate::gamedata::cache_filled(&standalone) {
-            return standalone;
+    let target = local_appdata.join("ReVIve").join("cache");
+    if !target.exists() {
+        let legacy_revive_cache = local_appdata.join("VictoryX").join("game").join("revive-cache");
+        if legacy_revive_cache.is_dir() {
+            let _ = std::fs::create_dir_all(local_appdata.join("ReVIve"));
+            let _ = std::fs::rename(&legacy_revive_cache, &target);
         }
     }
-    revive_cache
+    target
 }
 
 pub fn default_cache_dir() -> PathBuf {
     default_cache_dir_in(&settings::local_appdata())
 }
 
-pub fn effective_user_with_isolated_cache(user: &UserSettings, local_appdata: &Path) -> UserSettings {
+/// Isolated default `REVIVE_DATA_DIR` for ReVIve (`%LOCALAPPDATA%\ReVIve\data`).
+pub fn default_data_dir_in(local_appdata: &Path) -> PathBuf {
+    local_appdata.join("ReVIve").join("data")
+}
+
+pub fn default_data_dir() -> PathBuf {
+    default_data_dir_in(&settings::local_appdata())
+}
+
+pub fn effective_user_with_isolated_paths(user: &UserSettings, local_appdata: &Path) -> UserSettings {
     let mut effective = user.clone();
     if effective.game_cache_dir.as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
         effective.game_cache_dir = Some(default_cache_dir_in(local_appdata));
     }
+    if effective.game_data_dir.as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
+        effective.game_data_dir = Some(default_data_dir_in(local_appdata));
+    }
     effective
 }
 
-/// Derives `Facts` and `LaunchPlan` with ReVIve's isolated default cache directory when
-/// `user.game_cache_dir` is unset, without mutating `user` (so `launcher.toml` stays on `auto`).
+pub fn effective_user_with_isolated_cache(user: &UserSettings, local_appdata: &Path) -> UserSettings {
+    effective_user_with_isolated_paths(user, local_appdata)
+}
+
+/// Derives `Facts` and `LaunchPlan` with ReVIve's isolated default cache and data directories when
+/// `user.game_cache_dir` / `user.game_data_dir` are unset, without mutating `user` (so `launcher.toml` stays on `auto`).
 pub fn derive(hw: &HardwareInfo, user: &UserSettings, state: &mut State, hashes: &mut HashCache) -> Derived {
-    let effective = effective_user_with_isolated_cache(user, &settings::local_appdata());
+    let effective = effective_user_with_isolated_paths(user, &settings::local_appdata());
     session::derive(hw, &effective, state, hashes)
 }
 
@@ -238,7 +772,7 @@ impl Core {
         let mut game_page = crate::gamepage::GamePage::default();
         game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
         crate::gamedata::remove_set_aside(&d.facts.paths.cache_dir);
-        Core {
+        let mut core = Core {
             saved: toml::to_string(&user).unwrap_or_default(),
             guide_at_start: !shot && !user.walkthrough_seen,
             hw,
@@ -271,6 +805,51 @@ impl Core {
             saves: Listed::default(),
             cache_stats: Arc::default(),
             cache_counting: Arc::default(),
+        };
+        if !shot {
+            core.reconcile_game_settings();
+        }
+        core
+    }
+
+    pub fn reload_game_page(&mut self) {
+        let data = self.data_dir();
+        let vendor = self.hw.gpu().map_or(self.game_page.vendor, |g| g.vendor_id);
+        let all_cards = self.game_page.all_cards;
+        let shot_open = self.game_page.shot_open;
+        let pending = std::mem::take(&mut self.game_page.pending);
+        let pending_start = std::mem::take(&mut self.game_page.pending_start);
+        let mut next = crate::gamepage::GamePage::default();
+        next.vendor = vendor;
+        next.all_cards = all_cards;
+        next.shot_open = shot_open;
+        next.refresh(&data);
+        for (k, v) in pending {
+            next.set_pending(k, &v);
+        }
+        next.pending_start = pending_start;
+        self.game_page = next;
+    }
+
+    pub fn reconcile_game_settings(&mut self) -> SettingsGuardOutcome {
+        let data = self.runtime_data_dir();
+        match reconcile_game_settings_in(&self.hw, &self.d, &data) {
+            Ok(outcome) => {
+                if outcome != SettingsGuardOutcome::Unchanged {
+                    if outcome == SettingsGuardOutcome::CleanedCopied {
+                        self.game_page.pending.clear();
+                        self.say(COPIED_SETTINGS_CLEANED_TOAST, "info");
+                    } else if outcome == SettingsGuardOutcome::AdaptedVendor {
+                        for k in ["upscaler", "frame_generator", "reflex", "antilag2", "ray_reconstruction", "nvapi_cvv"] {
+                            self.game_page.pending.remove(k);
+                        }
+                    }
+                    self.reload_game_page();
+                    self.invalidate_preparation();
+                }
+                outcome
+            }
+            Err(_) => SettingsGuardOutcome::Unchanged,
         }
     }
 
@@ -338,7 +917,19 @@ impl Core {
     }
 
     pub(crate) fn env_path(&self, key: &str) -> Option<PathBuf> {
-        self.d.plan.env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| self.plan_path(v))
+        let find = |target: &str| {
+            self.d
+                .plan
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .and_then(|(_, v)| self.plan_path(v))
+        };
+        find(key).or_else(|| {
+            key.strip_prefix("REVIVE_")
+                .and_then(|rest| find(&format!("VICTORYX_{rest}")))
+        })
     }
 
     pub fn effective_cache_dir(&self) -> PathBuf {
@@ -556,6 +1147,7 @@ impl Core {
         if let Some(reason) = self.blockers().into_iter().next() {
             return Err(reason);
         }
+        self.reconcile_game_settings();
         self.preparation.disarm_play();
         let backup = crate::saves::backup(&self.d.facts.paths.data_dir, "launch");
         self.saves.at = None;
@@ -628,7 +1220,7 @@ impl Core {
             self.rederive();
         }
         if self.user.game_exe.is_none()
-            && std::env::var_os("REVIVE_GAME_DIR").is_some()
+            && (std::env::var_os("REVIVE_GAME_DIR").is_some() || std::env::var_os("VICTORYX_GAME_DIR").is_some())
             && let Some(exe) = self.d.facts.paths.game_exe.clone()
         {
             self.user.game_exe = Some(exe);
@@ -694,6 +1286,7 @@ impl Core {
             && let Some(done) = job.progress().done
         {
             let what = job.what.clone();
+            let copied_ok = done.is_ok();
             match done {
                 Ok(w) => self.say(format!("{what} imported: {w}."), "ok"),
                 Err(e) => self.say(format!("{what} not imported: {e}"), "attn"),
@@ -701,6 +1294,9 @@ impl Core {
             self.copy = None;
             self.invalidate_preparation();
             self.rederive();
+            if copied_ok {
+                self.reconcile_game_settings();
+            }
         }
         if self.import_started && self.copy.is_none() {
             self.import_offer = false;
@@ -977,7 +1573,11 @@ impl Core {
                     }
                 }
                 self.rederive();
-                self.say(format!("Installed {}.", kind.toast_name()), "ok");
+                let activated_note = self.auto_activate_sdk_in_settings(kind);
+                match activated_note {
+                    Some(note) => self.say(format!("Installed {} — {note}.", kind.toast_name()), "ok"),
+                    None => self.say(format!("Installed {}.", kind.toast_name()), "ok"),
+                }
             }
             crate::sdk_install::SdkOutcome::Cancelled { kind } => {
                 self.say(format!("Cancelled {} download.", kind.name()), "info");
@@ -985,6 +1585,76 @@ impl Core {
             crate::sdk_install::SdkOutcome::Failed { kind, error } => {
                 self.say(format!("{} install failed: {error}", kind.name()), "err");
             }
+        }
+    }
+
+    fn auto_activate_sdk_in_settings(&mut self, kind: crate::sdk_install::SdkKind) -> Option<&'static str> {
+        use crate::gamesettings::{Ini, settings_path};
+        use crate::sdk_install::SdkKind;
+
+        let vendor_id = self.hw.gpu().map_or(self.game_page.vendor, |g| g.vendor_id);
+        let data = self.runtime_data_dir();
+        let path = settings_path(&data);
+        let (mut ini, existed) = if path.is_file() {
+            let text = std::fs::read(&path)
+                .map(|b| decode_ini_bytes(&b))
+                .unwrap_or_default();
+            (Ini::parse(&text), true)
+        } else {
+            (build_seeded_settings_ini(&self.hw, &self.d), false)
+        };
+
+        let cur_up = self
+            .game_page
+            .pending
+            .get("upscaler")
+            .map(String::as_str)
+            .or_else(|| existed.then(|| ini.get("upscaler")).flatten())
+            .unwrap_or("default")
+            .trim()
+            .to_ascii_lowercase();
+
+        match (kind, vendor_id) {
+            (SdkKind::Dlss, hw::VENDOR_NVIDIA) if self.d.facts.dlss => {
+                if !matches!(cur_up.as_str(), "default" | "fsr" | "off") {
+                    return None;
+                }
+                ini.set("upscaler", "dlss", Some("picture"));
+                ini.set("frame_generator", "dlss", Some("picture"));
+                ini.set("reflex", "on", Some("picture"));
+                ini.set("revive_vendor", "nvidia", Some("layer"));
+                if atomic_write_settings(&path, &with_provenance_stamp(&ini.text())).is_ok() {
+                    for k in ["upscaler", "frame_generator", "reflex"] {
+                        self.game_page.pending.remove(k);
+                    }
+                    self.reload_game_page();
+                    self.invalidate_preparation();
+                    return Some("DLSS enabled in settings");
+                }
+                None
+            }
+            (SdkKind::Xess, hw::VENDOR_INTEL) if self.d.facts.xess => {
+                if !matches!(cur_up.as_str(), "default" | "fsr" | "off") {
+                    return None;
+                }
+                ini.set("upscaler", "xess", Some("picture"));
+                let updated_fg = self.d.facts.xess_fg;
+                if updated_fg {
+                    ini.set("frame_generator", intel_fg_choice(), Some("picture"));
+                }
+                ini.set("revive_vendor", "intel", Some("layer"));
+                if atomic_write_settings(&path, &with_provenance_stamp(&ini.text())).is_ok() {
+                    self.game_page.pending.remove("upscaler");
+                    if updated_fg {
+                        self.game_page.pending.remove("frame_generator");
+                    }
+                    self.reload_game_page();
+                    self.invalidate_preparation();
+                    return Some("XeSS enabled in settings");
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -1145,7 +1815,7 @@ impl Core {
     pub(crate) fn for_test(hw: HardwareInfo, user: UserSettings, local_appdata: &Path) -> Self {
         let mut state = State::default();
         let mut hashes = HashCache::default();
-        let effective = effective_user_with_isolated_cache(&user, local_appdata);
+        let effective = effective_user_with_isolated_paths(&user, local_appdata);
         let d = session::derive(&hw, &effective, &mut state, &mut hashes);
         let mut game_page = crate::gamepage::GamePage::default();
         game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
@@ -1214,69 +1884,84 @@ pub fn plain_blocker(b: &str) -> String {
 
 #[cfg(test)]
 #[test]
-fn isolated_default_cache_never_shares_legacy_victoryx_game_cache() {
+fn isolated_default_paths_migrate_revive_cache_and_never_share_legacy_victoryx_folders() {
     let root = std::env::temp_dir().join(format!("revive-cache-iso-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
 
-    // Even if LarpMoreBetter / Xiaohu populated %LOCALAPPDATA%\VictoryX\game\cache,
-    // ReVIve's default resolves to %LOCALAPPDATA%\VictoryX\game\revive-cache.
-    let legacy_shared = root.join("VictoryX").join("game").join("cache");
-    std::fs::create_dir_all(legacy_shared.join("pipelines")).unwrap();
-    std::fs::write(legacy_shared.join("pipelines").join("foreign.bin"), b"foreign").unwrap();
+    // Even if LarpMoreBetter / Xiaohu populated %LOCALAPPDATA%\VictoryX\game\cache and \data,
+    // ReVIve's defaults resolve to %LOCALAPPDATA%\ReVIve\cache and %LOCALAPPDATA%\ReVIve\data.
+    let legacy_shared_cache = root.join("VictoryX").join("game").join("cache");
+    let legacy_shared_data = root.join("VictoryX").join("game").join("data");
+    std::fs::create_dir_all(legacy_shared_cache.join("pipelines")).unwrap();
+    std::fs::create_dir_all(&legacy_shared_data).unwrap();
+    std::fs::write(legacy_shared_cache.join("pipelines").join("foreign.bin"), b"foreign").unwrap();
 
-    let expected_iso = root.join("VictoryX").join("game").join("revive-cache");
-    assert_eq!(default_cache_dir_in(&root), expected_iso);
-    assert_ne!(default_cache_dir_in(&root), legacy_shared);
+    let expected_cache = root.join("ReVIve").join("cache");
+    let expected_data = root.join("ReVIve").join("data");
+    assert_eq!(default_cache_dir_in(&root), expected_cache);
+    assert_eq!(default_data_dir_in(&root), expected_data);
+    assert_ne!(default_cache_dir_in(&root), legacy_shared_cache);
+    assert_ne!(default_data_dir_in(&root), legacy_shared_data);
+    assert!(legacy_shared_cache.join("pipelines").join("foreign.bin").is_file(), "never touches VictoryX\\game\\cache");
+
+    // Legacy shared path detectors recognize both VictoryX\game\{cache,data} and VictoryX\{cache,data}.
+    assert!(is_legacy_shared_victoryx_cache_in(&legacy_shared_cache, &root));
+    assert!(is_legacy_shared_victoryx_cache_in(&root.join("VictoryX").join("cache"), &root));
+    assert!(!is_legacy_shared_victoryx_cache_in(&expected_cache, &root));
+    assert!(is_legacy_shared_victoryx_data_in(&legacy_shared_data, &root));
+    assert!(is_legacy_shared_victoryx_data_in(&root.join("VictoryX").join("data"), &root));
+    assert!(!is_legacy_shared_victoryx_data_in(&expected_data, &root));
+
+    // Migrates an existing %LOCALAPPDATA%\VictoryX\game\revive-cache folder once when ReVIve\cache is absent.
+    let legacy_revive_cache = root.join("VictoryX").join("game").join("revive-cache");
+    std::fs::create_dir_all(legacy_revive_cache.join("pipelines")).unwrap();
+    std::fs::write(legacy_revive_cache.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
+    assert_eq!(default_cache_dir_in(&root), expected_cache);
+    assert!(expected_cache.join("pipelines").join("created-pipelines.bin").is_file());
+    assert!(!legacy_revive_cache.exists());
+
+    // Clearing compiled blobs later keeps %LOCALAPPDATA%\ReVIve\cache active.
+    let _ = crate::gamedata::clear_compiled(&expected_cache);
+    assert!(!crate::gamedata::cache_filled(&expected_cache));
+    assert_eq!(default_cache_dir_in(&root), expected_cache);
 
     let default_user = UserSettings::default();
-    let eff = effective_user_with_isolated_cache(&default_user, &root);
-    assert!(default_user.game_cache_dir.is_none(), "original user stays on auto");
-    assert_eq!(eff.game_cache_dir.as_deref(), Some(expected_iso.as_path()));
+    let eff = effective_user_with_isolated_paths(&default_user, &root);
+    assert!(default_user.game_cache_dir.is_none() && default_user.game_data_dir.is_none(), "original user stays on auto");
+    assert_eq!(eff.game_cache_dir.as_deref(), Some(expected_cache.as_path()));
+    assert_eq!(eff.game_data_dir.as_deref(), Some(expected_data.as_path()));
 
-    // Verify REVIVE_CACHE_DIR in the launch plan gets the isolated path while
-    // REVIVE_DATA_DIR remains shared for saves (%LOCALAPPDATA%\VictoryX\game\data).
-    let mut facts = crate::profile::Facts::gather(&eff);
-    facts.paths.data_dir = root.join("VictoryX").join("game").join("data");
+    // Verify REVIVE_CACHE_DIR and REVIVE_DATA_DIR in the launch plan both get the isolated ReVIve paths.
+    let facts = crate::profile::Facts::gather(&eff);
     let plan = crate::profile::plan(&crate::hw::tests::owner_pc(), &eff, &facts);
     assert_eq!(
         plan.env.get("REVIVE_CACHE_DIR").map(String::as_str),
-        Some(expected_iso.to_string_lossy().as_ref())
+        Some(expected_cache.to_string_lossy().as_ref())
     );
     assert_eq!(
         plan.env.get("REVIVE_DATA_DIR").map(String::as_str),
-        Some(root.join("VictoryX").join("game").join("data").to_string_lossy().as_ref())
+        Some(expected_data.to_string_lossy().as_ref())
     );
 
-    // An existing populated %LOCALAPPDATA%\ReVIve\cache is preserved when revive-cache is empty.
-    let standalone = root.join("ReVIve").join("cache");
-    std::fs::create_dir_all(standalone.join("pipelines")).unwrap();
-    std::fs::write(standalone.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
-    assert_eq!(default_cache_dir_in(&root), standalone);
-
-    // Once revive-cache exists (even if later cleared for a rebuild), revive-cache stays active.
-    std::fs::create_dir_all(expected_iso.join("pipelines")).unwrap();
-    std::fs::write(expected_iso.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
-    assert_eq!(default_cache_dir_in(&root), expected_iso);
-    let _ = crate::gamedata::clear_compiled(&expected_iso);
-    assert!(!crate::gamedata::cache_filled(&expected_iso));
-    assert_eq!(default_cache_dir_in(&root), expected_iso);
-
-    // Explicit launcher.toml `game_cache_dir` override and `extra_env` override continue to win.
-    let custom = root.join("custom-user-cache");
+    // Explicit launcher.toml `game_cache_dir` / `game_data_dir` overrides and `extra_env` overrides continue to win.
+    let custom_cache = root.join("custom-user-cache");
+    let custom_data = root.join("custom-user-data");
     let user_override = UserSettings {
-        game_cache_dir: Some(custom.clone()),
+        game_cache_dir: Some(custom_cache.clone()),
+        game_data_dir: Some(custom_data.clone()),
         ..Default::default()
     };
-    let eff_custom = effective_user_with_isolated_cache(&user_override, &root);
-    assert_eq!(eff_custom.game_cache_dir.as_deref(), Some(custom.as_path()));
+    let eff_custom = effective_user_with_isolated_paths(&user_override, &root);
+    assert_eq!(eff_custom.game_cache_dir.as_deref(), Some(custom_cache.as_path()));
+    assert_eq!(eff_custom.game_data_dir.as_deref(), Some(custom_data.as_path()));
 
     let mut user_extra = UserSettings::default();
     let extra_cache = root.join("extra-env-cache");
     user_extra
         .extra_env
         .insert("REVIVE_CACHE_DIR".into(), extra_cache.display().to_string());
-    let eff_extra = effective_user_with_isolated_cache(&user_extra, &root);
+    let eff_extra = effective_user_with_isolated_paths(&user_extra, &root);
     let plan_extra = crate::profile::plan(
         &crate::hw::tests::owner_pc(),
         &eff_extra,
@@ -1286,6 +1971,142 @@ fn isolated_default_cache_never_shares_legacy_victoryx_game_cache() {
         plan_extra.env.get("REVIVE_CACHE_DIR").map(String::as_str),
         Some(extra_cache.to_string_lossy().as_ref())
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+#[test]
+fn copied_data_guard_seeds_vendor_defaults_sanitizes_foreign_ini_and_adapts_cross_vendor() {
+    use crate::gamesettings::{Ini, settings_path};
+
+    let root = std::env::temp_dir().join(format!("revive-settings-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let appdata = root.join("appdata");
+    let rt_dir = root.join("pkg");
+    std::fs::create_dir_all(rt_dir.join("dlss")).unwrap();
+    std::fs::create_dir_all(rt_dir.join("fidelityfx")).unwrap();
+    std::fs::create_dir_all(rt_dir.join("xess")).unwrap();
+    std::fs::create_dir_all(&appdata).unwrap();
+    let rt_exe = rt_dir.join(settings::RUNTIME_EXE);
+    std::fs::write(&rt_exe, b"stub").unwrap();
+    std::fs::write(rt_dir.join("dlss").join(settings::DLSS_DLL), b"dll").unwrap();
+    std::fs::write(rt_dir.join("fidelityfx").join(settings::FSR_LOADER_DLL), b"dll").unwrap();
+    std::fs::write(rt_dir.join("fidelityfx").join(settings::FSR_UPSCALER_DLL), b"dll").unwrap();
+    std::fs::write(rt_dir.join("xess").join(settings::XESS_DLL), b"dll").unwrap();
+    std::fs::write(rt_dir.join("xess").join(settings::XESS_FG_DLL), b"dll").unwrap();
+    std::fs::write(rt_dir.join("xess").join(settings::XELL_DLL), b"dll").unwrap();
+
+    // 1. Missing settings.ini on NVIDIA with DLSS seeds per-vendor defaults + provenance stamp.
+    let mut nv_hw = crate::hw::tests::owner_pc();
+    nv_hw.gpus = vec![crate::hw::tests::gpu(
+        0,
+        "NVIDIA GeForce RTX 4080",
+        hw::VENDOR_NVIDIA,
+        0x2704,
+        16.0,
+        Some(0),
+    )];
+    nv_hw.selected_gpu = hw::select_gpu(&nv_hw.gpus);
+    let data_dir = root.join("data");
+    let user = UserSettings {
+        runtime_exe: Some(rt_exe.clone()),
+        game_data_dir: Some(data_dir.clone()),
+        game_cache_dir: Some(root.join("cache")),
+        ..Default::default()
+    };
+    let mut nv_core = Core::for_test(nv_hw.clone(), user.clone(), &appdata);
+    assert_eq!(nv_core.reconcile_game_settings(), SettingsGuardOutcome::Seeded);
+    assert!(nv_core.toasts.is_empty(), "quiet seed pushes no copied-settings toast");
+    let path = settings_path(&data_dir);
+    let seeded_text = std::fs::read_to_string(&path).unwrap();
+    assert!(seeded_text.starts_with(SETTINGS_PROVENANCE_STAMP));
+    let seeded_ini = Ini::parse(&seeded_text);
+    assert_eq!(seeded_ini.get("upscaler"), Some("dlss"));
+    assert_eq!(seeded_ini.get("reflex"), Some("on"));
+    assert_eq!(seeded_ini.get("upscaler_mode"), Some("quality"));
+    assert_eq!(seeded_ini.get("frame_generation"), Some("off"));
+    assert_eq!(seeded_ini.get("ray_reconstruction"), Some("off"));
+    assert_eq!(seeded_ini.get("revive_vendor"), Some("nvidia"));
+    assert_eq!(nv_core.reconcile_game_settings(), SettingsGuardOutcome::Unchanged);
+
+    // 2. Unstamped foreign/copied settings.ini on AMD backs up once, strips foreign keys, resets untested & RR, preserves valid [picture], adapts to AMD, and toasts.
+    let amd_hw = crate::hw::tests::owner_pc();
+    let saves_dir = crate::gamedata::title_dir(&data_dir).join("saves");
+    std::fs::create_dir_all(&saves_dir).unwrap();
+    std::fs::write(saves_dir.join("slot0.sav"), b"precious-save").unwrap();
+    let foreign_ini = "\
+[picture]
+resolution = 3440x1440
+upscaler = dlss
+upscaler_mode = balanced
+ray_reconstruction = on
+frame_generator = dlss
+reflex = boost
+neural_rendering = ultra
+frame_warp = 2x
+draw_scale = 1.5
+traffic_density = invalid_value
+exposure = +0.5
+gamma = bogus_gamma
+
+[untested]
+global_illumination_quality = ultra
+grass_lod = 4
+bvh_quality = ultra
+";
+    std::fs::write(&path, foreign_ini).unwrap();
+    let mut amd_core = Core::for_test(amd_hw, user.clone(), &appdata);
+    assert_eq!(amd_core.reconcile_game_settings(), SettingsGuardOutcome::CleanedCopied);
+    assert_eq!(std::fs::read(saves_dir.join("slot0.sav")).unwrap(), b"precious-save");
+    let bak = path.with_file_name(SETTINGS_BACKUP_NAME);
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), foreign_ini);
+    assert_eq!(
+        amd_core.toasts.last().map(|t| t.text.as_str()),
+        Some(COPIED_SETTINGS_CLEANED_TOAST)
+    );
+    let cleaned_text = std::fs::read_to_string(&path).unwrap();
+    assert!(cleaned_text.starts_with(SETTINGS_PROVENANCE_STAMP));
+    for foreign in ["neural_rendering", "frame_warp", "draw_scale", "traffic_density"] {
+        assert!(!cleaned_text.contains(foreign), "foreign key {foreign} still present");
+    }
+    let cleaned = Ini::parse(&cleaned_text);
+    assert_eq!(cleaned.get("resolution"), Some("3440x1440"), "valid [picture] setting preserved");
+    assert_eq!(cleaned.get("upscaler_mode"), Some("balanced"), "valid [picture] setting preserved");
+    assert_eq!(cleaned.get("exposure"), Some("+0.5"), "valid [picture] setting preserved");
+    assert_eq!(cleaned.get("gamma"), Some("default"), "invalid [picture] value reset to default");
+    assert_eq!(cleaned.get("upscaler"), Some("fsr"), "adapted from dlss to fsr on AMD");
+    assert_eq!(cleaned.get("frame_generator"), Some("fsr"), "adapted from dlss to fsr on AMD");
+    assert_eq!(cleaned.get("ray_reconstruction"), Some("off"), "unstamped RR reset to off");
+    assert_eq!(cleaned.get("reflex"), Some("off"), "NVIDIA reflex disabled on AMD");
+    assert_eq!(cleaned.get("antilag2"), Some("off"));
+    assert_eq!(cleaned.get("global_illumination_quality"), Some("default"));
+    assert_eq!(cleaned.get("grass_lod"), Some("default"));
+    assert_eq!(cleaned.get("bvh_quality"), Some("default"));
+    assert_eq!(cleaned.get("revive_vendor"), Some("amd"));
+    assert_eq!(amd_core.game_page.value("upscaler"), "fsr");
+
+    // 3. Stamped AMD settings.ini opened on Intel Arc adapts vendor keys to XeSS + Intel vendor stamp without overwriting .bak.
+    let mut intel_hw = crate::hw::tests::owner_pc();
+    intel_hw.gpus = vec![crate::hw::tests::gpu(
+        0,
+        "Intel(R) Arc(TM) B580 Graphics",
+        hw::VENDOR_INTEL,
+        0xE20B,
+        12.0,
+        Some(0),
+    )];
+    intel_hw.selected_gpu = hw::select_gpu(&intel_hw.gpus);
+    let mut intel_core = Core::for_test(intel_hw, user, &appdata);
+    assert_eq!(intel_core.reconcile_game_settings(), SettingsGuardOutcome::AdaptedVendor);
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), foreign_ini, "original backup preserved once");
+    let intel_ini = Ini::load(&path);
+    assert_eq!(intel_ini.get("upscaler"), Some("xess"));
+    assert_eq!(intel_ini.get("frame_generator"), Some(intel_fg_choice()));
+    assert_eq!(intel_ini.get("revive_vendor"), Some("intel"));
+    assert_eq!(intel_ini.get("resolution"), Some("3440x1440"));
+    assert_eq!(intel_core.game_page.value("upscaler"), "xess");
+    assert_eq!(intel_core.reconcile_game_settings(), SettingsGuardOutcome::Unchanged);
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1395,13 +2216,19 @@ fn sdk_install_refuses_while_game_is_running_and_updates_paths_on_completion() {
     assert!(c.d.facts.dlss);
     assert_eq!(
         c.toasts.last().map(|t| (t.text.as_str(), t.kind)),
-        Some(("Installed NVIDIA DLSS 4 (v310.9.16).", "ok"))
+        Some(("Installed NVIDIA DLSS 4 (v310.9.16) — DLSS enabled in settings.", "ok"))
     );
+    let dlss_ini = crate::gamesettings::load_settings(&c.data_dir());
+    assert_eq!(dlss_ini.get("upscaler"), Some("dlss"));
+    assert_eq!(dlss_ini.get("frame_generator"), Some("dlss"));
+    assert_eq!(dlss_ini.get("reflex"), Some("on"));
+    assert_eq!(c.game_page.value("upscaler"), "dlss");
     let after_dlss = c.sdk_bundles_view_in(&appdata);
     assert_eq!(after_dlss["bundles"][0]["installed"], true);
     assert_eq!(after_dlss["bundles"][0]["uses_fallback"], true);
 
-    // Primary runtime_dir completion with unset user.xess_dir discovers <runtime_dir>\xess cleanly.
+    // Primary runtime_dir completion with unset user.xess_dir discovers <runtime_dir>\xess cleanly
+    // without switching upscaler away from DLSS on an NVIDIA GPU.
     let rt_xess = rt_dir.join("xess");
     std::fs::create_dir_all(&rt_xess).unwrap();
     for dll in SdkKind::Xess.required_dlls() {
@@ -1410,7 +2237,7 @@ fn sdk_install_refuses_while_game_is_running_and_updates_paths_on_completion() {
     c.apply_sdk_outcome(
         SdkOutcome::Installed {
             kind: SdkKind::Xess,
-            target_dir: rt_xess,
+            target_dir: rt_xess.clone(),
             used_fallback: false,
         },
         &appdata,
@@ -1422,9 +2249,46 @@ fn sdk_install_refuses_while_game_is_running_and_updates_paths_on_completion() {
         c.toasts.last().map(|t| (t.text.as_str(), t.kind)),
         Some(("Installed Intel XeSS SDK (v3.0.2).", "ok"))
     );
+    assert_eq!(c.game_page.value("upscaler"), "dlss");
     let after_xess = c.sdk_bundles_view_in(&appdata);
     assert_eq!(after_xess["bundles"][1]["installed"], true);
     assert_eq!(after_xess["bundles"][1]["uses_fallback"], false);
+
+    // On an Intel Arc GPU, completing XeSS installation auto-selects XeSS in settings.ini.
+    let mut intel_hw = crate::hw::tests::owner_pc();
+    intel_hw.gpus = vec![crate::hw::tests::gpu(
+        0,
+        "Intel(R) Arc(TM) B580 Graphics",
+        hw::VENDOR_INTEL,
+        0xE20B,
+        12.0,
+        Some(0),
+    )];
+    intel_hw.selected_gpu = hw::select_gpu(&intel_hw.gpus);
+    let intel_user = UserSettings {
+        runtime_exe: Some(rt_dir.join(settings::RUNTIME_EXE)),
+        game_data_dir: Some(root.join("intel-data")),
+        game_cache_dir: Some(root.join("intel-cache")),
+        ..Default::default()
+    };
+    let mut intel_c = Core::for_test(intel_hw, intel_user, &appdata);
+    intel_c.apply_sdk_outcome(
+        SdkOutcome::Installed {
+            kind: SdkKind::Xess,
+            target_dir: rt_xess,
+            used_fallback: false,
+        },
+        &appdata,
+        false,
+    );
+    assert_eq!(
+        intel_c.toasts.last().map(|t| (t.text.as_str(), t.kind)),
+        Some(("Installed Intel XeSS SDK (v3.0.2) — XeSS enabled in settings.", "ok"))
+    );
+    let intel_ini = crate::gamesettings::load_settings(&intel_c.data_dir());
+    assert_eq!(intel_ini.get("upscaler"), Some("xess"));
+    assert_eq!(intel_ini.get("frame_generator"), Some(intel_fg_choice()));
+    assert_eq!(intel_c.game_page.value("upscaler"), "xess");
 
     let _ = std::fs::remove_dir_all(&root);
 }

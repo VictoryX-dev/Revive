@@ -601,8 +601,8 @@ mod tests {
                 fidelityfx_dir: fsr.then(|| PathBuf::from(r"E:\ReVIve\fidelityfx")),
                 dlss_dir: None,
                 xess_dir: None,
-                cache_dir: PathBuf::from(r"C:\L\VictoryX\game\cache"),
-                data_dir: PathBuf::from(r"C:\L\VictoryX\game\data"),
+                cache_dir: PathBuf::from(r"C:\L\ReVIve\cache"),
+                data_dir: PathBuf::from(r"C:\L\ReVIve\data"),
             },
             fsr_loader: fsr,
             fsr_upscaler: fsr,
@@ -645,11 +645,11 @@ mod tests {
         );
         assert_eq!(
             env(&p, "REVIVE_CACHE_DIR").as_deref(),
-            Some(r"C:\L\VictoryX\game\cache")
+            Some(r"C:\L\ReVIve\cache")
         );
         assert_eq!(
             env(&p, "REVIVE_DATA_DIR").as_deref(),
-            Some(r"C:\L\VictoryX\game\data")
+            Some(r"C:\L\ReVIve\data")
         );
         assert_eq!(env(&p, "REVIVE_FRAME_RATE").as_deref(), Some("60"));
         assert_eq!(env(&p, "REVIVE_FSR_PATH").as_deref(), Some(r"E:\ReVIve\fidelityfx"));

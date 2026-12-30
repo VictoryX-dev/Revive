@@ -354,6 +354,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "REVIVE_TEST",
     "REVIVE_TEST_663_UPSCALER_SCALE",
     "REVIVE_TEST_GAME_EXE",
+    "REVIVE_TEST_REPLACEMENT_CHILD",
     "REVIVE_VEHICLE_AUTO_CENTER",
     "REVIVE_VOICE_LOG",
     "REVIVE_WALK_KEY",
@@ -594,7 +595,7 @@ pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
     }
-    let mode = parse_mode(std::env::var_os("REVIVE_WARM_MANIFEST").as_deref());
+    let mode = parse_mode(vx_core::env::var_os("REVIVE_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
         tracing::info!("pipeline warm manifest: off (REVIVE_WARM_MANIFEST)");
         return;
@@ -1032,7 +1033,7 @@ fn translation_settings() -> [u8; 32] {
     for name in vx_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        match std::env::var_os(name) {
+        match vx_core::env::var_os(name) {
             Some(value) => {
                 let value = value.as_encoded_bytes();
                 hash.update(&[1]);
@@ -1153,7 +1154,7 @@ fn module(name: &str) -> Vec<u8> {
 
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
-    let key = key.to_string_lossy().to_ascii_uppercase();
+    let key = vx_core::env::canonical_upper(&key.to_string_lossy());
     (key.starts_with("REVIVE_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
@@ -1231,7 +1232,7 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
-            "REVIVE_BENCH", "REVIVE_BENCH_COORDS", "REVIVE_BENCH_CSV",
+            "REVIVE_BENCH", "REVIVE_BENCH_COORDS", "REVIVE_BENCH_CSV", "VICTORYX_BENCH",
             "REVIVE_WATER_DISTURBER_ORDER",
             "REVIVE_MOCHI_PATH", "REVIVE_XESS_PATH", "REVIVE_XESS_JITTER", "REVIVE_XESS_FG",
             "REVIVE_FSR_VELOCITY_FACTOR", "REVIVE_FSR_REACTIVE_SCALE",
@@ -1241,12 +1242,23 @@ mod tests {
             "REVIVE_PRELOAD", "REVIVE_PRELOAD_FLUSH_S", "REVIVE_KEEP_GRAPHICS_PIPELINES", "REVIVE_KEEP_DRAWN_PIPELINES",
             "REVIVE_KEEP_WORLD_LOAD", "REVIVE_QUAD_PREWARM", "REVIVE_QUAD_VARIANT_WAIT", "REVIVE_PIPELINE_BLOBS_MEMORY_MB",
             "REVIVE_PIPELINE_WAIT_MS", "REVIVE_PIPELINE_HOLD_PRIORITY", "REVIVE_WORKER_STACK_MB", "REVIVE_LOG",
-            "REVIVE_LOG_FILE", "REVIVE_CARD_TIMES", "REVIVE_WARM_MANIFEST", "victoryx_log", "PATH", "VICTORYXX",
-            "REVIVE_SHADER_REPLACE", "VKD3D_CONFIG", "REVIVE_PRELOADX", "Victoryx_Pipeline_Blobs",
+            "REVIVE_LOG_FILE", "REVIVE_CARD_TIMES", "REVIVE_WARM_MANIFEST", "revive_log", "victoryx_log", "PATH", "REVIVEX", "VICTORYXX",
+            "REVIVE_SHADER_REPLACE", "VICTORYX_SHADER_REPLACE", "VKD3D_CONFIG", "REVIVE_PRELOADX",
+            "Revive_Pipeline_Blobs", "Victoryx_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"REVIVE_PRELOADX"[..], b"REVIVE_SHADER_REPLACE", b"VKD3D_CONFIG", b"Victoryx_Pipeline_Blobs"]);
+        assert_eq!(
+            names,
+            [
+                &b"REVIVE_PRELOADX"[..],
+                b"REVIVE_SHADER_REPLACE",
+                b"Revive_Pipeline_Blobs",
+                b"VICTORYX_SHADER_REPLACE",
+                b"VKD3D_CONFIG",
+                b"Victoryx_Pipeline_Blobs",
+            ]
+        );
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
@@ -1540,7 +1552,7 @@ mod tests {
     fn the_view_age_switch_keeps_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["REVIVE_VIEW_AGE", "VictoryX_View_Age"] {
+        for key in ["REVIVE_VIEW_AGE", "Revive_View_Age", "VICTORYX_VIEW_AGE", "VictoryX_View_Age"] {
             assert!(!affects_blobs(OsStr::new(key)), "{key}");
             for value in ["0", "1", "off", "on", ""] {
                 let mut switched = base.clone();

@@ -1,8 +1,10 @@
-//! What the user chose, persisted in `%LOCALAPPDATA%\VictoryX\launcher.toml`,
+//! What the user chose, persisted in `%LOCALAPPDATA%\ReVIve\launcher.toml`,
 //! and where things are found when the user has not chosen.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -210,41 +212,284 @@ impl Default for UserSettings {
     }
 }
 
-/// `%LOCALAPPDATA%\VictoryX`: the launcher's own files.
+/// `%LOCALAPPDATA%\ReVIve`: ReVIve's own isolated launcher, saves, and cache folder.
 pub fn app_dir() -> PathBuf {
-    local_appdata().join("VictoryX")
+    local_appdata().join("ReVIve")
 }
 
-/// `%LOCALAPPDATA%\VictoryX\game`: the runtime's folders, apart from the
-/// launcher's files and from earlier VictoryX runtimes' stores, which are left
-/// as they are.
+/// `%LOCALAPPDATA%\ReVIve`: kept for source compatibility with callers expecting [`game_dir`].
+#[allow(dead_code)]
 pub fn game_dir() -> PathBuf {
-    app_dir().join("game")
+    app_dir()
 }
 
-/// The folder of the runtime's data and cache before it was named `game`: moved
-/// to `game` once, when that does not exist yet. Err: why it could not be moved.
+/// Summary of one-time legacy `%LOCALAPPDATA%\VictoryX` -> `%LOCALAPPDATA%\ReVIve` migration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyMigration {
+    pub moved_cache: bool,
+    pub migrated_settings: bool,
+    pub migrated_state: bool,
+    pub copied_saves: bool,
+}
+
+impl LegacyMigration {
+    pub fn any(&self) -> bool {
+        self.moved_cache || self.migrated_settings || self.migrated_state || self.copied_saves
+    }
+}
+
+/// Runs safe one-time migration from `%LOCALAPPDATA%\VictoryX` into `%LOCALAPPDATA%\ReVIve`
+/// (idempotent; replaces the old `larp` -> `game` rename).
 pub fn move_old_game_dir() -> Result<bool, String> {
-    let (old, new) = (app_dir().join(OLD_GAME_DIR), game_dir());
-    if !old.is_dir() {
-        return Ok(false);
-    }
-    if new.exists() {
-        // Moved before; an older launcher left the old folder again, empty: removed.
-        if !holds_files(&old) {
-            let _ = std::fs::remove_dir_all(&old);
-        }
-        return Ok(false);
-    }
-    std::fs::rename(&old, &new)
-        .map(|()| true)
-        .map_err(|e| format!("could not move {} to {}: {e}", old.display(), new.display()))
+    Ok(ensure_legacy_migrated().any())
 }
 
-/// The earlier name of [`game_dir`].
-const OLD_GAME_DIR: &str = "larp";
+/// Runs [`migrate_legacy_in`] against [`local_appdata`] at most once per process.
+/// During `cargo test`, never touches a non-temporary `%LOCALAPPDATA%`.
+pub fn ensure_legacy_migrated() -> LegacyMigration {
+    static ONCE: OnceLock<LegacyMigration> = OnceLock::new();
+    let local = local_appdata();
+    #[cfg(test)]
+    if !local.starts_with(std::env::temp_dir()) {
+        return LegacyMigration::default();
+    }
+    ONCE.get_or_init(|| migrate_legacy_in(&local)).clone()
+}
+
+fn atomic_write_bytes(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = to.with_file_name(format!(".revive-mig-{}-{id}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    let res = std::fs::rename(&tmp, to);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn dir_has_regular_file(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let Ok(ft) = e.file_type() else { return false };
+        if ft.is_symlink() {
+            false
+        } else if ft.is_file() {
+            true
+        } else if ft.is_dir() {
+            dir_has_regular_file(&e.path())
+        } else {
+            false
+        }
+    })
+}
+
+/// Whether `<data>\7952987A\{saves,storage}` holds at least one real (non-symlink) file.
+pub fn has_any_save_or_storage(data: &Path) -> bool {
+    let title = crate::gamedata::title_dir(data);
+    dir_has_regular_file(&title.join("saves")) || dir_has_regular_file(&title.join("storage"))
+}
+
+fn copy_tree_no_symlinks(from: &Path, to: &Path) -> std::io::Result<usize> {
+    let Ok(meta) = std::fs::symlink_metadata(from) else {
+        return Ok(0);
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(0);
+    }
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if ft.is_dir() {
+            copied += copy_tree_no_symlinks(&src, &dst)?;
+        } else if ft.is_file() {
+            let bytes = std::fs::read(&src)?;
+            atomic_write_bytes(&dst, &bytes)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+fn upgrade_env_lhs(lhs: &str) -> String {
+    let trimmed = lhs.trim_end();
+    let id_start = trimmed
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |i| i + 1);
+    let ident = &trimmed[id_start..];
+    if ident.len() > 9 && ident[..9].eq_ignore_ascii_case("VICTORYX_") {
+        let mut out = String::with_capacity(lhs.len());
+        out.push_str(&lhs[..id_start]);
+        out.push_str("REVIVE_");
+        out.push_str(&lhs[id_start + 9..]);
+        out
+    } else {
+        lhs.to_owned()
+    }
+}
+
+fn upgrade_extra_env_text(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out_lines = Vec::new();
+    for line in text.lines() {
+        if let Some(open) = line.find("@{") {
+            let close = line[open + 2..]
+                .rfind('}')
+                .map_or(line.len(), |j| open + 2 + j);
+            let inner = &line[open + 2..close];
+            let upgraded_inner = inner
+                .split(';')
+                .map(|seg| match seg.split_once('=') {
+                    Some((k, v)) => format!("{}={v}", upgrade_env_lhs(k)),
+                    None => seg.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            let mut rebuilt = String::with_capacity(line.len());
+            rebuilt.push_str(&line[..open + 2]);
+            rebuilt.push_str(&upgraded_inner);
+            rebuilt.push_str(&line[close..]);
+            out_lines.push(rebuilt);
+        } else if let Some((k, v)) = line.split_once('=') {
+            out_lines.push(format!("{}={v}", upgrade_env_lhs(k)));
+        } else {
+            out_lines.push(line.to_owned());
+        }
+    }
+    let mut joined = out_lines.join("\n");
+    if text.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Upgrades any legacy `VICTORYX_<REST>` keys in `extra_env` and `extra_env_text` to `REVIVE_<REST>`.
+pub fn upgrade_legacy_env(user: &mut UserSettings) {
+    let old_map = std::mem::take(&mut user.extra_env);
+    let mut kept_revive = BTreeMap::new();
+    let mut migrated_vx = Vec::new();
+    for (k, v) in old_map {
+        if k.len() > 9 && k[..9].eq_ignore_ascii_case("VICTORYX_") {
+            migrated_vx.push((format!("REVIVE_{}", &k[9..]), v));
+        } else {
+            kept_revive.insert(k, v);
+        }
+    }
+    for (new_k, v) in migrated_vx {
+        if !kept_revive.keys().any(|existing| existing.eq_ignore_ascii_case(&new_k)) {
+            kept_revive.insert(new_k, v);
+        }
+    }
+    user.extra_env = kept_revive;
+    user.extra_env_text = upgrade_extra_env_text(&user.extra_env_text);
+}
+
+/// Pure, one-time migration from `<local>\VictoryX` into `<local>\ReVIve`:
+/// 1. Moves `<local>\VictoryX\game\revive-cache` -> `<local>\ReVIve\cache` (never touching `VictoryX\game\cache`).
+/// 2. Upgrades `<local>\VictoryX\launcher.toml` (`VICTORYX_*` -> `REVIVE_*`, dropping any `VictoryX`
+///    `game_cache_dir` / `game_data_dir` overrides) -> `<local>\ReVIve\launcher.toml` and copies `state.json`.
+/// 3. Copies `<local>\VictoryX\game\data\7952987A\{saves,storage}` -> `<local>\ReVIve\data\7952987A\{saves,storage}`
+///    (skipping symlinks and never bringing over foreign `settings.ini`).
+pub fn migrate_legacy_in(local: &Path) -> LegacyMigration {
+    let mut out = LegacyMigration::default();
+    let revive_dir = local.join("ReVIve");
+    let vx_dir = local.join("VictoryX");
+
+    // 1. ReVIve-only cache move (NEVER touch shared VictoryX\game\cache).
+    let revive_cache = revive_dir.join("cache");
+    let old_revive_cache = vx_dir.join("game").join("revive-cache");
+    if !revive_cache.exists()
+        && std::fs::symlink_metadata(&old_revive_cache)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        let _ = std::fs::create_dir_all(&revive_dir);
+        if std::fs::rename(&old_revive_cache, &revive_cache).is_ok() {
+            out.moved_cache = true;
+        }
+    }
+
+    // 2. launcher.toml & state.json one-time migration.
+    let dst_toml = revive_dir.join("launcher.toml");
+    let src_toml = vx_dir.join("launcher.toml");
+    if !dst_toml.exists() && src_toml.is_file() {
+        let mut s = UserSettings::load_from(&src_toml);
+        upgrade_legacy_env(&mut s);
+        if s.game_cache_dir
+            .as_deref()
+            .is_some_and(|p| crate::gamedata::is_under(p, &vx_dir))
+        {
+            s.game_cache_dir = None;
+        }
+        if s.game_data_dir
+            .as_deref()
+            .is_some_and(|p| crate::gamedata::is_under(p, &vx_dir))
+        {
+            s.game_data_dir = None;
+        }
+        if let Ok(serialized) = toml::to_string_pretty(&s)
+            && atomic_write_bytes(&dst_toml, serialized.as_bytes()).is_ok()
+        {
+            out.migrated_settings = true;
+        }
+    }
+
+    let dst_state = revive_dir.join("state.json");
+    let src_state = vx_dir.join("state.json");
+    if !dst_state.exists()
+        && src_state.is_file()
+        && let Ok(bytes) = std::fs::read(&src_state)
+        && atomic_write_bytes(&dst_state, &bytes).is_ok()
+    {
+        out.migrated_state = true;
+    }
+
+    // 3. Safe saves-only auto-migration (saves/ + storage/ only, NEVER raw settings.ini).
+    let revive_data = revive_dir.join("data");
+    let vx_data = vx_dir.join("game").join("data");
+    if !has_any_save_or_storage(&revive_data) && has_any_save_or_storage(&vx_data) {
+        let src_title = crate::gamedata::title_dir(&vx_data);
+        let dst_title = crate::gamedata::title_dir(&revive_data);
+        let mut total_copied = 0usize;
+        for sub in ["saves", "storage"] {
+            if let Ok(n) = copy_tree_no_symlinks(&src_title.join(sub), &dst_title.join(sub)) {
+                total_copied += n;
+            }
+        }
+        if total_copied > 0 {
+            out.copied_saves = true;
+        }
+    }
+
+    out
+}
+
+/// Alias for [`migrate_legacy_in`].
+#[allow(dead_code)]
+pub fn migrate_legacy_install_in(local: &Path) -> LegacyMigration {
+    migrate_legacy_in(local)
+}
 
 /// Whether a folder holds a file anywhere below it (or cannot be read, to be safe).
+#[cfg(test)]
 fn holds_files(dir: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else { return true };
     rd.flatten().any(|e| match e.file_type() {
@@ -255,12 +500,12 @@ fn holds_files(dir: &Path) -> bool {
 
 /// The game's saves, settings and storage (`REVIVE_DATA_DIR`).
 pub fn default_data_dir() -> PathBuf {
-    game_dir().join("data")
+    app_dir().join("data")
 }
 
 /// The runtime's shaders and pipelines (`REVIVE_CACHE_DIR`).
 pub fn default_cache_dir() -> PathBuf {
-    game_dir().join("cache")
+    app_dir().join("cache")
 }
 
 /// The build in the header and the Contact page: the package's version and
@@ -308,14 +553,17 @@ fn chosen(p: &Option<PathBuf>) -> Option<PathBuf> {
 
 impl UserSettings {
     pub fn load() -> Self {
+        let _ = ensure_legacy_migrated();
         Self::load_from(&settings_path())
     }
 
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut s: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        upgrade_legacy_env(&mut s);
+        s
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -740,9 +988,139 @@ mod tests {
     }
 
     #[test]
-    fn game_folders_sit_under_victoryx() {
-        assert!(default_data_dir().ends_with(Path::new("VictoryX").join("game").join("data")));
-        assert!(default_cache_dir().ends_with(Path::new("VictoryX").join("game").join("cache")));
+    fn game_folders_sit_under_revive() {
+        assert!(app_dir().ends_with(Path::new("ReVIve")));
+        assert!(default_data_dir().ends_with(Path::new("ReVIve").join("data")));
+        assert!(default_cache_dir().ends_with(Path::new("ReVIve").join("cache")));
+    }
+
+    #[test]
+    fn load_from_upgrades_victoryx_extra_env_and_preserves_values() {
+        let dir = std::env::temp_dir().join(format!("rv-loadfrom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("launcher.toml");
+        let raw = r#"
+frame_rate = 120
+extra_env_text = '''
+VICTORYX_HDR=1
+# VICTORYX_LOG=debug
+$env:victoryx_panel = "0"
+REVIVE_CUSTOM_PATH=D:\VictoryX_old\keep_me
+'''
+
+[extra_env]
+VICTORYX_HDR = "1"
+victoryx_panel = "0"
+REVIVE_CUSTOM_PATH = 'D:\VictoryX_old\keep_me'
+"#;
+        std::fs::write(&toml_path, raw).unwrap();
+        let s = UserSettings::load_from(&toml_path);
+        assert_eq!(s.frame_rate, 120);
+        assert_eq!(s.extra_env.get("REVIVE_HDR").map(String::as_str), Some("1"));
+        assert_eq!(s.extra_env.get("REVIVE_panel").map(String::as_str), Some("0"));
+        assert!(!s.extra_env.contains_key("VICTORYX_HDR"));
+        assert_eq!(
+            s.extra_env.get("REVIVE_CUSTOM_PATH").map(String::as_str),
+            Some(r"D:\VictoryX_old\keep_me")
+        );
+        assert!(s.extra_env_text.contains("REVIVE_HDR=1"));
+        assert!(s.extra_env_text.contains("# REVIVE_LOG=debug"));
+        assert!(s.extra_env_text.contains("$env:REVIVE_panel = \"0\""));
+        assert!(s.extra_env_text.contains(r"REVIVE_CUSTOM_PATH=D:\VictoryX_old\keep_me"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_in_moves_revive_cache_upgrades_toml_copies_saves_and_leaves_foreign_files_behind() {
+        let local = std::env::temp_dir().join(format!("rv-migrate-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&local);
+        let vx = local.join("VictoryX");
+        let vx_game = vx.join("game");
+
+        // Shared foreign VictoryX\game\cache MUST stay untouched; VictoryX\game\revive-cache MUST move.
+        std::fs::create_dir_all(vx_game.join("cache").join("pipelines")).unwrap();
+        std::fs::write(vx_game.join("cache").join("pipelines").join("foreign.bin"), b"foreign-pso").unwrap();
+        std::fs::create_dir_all(vx_game.join("revive-cache").join("pipelines")).unwrap();
+        std::fs::write(
+            vx_game.join("revive-cache").join("pipelines").join("created-pipelines.bin"),
+            b"revive-pso",
+        )
+        .unwrap();
+
+        // Legacy VictoryX\launcher.toml pointing cache/data inside VictoryX, plus VICTORYX_* extra_env.
+        let mut legacy_user = UserSettings {
+            frame_rate: 120,
+            console: ConsoleChoice::SeriesS,
+            game_cache_dir: Some(vx_game.join("cache")),
+            game_data_dir: Some(vx_game.join("data")),
+            extra_env_text: "VICTORYX_HDR=1\n# VICTORYX_D3D12_DRED=1".into(),
+            ..Default::default()
+        };
+        legacy_user.extra_env.insert("VICTORYX_HDR".into(), "1".into());
+        std::fs::write(
+            vx.join("launcher.toml"),
+            toml::to_string_pretty(&legacy_user).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(vx.join("state.json"), r#"{"launches": 9}"#).unwrap();
+
+        // Legacy VictoryX\game\data\7952987A with saves/, storage/, AND a poisoned settings.ini.
+        let vx_title = crate::gamedata::title_dir(&vx_game.join("data"));
+        std::fs::create_dir_all(vx_title.join("saves").join("slot1")).unwrap();
+        std::fs::create_dir_all(vx_title.join("storage")).unwrap();
+        std::fs::write(vx_title.join("saves").join("slot1").join("progress.sav"), b"save-bytes").unwrap();
+        std::fs::write(vx_title.join("storage").join("profile.bin"), b"storage-bytes").unwrap();
+        std::fs::write(vx_title.join("settings.ini"), b"[untested]\nwater_quality = ultra\n").unwrap();
+
+        let outcome = migrate_legacy_in(&local);
+        assert_eq!(
+            outcome,
+            LegacyMigration {
+                moved_cache: true,
+                migrated_settings: true,
+                migrated_state: true,
+                copied_saves: true,
+            }
+        );
+
+        let rv = local.join("ReVIve");
+        // 1. revive-cache moved to ReVIve\cache; VictoryX\game\cache left untouched!
+        assert!(rv.join("cache").join("pipelines").join("created-pipelines.bin").is_file());
+        assert!(!vx_game.join("revive-cache").exists());
+        assert!(vx_game.join("cache").join("pipelines").join("foreign.bin").is_file());
+
+        // 2. launcher.toml migrated, VICTORYX_* -> REVIVE_*, VictoryX path overrides reset to None!
+        let migrated = UserSettings::load_from(&rv.join("launcher.toml"));
+        assert_eq!(migrated.frame_rate, 120);
+        assert_eq!(migrated.console, ConsoleChoice::SeriesS);
+        assert_eq!(migrated.game_cache_dir, None);
+        assert_eq!(migrated.game_data_dir, None);
+        assert_eq!(migrated.extra_env.get("REVIVE_HDR").map(String::as_str), Some("1"));
+        assert!(!migrated.extra_env.contains_key("VICTORYX_HDR"));
+        assert!(migrated.extra_env_text.contains("REVIVE_HDR=1"));
+        assert!(migrated.extra_env_text.contains("# REVIVE_D3D12_DRED=1"));
+        assert_eq!(std::fs::read_to_string(rv.join("state.json")).unwrap(), r#"{"launches": 9}"#);
+
+        // 3. saves/ and storage/ copied, foreign settings.ini left behind!
+        let rv_title = crate::gamedata::title_dir(&rv.join("data"));
+        assert_eq!(
+            std::fs::read(rv_title.join("saves").join("slot1").join("progress.sav")).unwrap(),
+            b"save-bytes"
+        );
+        assert_eq!(
+            std::fs::read(rv_title.join("storage").join("profile.bin")).unwrap(),
+            b"storage-bytes"
+        );
+        assert!(!rv_title.join("settings.ini").exists());
+        // Original saves in VictoryX are untouched too.
+        assert!(vx_title.join("saves").join("slot1").join("progress.sav").is_file());
+        assert!(vx_title.join("settings.ini").is_file());
+
+        // Idempotent second run does nothing.
+        assert_eq!(migrate_legacy_in(&local), LegacyMigration::default());
+
+        let _ = std::fs::remove_dir_all(&local);
     }
 
     #[test]

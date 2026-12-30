@@ -611,6 +611,102 @@ class TesterIngestTests(unittest.TestCase):
             self.assertIn("DRED stalled mid-list breadcrumb(s)", md)
             self.assertIn("6/569 Some(1)", md)
 
+    def test_ingest_revive_and_legacy_victoryx_envs_and_isolated_revive_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Clean isolated %LOCALAPPDATA%\ReVIve\{cache,data} with REVIVE_* switches emits zero cross-fork warnings.
+            clean_zip = root / "revive-isolated-clean.zip"
+            clean_log = "\n".join(
+                [
+                    '> revive-runtime.exe run "D:\\Games\\Title\\game.exe" --execute --console series-x',
+                    "REVIVE_CACHE_DIR=C:\\Users\\<user>\\AppData\\Local\\ReVIve\\cache",
+                    "REVIVE_DATA_DIR=C:\\Users\\<user>\\AppData\\Local\\ReVIve\\data",
+                    "REVIVE_BENCH_CSV=C:\\Users\\<user>\\AppData\\Local\\ReVIve\\logs\\bench.csv",
+                    "2026-12-30T10:00:00Z INFO vx_gpu::host: host device: selected high-performance adapter adapter=AMD Radeon RX 9070 XT vendor=0x1002 vram_mb=16384",
+                    "2026-12-30T10:00:00Z INFO vx_gpu::host: Adrenalin 25.3.1",
+                    "2026-12-30T10:00:01Z INFO dstorage: using cache C:\\Users\\<user>\\AppData\\Local\\ReVIve\\cache\\dstorage.bin",
+                    "2026-12-30T10:00:10Z INFO vx_gpu::bench_frames: BENCH_FRAMES spot=spawn frames=300 avg_fps=96.00 low1_fps=78.00 low01_fps=65.00 p50_ms=10.400 p95_ms=12.100 p99_ms=12.820 max_ms=15.500 hitches=0 worst_hitch_ms=0.000 n50=0 n100=0",
+                    "exit code: Some(0)",
+                ]
+            )
+            _write_zip(
+                clean_zip,
+                {
+                    "about.txt": "\n".join(
+                        [
+                            "* GPU 0: AMD Radeon RX 9070 XT [1002:7550] driver 25.3.1",
+                            "REVIVE_CACHE_DIR=C:\\Users\\<user>\\AppData\\Local\\ReVIve\\cache",
+                            "REVIVE_DATA_DIR=C:\\Users\\<user>\\AppData\\Local\\ReVIve\\data",
+                            "REVIVE_RESOLUTION=2560x1440",
+                            "REVIVE_UPSCALER=fsr",
+                            "REVIVE_UPSCALER_SCALE=quality",
+                        ]
+                    ),
+                    "launcher.toml": 'console = "series-x"\n',
+                    "logs/run-20261230-100000.log": clean_log,
+                },
+            )
+            clean_rec = tester_ingest.ingest_zip(clean_zip)
+            self.assertEqual(clean_rec.vendor, "AMD")
+            self.assertEqual(clean_rec.resolution, "2560x1440")
+            self.assertEqual(clean_rec.upscaler, "fsr (quality)")
+            self.assertEqual(clean_rec.cross_fork_warnings, [])
+
+            # 2. Legacy VICTORYX_* switches and shared %LOCALAPPDATA%\VictoryX\game\{cache,data} are extracted and flagged.
+            legacy_zip = root / "legacy-victoryx-shared.zip"
+            legacy_log = "\n".join(
+                [
+                    "VICTORYX_CACHE_DIR=C:\\Users\\<user>\\AppData\\Local\\VictoryX\\game\\cache",
+                    "VICTORYX_DATA_DIR=C:\\Users\\<user>\\AppData\\Local\\VictoryX\\game\\data",
+                    "VICTORYX_BENCH_CSV=C:\\Users\\<user>\\AppData\\Local\\VictoryX\\logs\\bench.csv",
+                    "VICTORYX_DLSS_PATH=C:\\Users\\<user>\\Downloads\\LarpMoreBetter-0.8.1\\dlss",
+                    "2026-12-30T11:00:00Z INFO vx_gpu::host: host device: selected high-performance adapter adapter=\"NVIDIA GeForce RTX 4080\" vendor=0x10de vram_mb=16384",
+                    "2026-12-30T11:00:10Z INFO vx_gpu::bench_frames: BENCH_FRAMES spot=spawn frames=300 avg_fps=110.00 low1_fps=88.00 low01_fps=75.00 p50_ms=9.100 p95_ms=10.800 p99_ms=11.360 max_ms=14.000 hitches=0 worst_hitch_ms=0.000 n50=0 n100=0",
+                    "exit code: Some(0)",
+                ]
+            )
+            _write_zip(
+                legacy_zip,
+                {
+                    "about.txt": "\n".join(
+                        [
+                            "* GPU 0: NVIDIA GeForce RTX 4080 [10de:2704] driver 32.0.15.7216",
+                            "VICTORYX_RESOLUTION=3840x2160",
+                            "VICTORYX_UPSCALER=dlss",
+                            "VICTORYX_UPSCALER_SCALE=balanced",
+                            "VICTORYX_DLSS_PRESET=M",
+                            "VICTORYX_DATA_DIR=C:\\Users\\<user>\\AppData\\Local\\VictoryX\\game\\data",
+                        ]
+                    ),
+                    "logs/run-20261230-110000.log": legacy_log,
+                },
+            )
+            legacy_rec = tester_ingest.ingest_zip(legacy_zip)
+            self.assertEqual(legacy_rec.vendor, "NVIDIA")
+            self.assertEqual(legacy_rec.resolution, "3840x2160")
+            self.assertEqual(legacy_rec.dlss_preset, "M")
+            self.assertEqual(legacy_rec.upscaler, "dlss (balanced, preset M)")
+            joined_legacy_cf = "\n".join(legacy_rec.cross_fork_warnings)
+            self.assertIn("VICTORYX_DLSS_PATH", joined_legacy_cf)
+            self.assertIn("VictoryX\\game\\cache", joined_legacy_cf)
+            self.assertIn("VictoryX\\game\\data", joined_legacy_cf)
+
+            # 3. Overridden report pointing to shared VictoryX\game\data without LarpMoreBetter is still flagged.
+            shared_only_zip = root / "overridden-shared-data.zip"
+            _write_zip(
+                shared_only_zip,
+                {
+                    "about.txt": "REVIVE_DATA_DIR=C:\\Users\\<user>\\AppData\\Local\\VictoryX\\game\\data\n",
+                    "logs/run-20261230-120000.log": clean_log.replace("ReVIve\\data", "VictoryX\\game\\data"),
+                },
+            )
+            shared_only_rec = tester_ingest.ingest_zip(shared_only_zip)
+            self.assertTrue(
+                any("VictoryX\\game\\data" in w for w in shared_only_rec.cross_fork_warnings),
+                shared_only_rec.cross_fork_warnings,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

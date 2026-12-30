@@ -323,22 +323,28 @@ const tests = {
     view.shader_pack = {
       ...view.shader_pack,
       present: false, valid: false, bytes: 0, size_text: '0 B', entries: null,
-      has_shaders: false, dxc_available: false, available: false,
+      has_shaders: false, dxc_available: false, runtime_ready: true, available: false,
       blocked: 'No recorded shaders (created-shaders.bin) yet. Play once or import a cache first.',
     };
     await page.refresh();
-    ok(card.textContent.includes('Not built yet'), 'not built yet badge');
-    ok($('[data-act="build-pack"]:disabled'), 'disabled when prerequisites missing');
-    ok($('[data-key="pack-hint"]').textContent.includes('created-shaders.bin') && $('[data-key="pack-hint"]').textContent.includes('dxc.exe'), 'missing both hint');
+    ok(card.textContent.includes('DXC missing'), 'dxc missing badge when neither shaders nor dxc present');
+    ok($('[data-act="install-dxc"]:enabled'), 'one-click Install DXC offered when dxc missing');
+    ok($('[data-key="pack-hint"]').textContent.includes('created-shaders.bin') && $('[data-key="pack-hint"]').textContent.includes('DirectXShaderCompiler v1.8.2502'), 'missing both hint');
 
     view.shader_pack.has_shaders = true;
     await page.refresh();
-    ok($('[data-key="pack-hint"]').textContent.includes('Windows SDK dxc.exe'), 'missing dxc hint');
+    ok(card.textContent.includes('Not built yet') && $('[data-act="install-dxc-build"]:enabled'), 'one-click Install DXC & build offered when shaders exist');
+    ok($('[data-key="pack-hint"]').textContent.includes('DirectXShaderCompiler v1.8.2502'), 'one-click dxc & build hint');
 
     view.shader_pack.has_shaders = false;
     view.shader_pack.dxc_available = true;
     await page.refresh();
+    ok(card.textContent.includes('DXC ready') && $('[data-act="build-pack"]:disabled'), 'DXC ready badge and disabled build when shaders missing');
     ok($('[data-key="pack-hint"]').textContent.includes('created-shaders.bin'), 'missing created-shaders.bin hint');
+
+    view.shader_pack = { ...view.shader_pack, has_shaders: true, present: false, valid: false, available: false };
+    await page.refresh();
+    ok(card.textContent.includes('Not built yet'), 'not built yet badge when dxc and shaders ready');
 
     view.shader_pack = { ...view.shader_pack, has_shaders: true, present: true, valid: false, available: true, blocked: undefined };
     await page.refresh();

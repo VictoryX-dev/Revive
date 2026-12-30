@@ -1,6 +1,7 @@
 //! Shared plumbing for every ReVIve crate and tool.
 //!
 //! * [`config`]: where the user's files live (never inside the repository).
+//! * [`env`]: environment lookup with backward-compatible `VICTORYX_*` fallback.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
@@ -9,6 +10,7 @@
 //!   processes, deliberate exits).
 
 pub mod config;
+pub mod env;
 pub mod i18n;
 pub mod logging;
 pub mod own_threads;

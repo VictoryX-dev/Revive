@@ -59,8 +59,8 @@ Options:
   --cache-dir <folder>              with the commands above: this REVIVE_CACHE_DIR instead of the saved one; not saved
   -h, --help                        this text
 
-Settings: %LOCALAPPDATA%\\VictoryX\\launcher.toml; the game's data and the runtime's cache:
-%LOCALAPPDATA%\\VictoryX\\game\\{data,cache}";
+Settings: %LOCALAPPDATA%\\ReVIve\\launcher.toml; the game's data and the runtime's cache:
+%LOCALAPPDATA%\\ReVIve\\{data,cache}";
 
 /// What the command line changes of the saved settings for one headless
 /// command (never saved).

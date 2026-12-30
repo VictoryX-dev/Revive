@@ -121,9 +121,8 @@ pub fn encode_ico(img: &image::DynamicImage) -> Result<Vec<u8>> {
     Ok(ico)
 }
 
-/// Converts the game's square logo into `%LOCALAPPDATA%\VictoryX\shortcut.ico` (the data folder
-/// keeps its earlier name) when available, returning its path; falls back to `None` so callers can
-/// use `revive.exe,0`.
+/// Converts the game's square logo into `%LOCALAPPDATA%\ReVIve\shortcut.ico` when available,
+/// returning its path; falls back to `None` so callers can use `revive.exe,0`.
 fn prepare_game_icon(logo: Option<&Path>) -> Option<PathBuf> {
     let logo = logo?;
     let img = image::open(logo).ok()?;

@@ -2,7 +2,7 @@
 // `?first` in the URL: an empty cache (first start ahead); `?building`: the game builds now
 // (preview.html?building#warmup); `?preperror`: the preparation fails halfway; `?noprep`: a backend without it.
 import { shellState } from './shell.js';
-const CACHE = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\revive-cache';
+const CACHE = 'C:\\Users\\u\\AppData\\Local\\ReVIve\\cache';
 const q = location.search;
 const packInitial = !q.includes('first') && !q.includes('building') && !q.includes('nopack');
 const dxcAvailable = !q.includes('nodxc');

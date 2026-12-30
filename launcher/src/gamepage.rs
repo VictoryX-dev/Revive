@@ -33,11 +33,20 @@ pub struct Fixed<'a> {
 
 #[test]
 fn all_output_overrides_hide_only_the_affected_setting() {
-    for key in ["REVIVE_RESOLUTION", "REVIVE_NATIVE_OUTPUT", "victoryx_native_size"] {
+    for key in [
+        "REVIVE_RESOLUTION",
+        "REVIVE_NATIVE_OUTPUT",
+        "REVIVE_NATIVE_SIZE",
+        "revive_native_size",
+        "VICTORYX_RESOLUTION",
+        "VICTORYX_NATIVE_OUTPUT",
+        "VICTORYX_NATIVE_SIZE",
+        "victoryx_native_size",
+    ] {
         let env = BTreeMap::from([(key.to_owned(), "2560x1440".to_owned())]);
         let fixed = Fixed { env: &env, args: &[] };
-        assert!(GamePage::game_overridden("resolution", &fixed));
-        assert!(!GamePage::game_overridden("upscaler_mode", &fixed));
+        assert!(GamePage::game_overridden("resolution", &fixed), "failed for {key}");
+        assert!(!GamePage::game_overridden("upscaler_mode", &fixed), "failed for {key}");
     }
 }
 
@@ -390,6 +399,7 @@ impl GamePage {
             }
         }
         if !self.pending.is_empty() {
+            gamesettings::stamp_revive_provenance(&mut settings, self.vendor);
             let p = gamesettings::settings_path(data);
             settings.save(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         }
@@ -461,14 +471,13 @@ impl GamePage {
         n
     }
 
-    /// Whether the setting is shown on this PC (offered for its card, or set already).
+    /// Whether the setting is shown on this PC (offered for its card, or actively turned on).
     pub fn game_visible(&self, key: &str) -> bool {
         setting(key).is_some()
             && (self.offered(key, "")
-                || self
-                    .settings
-                    .get(key)
-                    .is_some_and(|v| !v.eq_ignore_ascii_case("default")))
+                || self.settings.get(key).is_some_and(|v| {
+                    !v.eq_ignore_ascii_case("default") && !v.eq_ignore_ascii_case("off")
+                }))
     }
 
     /// Not at its default (unsaved changes counted).
@@ -479,13 +488,24 @@ impl GamePage {
     /// Whether the launcher sets the setting's variable for the run (so the file's value is not used).
     pub fn game_overridden(key: &str, fixed: &Fixed) -> bool {
         let Some(variable) = setting(key).and_then(|s| s.env) else { return false };
-        // Windows environment names ignore case. Both legacy output overrides
-        // take precedence over REVIVE_RESOLUTION in the runtime.
+        let legacy_var = variable
+            .strip_prefix("REVIVE_")
+            .map(|rest| format!("VICTORYX_{rest}"));
+        // Windows environment names ignore case. Native-output overrides (including legacy
+        // VICTORYX_* names) take precedence over REVIVE_RESOLUTION in the runtime.
         fixed.env.keys().any(|name| {
             name.eq_ignore_ascii_case(variable)
+                || legacy_var.as_deref().is_some_and(|l| name.eq_ignore_ascii_case(l))
                 || (key == "resolution"
-                    && (name.eq_ignore_ascii_case("REVIVE_NATIVE_OUTPUT")
-                        || name.eq_ignore_ascii_case("REVIVE_NATIVE_SIZE")))
+                    && [
+                        "REVIVE_NATIVE_OUTPUT",
+                        "REVIVE_NATIVE_SIZE",
+                        "VICTORYX_RESOLUTION",
+                        "VICTORYX_NATIVE_OUTPUT",
+                        "VICTORYX_NATIVE_SIZE",
+                    ]
+                    .iter()
+                    .any(|alt| name.eq_ignore_ascii_case(alt)))
         })
     }
 
@@ -849,4 +869,36 @@ pub(crate) fn collapsible_card(
         });
     });
     ui.add_space(14.0);
+}
+
+#[cfg(test)]
+mod save_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn game_page_save_stamps_provenance_and_revive_vendor() {
+        let dir = std::env::temp_dir().join(format!("rv-gamepage-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = gamesettings::settings_path(&dir);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // Start with a minimal unstamped file.
+        std::fs::write(&p, "[picture]\nmotion_blur = on\n").unwrap();
+
+        let mut gp = GamePage::default();
+        gp.vendor = crate::hw::VENDOR_NVIDIA;
+        assert!(gp.propose(&dir, "upscaler", "dlss"));
+        assert_eq!(gp.save(&dir).unwrap(), 1);
+
+        let saved = Ini::load(&p);
+        assert!(saved.text().starts_with("; Project ReVIve settings (schema = 1)\n"));
+        assert_eq!(saved.get("revive_vendor"), Some("nvidia"));
+        assert_eq!(saved.get("upscaler"), Some("dlss"));
+        assert_eq!(saved.get("motion_blur"), Some("on"));
+
+        // Seeded off values for other vendors stay hidden unless turned on.
+        gp.vendor = crate::hw::VENDOR_AMD;
+        gp.refresh(&dir);
+        assert!(!gp.game_visible("ray_reconstruction"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

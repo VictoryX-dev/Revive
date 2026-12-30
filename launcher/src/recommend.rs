@@ -18,30 +18,34 @@ fn vendor(hw: &HardwareInfo) -> u32 {
 
 /// The game settings to start from: (key, value) in the settings file's words.
 pub fn settings(hw: &HardwareInfo, series_s: bool) -> Vec<(&'static str, &'static str)> {
-    let vram = vram_gib(hw);
-    let nvidia = vendor(hw) == VENDOR_NVIDIA;
-    let amd = vendor(hw) == VENDOR_AMD;
-    let four_k = hw.monitor.as_ref().is_some_and(|m| m.width >= 3200);
-    let mut out = vec![("upscaler", if nvidia { "dlss" } else { "fsr" })];
-    // Quality where the card has room; balanced on a 4K screen or a small card.
-    out.push((
-        "upscaler_mode",
-        if four_k || (vram > 0.0 && vram <= 8.5) {
-            "balanced"
-        } else {
-            "quality"
-        },
-    ));
-    // The stream budget already follows the card's memory: textures go down only on the smallest.
-    out.push((
-        "texture_detail",
-        if vram > 0.0 && vram <= 6.5 {
-            "1 level down"
-        } else {
-            "full"
-        },
-    ));
-    if nvidia {
+    let vram = usable_vram_gib(hw);
+    let v = vendor(hw);
+    let nvidia = v == VENDOR_NVIDIA && nvidia_supports_dlss(hw);
+    let amd = v == VENDOR_AMD;
+    let intel = v == VENDOR_INTEL;
+    let upscaler = if nvidia {
+        "dlss"
+    } else if intel {
+        "xess"
+    } else {
+        "fsr"
+    };
+    let frame_gen = if nvidia {
+        "dlss"
+    } else if intel {
+        "xefg"
+    } else {
+        "fsr"
+    };
+    let mut out = vec![
+        ("upscaler", upscaler),
+        ("upscaler_mode", upscaler_mode_for_card(hw, vram)),
+        ("frame_generation", "off"),
+        ("frame_generator", frame_gen),
+        ("texture_detail", texture_detail_for_vram(vram)),
+    ];
+    if v == VENDOR_NVIDIA {
+        out.push(("ray_reconstruction", "off"));
         out.push(("reflex", "on"));
     }
     if amd {
@@ -54,24 +58,162 @@ pub fn settings(hw: &HardwareInfo, series_s: bool) -> Vec<(&'static str, &'stati
     out
 }
 
+/// The card's usable memory in GiB (0: no card found).
+fn usable_vram_gib(hw: &HardwareInfo) -> f64 {
+    hw.gpu().map_or(0.0, |g| sizing_memory(g) as f64 / GIB)
+}
+
+fn texture_detail_for_vram(vram: f64) -> &'static str {
+    if vram > 0.0 && vram < 5.0 {
+        "2 levels down"
+    } else if vram > 0.0 && vram <= 8.5 {
+        "1 level down"
+    } else {
+        "full"
+    }
+}
+
+fn upscaler_mode_for_card(hw: &HardwareInfo, vram: f64) -> &'static str {
+    let four_k = hw.monitor.as_ref().is_some_and(|m| m.width >= 3200);
+    if four_k || (vram > 0.0 && vram <= 8.5) {
+        "balanced"
+    } else {
+        "quality"
+    }
+}
+
+/// Whether this NVIDIA card supports DLSS (excludes GTX / MX cards without Tensor cores).
+pub(crate) fn nvidia_supports_dlss(hw: &HardwareInfo) -> bool {
+    hw.gpu().is_some_and(|g| {
+        let name = g.name.to_ascii_lowercase();
+        g.vendor_id == VENDOR_NVIDIA && !name.contains("gtx") && !name.contains("mx")
+    })
+}
+
+/// Monitor output size matching an offered `resolution` choice in `SETTINGS`, capped to
+/// `1920x1080` on `< 12 GiB` cards, else `"default"`.
+pub fn seed_resolution(hw: &HardwareInfo) -> &'static str {
+    let Some(m) = hw.monitor.as_ref().filter(|m| m.width > 0 && m.height > 0) else {
+        return "default";
+    };
+    let small_vram = hw
+        .gpu()
+        .is_some_and(|g| sizing_memory(g) > 0 && sizing_memory(g) < crate::profile::SERIES_X_VRAM_BYTES);
+    if small_vram && (m.width > 1920 || m.height > 1080) {
+        return "1920x1080";
+    }
+    let Some(res_setting) = crate::gamesettings::SETTINGS.iter().find(|s| s.key == "resolution") else {
+        return "default";
+    };
+    let target = format!("{}x{}", m.width, m.height);
+    res_setting
+        .choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(&target))
+        .map_or("default", |c| c.text)
+}
+
+/// Complete out-of-the-box `settings.ini` defaults tailored to this PC's GPU vendor, VRAM,
+/// monitor, console profile, and currently installed upscaler DLLs.
+pub fn vendor_seed_settings(
+    hw: &HardwareInfo,
+    facts: &crate::profile::Facts,
+    series_s: bool,
+) -> Vec<(&'static str, &'static str)> {
+    let vram = usable_vram_gib(hw);
+    let fsr_ready = facts.fsr_loader && facts.fsr_upscaler;
+    let dlss_ready = facts.dlss && nvidia_supports_dlss(hw);
+    let (upscaler, frame_generator, reflex, antilag2) = match vendor(hw) {
+        VENDOR_NVIDIA => (
+            if dlss_ready {
+                "dlss"
+            } else if fsr_ready {
+                "fsr"
+            } else {
+                "default"
+            },
+            if dlss_ready { "dlss" } else { "fsr" },
+            "on",
+            ANTI_LAG_2,
+        ),
+        VENDOR_AMD => (
+            if fsr_ready { "fsr" } else { "default" },
+            "fsr",
+            "off",
+            ANTI_LAG_2,
+        ),
+        VENDOR_INTEL => (
+            if facts.xess {
+                "xess"
+            } else if fsr_ready {
+                "fsr"
+            } else {
+                "default"
+            },
+            if facts.xess_fg { "xefg" } else { "fsr" },
+            "off",
+            ANTI_LAG_2,
+        ),
+        _ => (
+            if fsr_ready { "fsr" } else { "default" },
+            "fsr",
+            "off",
+            ANTI_LAG_2,
+        ),
+    };
+    vec![
+        ("resolution", seed_resolution(hw)),
+        ("upscaler", upscaler),
+        ("upscaler_mode", upscaler_mode_for_card(hw, vram)),
+        ("frame_generation", "off"),
+        ("frame_generator", frame_generator),
+        ("ray_reconstruction", "off"),
+        ("reflex", reflex),
+        ("antilag2", antilag2),
+        ("texture_detail", texture_detail_for_vram(vram)),
+        (
+            "global_illumination_quality",
+            if series_s { "medium" } else { "default" },
+        ),
+    ]
+}
+
 /// The "Best" preset: the picture that measured best for looks and frame rate together on
 /// an RX 9070 XT at 2560x1440 (2026-12-08, warm runs, the bench's seven windows): FSR Ultra
 /// Quality 48.3 fps, 1 % low 31.6 against Quality's 49.8 / 33.2 and Native's 41.3 / 26.3, with a
 /// light sharpening; frame generation lowered the 1 % lows (19 against 33) and stays off.
-/// Textures one level down only on a card with little memory; Reflex on NVIDIA, Anti-Lag 2 off on
-/// AMD ([`ANTI_LAG_2`]).
+/// Textures one or two levels down only on cards with limited memory; Reflex on NVIDIA,
+/// Anti-Lag 2 off on AMD ([`ANTI_LAG_2`]).
 pub fn best(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
-    let vram = vram_gib(hw);
-    let nvidia = vendor(hw) == VENDOR_NVIDIA;
-    let amd = vendor(hw) == VENDOR_AMD;
+    let vram = usable_vram_gib(hw);
+    let v = vendor(hw);
+    let nvidia = v == VENDOR_NVIDIA && nvidia_supports_dlss(hw);
+    let amd = v == VENDOR_AMD;
+    let intel = v == VENDOR_INTEL;
+    let upscaler = if nvidia {
+        "dlss"
+    } else if intel {
+        "xess"
+    } else {
+        "fsr"
+    };
+    let frame_gen = if nvidia {
+        "dlss"
+    } else if intel {
+        "xefg"
+    } else {
+        "fsr"
+    };
     let mut out = vec![
-        ("upscaler", if nvidia { "dlss" } else { "fsr" }),
+        ("upscaler", upscaler),
         ("upscaler_mode", "ultra quality"),
         ("upscaler_sharpening", "0.3"),
         ("frame_generation", "off"),
-        ("texture_detail", if vram > 0.0 && vram <= 6.5 { "1 level down" } else { "full" }),
+        ("frame_generator", frame_gen),
+        ("texture_detail", texture_detail_for_vram(vram)),
     ];
-    if nvidia {
+    if v == VENDOR_NVIDIA {
+        out.push(("ray_reconstruction", "off"));
         out.push(("reflex", "on"));
     }
     if amd {
@@ -946,6 +1088,81 @@ mod tests {
                 assert_eq!(get(&t, "reflex").is_some(), v == VENDOR_NVIDIA);
                 assert_eq!(get(&t, "ray_reconstruction").is_some(), v == VENDOR_NVIDIA);
                 assert_eq!(get(&t, "antilag2").is_some(), v == VENDOR_AMD);
+            }
+        }
+    }
+
+    #[test]
+    fn vendor_seed_settings_cover_all_three_vendors_and_dll_states() {
+        let mut nv = card("NVIDIA GeForce RTX 4080", VENDOR_NVIDIA, 0x2704, 15.9);
+        nv.monitor = Some(crate::hw::MonitorInfo {
+            width: 3440,
+            height: 1440,
+            refresh_hz: 144,
+        });
+        let s_dlss = vendor_seed_settings(&nv, &all_dlls(), false);
+        assert!(s_dlss.contains(&("resolution", "3440x1440")));
+        assert!(s_dlss.contains(&("upscaler", "dlss")));
+        assert!(s_dlss.contains(&("upscaler_mode", "balanced")));
+        assert!(s_dlss.contains(&("frame_generation", "off")));
+        assert!(s_dlss.contains(&("frame_generator", "dlss")));
+        assert!(s_dlss.contains(&("ray_reconstruction", "off")));
+        assert!(s_dlss.contains(&("reflex", "on")));
+        assert!(s_dlss.contains(&("antilag2", "off")));
+        assert!(s_dlss.contains(&("texture_detail", "full")));
+        assert!(s_dlss.contains(&("global_illumination_quality", "default")));
+
+        // NVIDIA before DLSS is installed falls back to FSR cleanly.
+        let s_no_dlss = vendor_seed_settings(&nv, &fsr_only(), false);
+        assert!(s_no_dlss.contains(&("upscaler", "fsr")));
+        assert!(s_no_dlss.contains(&("frame_generator", "fsr")));
+        assert!(s_no_dlss.contains(&("reflex", "on")));
+
+        // AMD RDNA 4 at 2560x1440.
+        let amd = owner_pc();
+        let s_amd = vendor_seed_settings(&amd, &fsr_only(), false);
+        assert!(s_amd.contains(&("resolution", "2560x1440")));
+        assert!(s_amd.contains(&("upscaler", "fsr")));
+        assert!(s_amd.contains(&("upscaler_mode", "quality")));
+        assert!(s_amd.contains(&("frame_generation", "off")));
+        assert!(s_amd.contains(&("frame_generator", "fsr")));
+        assert!(s_amd.contains(&("ray_reconstruction", "off")));
+        assert!(s_amd.contains(&("antilag2", "off")));
+        assert!(s_amd.contains(&("reflex", "off")));
+        assert!(s_amd.contains(&("texture_detail", "full")));
+
+        // Intel Arc with XeSS + XeFG, and < 12 GiB 8 GB card on a 1440p monitor capped to 1080p + Series S GI medium.
+        let mut arc8 = card("Intel(R) Arc(TM) A750 Graphics", VENDOR_INTEL, 0x56A1, 7.9);
+        arc8.monitor = Some(crate::hw::MonitorInfo {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 144,
+        });
+        let mut xess_all = all_dlls();
+        xess_all.xess_fg = true;
+        let s_arc = vendor_seed_settings(&arc8, &xess_all, true);
+        assert!(s_arc.contains(&("resolution", "1920x1080")));
+        assert!(s_arc.contains(&("upscaler", "xess")));
+        assert!(s_arc.contains(&("upscaler_mode", "balanced")));
+        assert!(s_arc.contains(&("frame_generator", "xefg")));
+        assert!(s_arc.contains(&("reflex", "off")));
+        assert!(s_arc.contains(&("antilag2", "off")));
+        assert!(s_arc.contains(&("texture_detail", "1 level down")));
+        assert!(s_arc.contains(&("global_illumination_quality", "medium")));
+
+        // < 5 GiB card gets "2 levels down".
+        let small4 = card("NVIDIA GeForce GTX 1650", VENDOR_NVIDIA, 0x1F82, 3.9);
+        let s_4gb = vendor_seed_settings(&small4, &fsr_only(), true);
+        assert!(s_4gb.contains(&("upscaler", "fsr")));
+        assert!(s_4gb.contains(&("texture_detail", "2 levels down")));
+
+        for s_list in [&s_dlss, &s_no_dlss, &s_amd, &s_arc, &s_4gb] {
+            for (k, v) in s_list {
+                let def = crate::gamesettings::SETTINGS
+                    .iter()
+                    .find(|s| s.key == *k)
+                    .unwrap_or_else(|| panic!("unknown setting {k}"));
+                assert!(crate::gamesettings::parse_value(def, v).is_some(), "{k} = {v}");
             }
         }
     }

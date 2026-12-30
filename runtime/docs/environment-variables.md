@@ -1,5 +1,7 @@
 # CLI Commands & Environment Variables Reference
 
+> **Note (`REVIVE_*` switches & isolated `%LOCALAPPDATA%\ReVIve` folders):** All runtime and build switches are named `REVIVE_*`, with automatic fallback from legacy `VICTORYX_*` environment variables so existing scripts, launch wrappers, and benchmark harnesses continue to work unchanged (`REVIVE_*` wins when both are set). Default user paths are isolated under `%LOCALAPPDATA%\ReVIve\cache` (`REVIVE_CACHE_DIR`) and `%LOCALAPPDATA%\ReVIve\data` (`REVIVE_DATA_DIR`), migrating earlier `VictoryX` saves and `revive-cache` automatically without sharing cache or `settings.ini` with other forks.
+
 ---
 
 ## 1. CLI Subcommands (`revive-runtime.exe`)
@@ -160,8 +162,8 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `REVIVE_GAME_DIR` | `<folder>` | unset | The user's dump of the title. An empty value is as unset. |
-| `REVIVE_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\VictoryX\cache`) | Root for all derived data (translated shaders, pipeline cache, images). An empty value is as unset; the launchers set it next to `revive-runtime.exe`. |
-| `REVIVE_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\VictoryX\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it next to `revive-runtime.exe`. |
+| `REVIVE_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\ReVIve\cache`) | Root for all derived data (translated shaders, pipeline cache, images). An empty value is as unset; the launchers set it to `%LOCALAPPDATA%\ReVIve\cache` by default (migrating an earlier `VictoryX\game\revive-cache` automatically). |
+| `REVIVE_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\ReVIve\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it to `%LOCALAPPDATA%\ReVIve\data` by default (migrating earlier saves automatically). |
 | `REVIVE_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
 | `REVIVE_ALLOW_NO_RT` | any switch word | off | On a GPU with no DirectX ray tracing (DXR tier 0.0), ReVIve stops when it makes its GPU device, with `host device: unsupported GPU` (exit code 78). On starts the title anyway with host ray tracing off; expect stalls or a crash in 3D scenes. Tier 1.0 GPUs run without it, with a warning (host ray tracing needs 1.1). |
 | `REVIVE_PHYSICAL_SEC_RESERVE` | `0`, `1` | `0` | Experimental on native Windows. Reserve regular physical sections of 1 GiB or more and commit as they are mapped. Can lower initial system commit at the cost of more mapping work and possible late commit failure. Leaves the alias pool and Windows page file settings alone. |
@@ -332,7 +334,7 @@ The metrics are the layer's own counts, nothing is added to a frame's work: the 
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `REVIVE_BENCH` | `<path.toml>`, `builtin:smoke`, `builtin:cruise` | unset (off) | Runs the automated benchmark harness ([benchmark-harness.md](benchmark-harness.md)): waits for the world, locks time and weather, teleports to each `[[spot]]`, measures it idle and gliding, logs `BENCH_*` lines to stderr, then ends the process. Unset, nothing of it runs and the title is not patched for it. |
-| `REVIVE_BENCH_COORDS` | `1` | unset (off) | Logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on Ctrl+F11. |
+| `REVIVE_BENCH_COORDS` | `1` | unset (off) | Logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\ReVIve\bench_bookmarks.toml` on Ctrl+F11. |
 | `REVIVE_BENCH_CSV` | `<file.csv>` or folder | unset (off) | Records frame intervals and counters during a benchmark. A completed recording also writes `<stem>-waits.csv` with wait samples. A fatal GPU failure can leave a separate `<stem>.<pid>.partial.csv` for diagnosis. See [incomplete recordings](../../docs/BENCHMARKING.md#recognizing-incomplete-recordings). |
 | `REVIVE_WATER_DISTURBER_ORDER` | `0`, `1`, `probe` | `1` in the graphics test build | Orders foam and ripple submissions with the frame rotation. Requires the exact build 1.0.2.1 image and matching code at every checked site. `0` skips installation. `probe` logs ordering counters while leaving the original submissions in place. |
 | `REVIVE_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below ray-tracing tier 1.1 (structures not built, ray-query dispatches dropped). For measurements with and without it. |

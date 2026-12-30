@@ -1,4 +1,4 @@
-//! What the launcher remembers between starts (`%LOCALAPPDATA%\VictoryX\state.json`)
+//! What the launcher remembers between starts (`%LOCALAPPDATA%\ReVIve\state.json`)
 //! and where it writes its logs.
 
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ pub fn state_path() -> PathBuf {
 
 impl State {
     pub fn load() -> Self {
+        let _ = crate::settings::ensure_legacy_migrated();
         std::fs::read_to_string(state_path())
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())

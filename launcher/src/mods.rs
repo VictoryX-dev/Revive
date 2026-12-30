@@ -1,5 +1,5 @@
 //! The native mods the runtime loads at its start (`runtime/apps/victory/src/mods.rs`): every
-//! `.dll` and `.asi` file in `<package>\..\mods`, `<package>\mods` and `%LOCALAPPDATA%\VictoryX\mods`,
+//! `.dll` and `.asi` file in `<package>\..\mods`, `<package>\mods` and `%LOCALAPPDATA%\ReVIve\mods`,
 //! the first of a name winning. Turning one off renames it to `<name>.off` (the runtime loads only
 //! those two extensions); turning it on renames it back. Mods added here go into the last folder,
 //! which belongs to the user and is kept through updates.
@@ -19,7 +19,7 @@ pub struct ModFile {
     pub size: u64,
 }
 
-/// The user's own mods folder, kept through updates: `%LOCALAPPDATA%\VictoryX\mods`.
+/// The user's own mods folder, kept through updates: `%LOCALAPPDATA%\ReVIve\mods`.
 pub fn user_folder() -> PathBuf {
     crate::settings::app_dir().join("mods")
 }

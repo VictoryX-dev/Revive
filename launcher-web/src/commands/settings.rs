@@ -606,7 +606,11 @@ fn native_provider_ready(c: &Core) -> bool {
     let up = c.game_page.value("upscaler");
     let env = &c.d.plan.env;
     let facts = &c.d.facts;
-    let path = |key| env.get(key).map(std::path::Path::new);
+    let path = |key: &str| {
+        env.get(key)
+            .or_else(|| key.strip_prefix("REVIVE_").and_then(|r| env.get(&format!("VICTORYX_{r}"))))
+            .map(std::path::Path::new)
+    };
     if !c.game_page.offered("upscaler", &up) {
         return false;
     }
@@ -673,7 +677,10 @@ fn tune(c: &Core) -> Tune {
             c.user
                 .extra_env
                 .keys()
-                .any(|k| k.eq_ignore_ascii_case("REVIVE_FRAME_RATE"))
+                .any(|k| {
+                    k.eq_ignore_ascii_case("REVIVE_FRAME_RATE")
+                        || k.eq_ignore_ascii_case("VICTORYX_FRAME_RATE")
+                })
                 .then(|| Own::FrameRate.title().to_owned()),
         )
         .collect();
@@ -783,6 +790,9 @@ pub(crate) fn apply_tune(c: &mut Core) -> Result<(), String> {
 
 pub fn view(c: &mut Core) -> Value {
     c.poll_sdk_install();
+    if !c.running() && !c.copying() && !c.preparing() && !c.game_page.dirty() {
+        c.reconcile_game_settings();
+    }
     let data = c.data_dir();
     c.game_page.refresh(&data);
     let rec_p = c.recommended_profile();

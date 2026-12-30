@@ -190,8 +190,11 @@ pub fn suggested_install_folders() -> Vec<PathBuf> {
     found
 }
 
-/// What marks a folder of ReVIve, of VictoryX or of ReVIctory (their runtime and
-/// launcher, their settings file): their saves are never offered.
+/// Executable markers of ReVIve's own package folder (never an import source).
+const REVIVE_OWN_MARKERS: [&str; 2] = ["revive.exe", "revive-runtime.exe"];
+
+/// What marks a folder of ReVIve, VictoryX, ReVIctory, or another fork whose pipeline
+/// cache format/driver blobs must never be imported into ReVIve.
 const NOT_AN_INSTALL: [&str; 7] = [
     "revive.exe",
     "revive-runtime.exe",
@@ -202,36 +205,54 @@ const NOT_AN_INSTALL: [&str; 7] = [
     "Play-VIctory.cmd",
 ];
 
-/// The root of an earlier install for a folder the user picked: the folder
-/// itself, or its `INSTALL_FOLDER` folder (the zip's layout). Err: why it is not one.
+fn has_marker(dir: &Path, markers: &[&str]) -> bool {
+    markers.iter().any(|n| dir.join(n).exists())
+}
+
+/// Whether `install` belongs to another fork (such as `%LOCALAPPDATA%\VictoryX\game` or a folder
+/// carrying another fork's launcher/runtime files) whose pipeline `cache` must never be imported.
+pub fn is_foreign_cache_source(install: &Path) -> bool {
+    is_foreign_cache_source_in(install, &crate::settings::local_appdata())
+}
+
+pub fn is_foreign_cache_source_in(install: &Path, local: &Path) -> bool {
+    let vx = local.join("VictoryX");
+    let old_victory = local.join("victory");
+    let rv = local.join("ReVIve");
+    is_under(install, &vx)
+        || is_under(install, &old_victory)
+        || is_under(install, &rv)
+        || has_marker(install, &NOT_AN_INSTALL)
+        || has_marker(&install.join("bin"), &NOT_AN_INSTALL)
+        || (install.file_name().is_some_and(|n| n.eq_ignore_ascii_case("game"))
+            && install.parent().is_some_and(|p| has_marker(p, &NOT_AN_INSTALL)))
+}
+
+/// The root of an earlier install (or another fork's data folder for save import) for a folder
+/// the user picked. Err: why it is not one, or why it is ReVIve's own folder.
 pub fn install_root(picked: &Path) -> Result<PathBuf, String> {
     install_root_in(picked, &crate::settings::local_appdata())
 }
 
-/// [`install_root`] with `%LOCALAPPDATA%` given. Being under the launcher's folder does not alone
-/// make a folder ReVIve's: an earlier install unpacked there is told by its own exe. The
-/// runtime's folders (`VictoryX\game`) are always refused.
-fn install_root_in(picked: &Path, local: &Path) -> Result<PathBuf, String> {
-    let app = local.join("VictoryX");
-    let (game, old) = (app.join("game"), local.join("victory"));
-    for root in [picked.join(INSTALL_FOLDER), picked.to_path_buf()] {
+/// [`install_root`] with `%LOCALAPPDATA%` given. Refuses `%LOCALAPPDATA%\ReVIve` (ReVIve's own
+/// folder) and ReVIve package folders, while allowing `%LOCALAPPDATA%\VictoryX\game` or other
+/// forks' folders that hold `data\7952987A` so users can import their saves.
+pub fn install_root_in(picked: &Path, local: &Path) -> Result<PathBuf, String> {
+    let revive_app = local.join("ReVIve");
+    for root in [picked.join(INSTALL_FOLDER), picked.to_path_buf(), picked.join("game")] {
         if !root.is_dir() {
             continue;
         }
-        let marked = |d: &Path| NOT_AN_INSTALL.iter().any(|n| d.join(n).exists());
-        if marked(&root) || marked(&root.join("bin")) {
+        if is_under(&root, &revive_app)
+            || has_marker(&root, &REVIVE_OWN_MARKERS)
+            || has_marker(&root.join("bin"), &REVIVE_OWN_MARKERS)
+        {
             return Err(format!(
-                "{} is a ReVIve, VictoryX or ReVIctory folder: saves and settings are taken only from the earlier install",
+                "{} is ReVIve's own folder: pick the earlier install or other folder with data\\{TITLE_ID}",
                 root.display()
             ));
         }
         let has_exe = root.join("bin").join(INSTALL_EXE).is_file();
-        if is_under(&root, &game) || (!has_exe && (is_under(&root, &app) || is_under(&root, &old))) {
-            return Err(format!(
-                "{} is a folder of ReVIve's own: pick the folder of the earlier install (the one with bin\\{INSTALL_EXE})",
-                root.display()
-            ));
-        }
         if has_exe || title_dir(&root.join("data")).is_dir() {
             return Ok(root);
         }
@@ -261,7 +282,7 @@ fn comparable(p: &Path) -> PathBuf {
 }
 
 /// Whether `p` is `dir` or below it, however either is written.
-fn is_under(p: &Path, dir: &Path) -> bool {
+pub(crate) fn is_under(p: &Path, dir: &Path) -> bool {
     comparable(p).starts_with(comparable(dir))
 }
 
@@ -410,7 +431,24 @@ fn copy_items(
     wake: &crate::process::Wake,
 ) -> Result<String, String> {
     refuse_shared(items)?;
-    copy_files(&files_of(items), p, cancel, wake)
+    let summary = copy_files(&files_of(items), p, cancel, wake)?;
+    let mut sanitized_dirs = std::collections::BTreeSet::new();
+    for item in items {
+        if item
+            .to
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("settings.ini"))
+            && let Some(title) = item.to.parent()
+            && title
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(TITLE_ID))
+            && let Some(data_dir) = title.parent()
+            && sanitized_dirs.insert(data_dir.to_path_buf())
+        {
+            let _ = crate::gamesettings::sanitize_settings_file(data_dir);
+        }
+    }
+    Ok(summary)
 }
 
 /// Copy a fixed list. A recording import must never walk a directory or skip a missing file.
@@ -465,7 +503,19 @@ pub(crate) fn copy_files(
 }
 
 /// The copy of an earlier install's cache into the runtime's (`REVIVE_CACHE_DIR`).
+/// Refuses `%LOCALAPPDATA%\VictoryX\game` and any folder marked with another fork's executable
+/// so foreign PSO caches are never imported.
 pub fn cache_import(install: &Path, cache: &Path) -> Result<Vec<CopyItem>, String> {
+    cache_import_in(install, cache, &crate::settings::local_appdata())
+}
+
+pub fn cache_import_in(install: &Path, cache: &Path, local: &Path) -> Result<Vec<CopyItem>, String> {
+    if is_foreign_cache_source_in(install, local) {
+        return Err(format!(
+            "{} belongs to another fork (or ReVIve itself): foreign pipeline caches cannot be imported",
+            install.display()
+        ));
+    }
     let from = install.join("cache");
     if !from.is_dir() {
         return Err(format!("{} has no cache folder", install.display()));
@@ -478,16 +528,30 @@ pub fn cache_import(install: &Path, cache: &Path) -> Result<Vec<CopyItem>, Strin
     Ok(items)
 }
 
-/// What the first run takes from an earlier install: the game's saves, storage,
-/// settings and the menu's file into the data folder, `controls.ini` beside the
-/// runtime exe (where the runtime keeps it in this package), and with
-/// `cache` its cache. Nothing of ReVIve's, VictoryX's or ReVIctory's: [`install_root`] refuses their folders.
+/// What an import takes from an earlier install or another fork's data folder: the game's
+/// `saves`, `storage`, `settings.ini` (sanitized immediately after copy) and `menu_style.ini`
+/// into the data folder, `controls.ini` beside the runtime exe, and (only for compatible earlier
+/// installs, never foreign forks or `VictoryX\game`) its `cache`.
 pub fn saves_import(
     install: &Path,
     data: &Path,
     runtime_dir: Option<&Path>,
     cache: Option<&Path>,
 ) -> Result<Vec<CopyItem>, String> {
+    saves_import_in(install, data, runtime_dir, cache, &crate::settings::local_appdata())
+}
+
+pub fn saves_import_in(
+    install: &Path,
+    data: &Path,
+    runtime_dir: Option<&Path>,
+    cache: Option<&Path>,
+    local: &Path,
+) -> Result<Vec<CopyItem>, String> {
+    let revive_app = local.join("ReVIve");
+    if is_under(install, &revive_app) {
+        return Err(format!("{} is ReVIve's own folder", install.display()));
+    }
     let from = title_dir(&install.join("data"));
     if !from.is_dir() {
         return Err(format!(
@@ -509,8 +573,10 @@ pub fn saves_import(
             to: r.join("controls.ini"),
         });
     }
-    if let Some(c) = cache {
-        items.extend(cache_import(install, c)?);
+    if let Some(c) = cache
+        && !is_foreign_cache_source_in(install, local)
+    {
+        items.extend(cache_import_in(install, c, local)?);
     }
     // Only what is there.
     items.retain(|i| i.from.exists());
@@ -611,60 +677,75 @@ mod tests {
     }
 
     #[test]
-    fn install_root_takes_the_zips_layout_and_refuses_victoryx() {
+    fn install_root_allows_earlier_and_foreign_save_folders_while_refusing_revive_and_foreign_caches() {
         let d = temp("root");
+        let local = d.join("LocalAppData");
+        std::fs::create_dir_all(&local).unwrap();
+
         let pkg = d.join(format!("{INSTALL_PREFIX}v1.1.4-windows-amd-FULL"));
         std::fs::create_dir_all(pkg.join(INSTALL_FOLDER).join("bin")).unwrap();
         std::fs::write(pkg.join(INSTALL_FOLDER).join("bin").join(INSTALL_EXE), b"x").unwrap();
-        assert_eq!(install_root(&pkg), Ok(pkg.join(INSTALL_FOLDER)));
-        assert_eq!(install_root(&pkg.join(INSTALL_FOLDER)), Ok(pkg.join(INSTALL_FOLDER)));
-        // A VictoryX package beside it.
-        let vx = d.join("VictoryX");
-        std::fs::create_dir_all(title_dir(&vx.join("data"))).unwrap();
+        assert_eq!(install_root_in(&pkg, &local), Ok(pkg.join(INSTALL_FOLDER)));
+        assert_eq!(
+            install_root_in(&pkg.join(INSTALL_FOLDER), &local),
+            Ok(pkg.join(INSTALL_FOLDER))
+        );
+
+        // Another fork's package folder with data\7952987A: allowed for save import, refused for cache import!
+        let vx = d.join("VictoryX-pkg");
+        std::fs::create_dir_all(title_dir(&vx.join("data")).join("saves")).unwrap();
+        std::fs::write(title_dir(&vx.join("data")).join("saves").join("slot0"), b"s").unwrap();
+        std::fs::create_dir_all(vx.join("cache").join("pipelines")).unwrap();
         std::fs::write(vx.join("victoryx.exe"), b"x").unwrap();
-        assert!(install_root(&vx).unwrap_err().contains("ReVIve, VictoryX or ReVIctory"));
-        // A ReVIve package.
-        let rv = d.join("ReVIve");
-        std::fs::create_dir_all(title_dir(&rv.join("data"))).unwrap();
-        std::fs::write(rv.join("revive.exe"), b"x").unwrap();
-        assert!(install_root(&rv).is_err());
-        assert!(install_root(&d).is_err());
+        assert_eq!(install_root_in(&vx, &local), Ok(vx.clone()));
+        assert!(cache_import_in(&vx, &d.join("dst-cache"), &local).is_err());
+
+        // %LOCALAPPDATA%\VictoryX\game: allowed for save import, refused for cache import!
+        let vx_game = local.join("VictoryX").join("game");
+        std::fs::create_dir_all(title_dir(&vx_game.join("data")).join("saves")).unwrap();
+        std::fs::write(title_dir(&vx_game.join("data")).join("saves").join("slot0"), b"s").unwrap();
+        std::fs::create_dir_all(vx_game.join("cache").join("pipelines")).unwrap();
+        assert_eq!(install_root_in(&vx_game, &local), Ok(vx_game.clone()));
+        assert_eq!(install_root_in(&local.join("VictoryX"), &local), Ok(vx_game.clone()));
+        assert!(cache_import_in(&vx_game, &d.join("dst-cache"), &local).is_err());
+        // saves_import on VictoryX\game skips foreign cache even if cache parameter is Some!
+        let save_items = saves_import_in(&vx_game, &d.join("dst-data"), None, Some(&d.join("dst-cache")), &local).unwrap();
+        assert_eq!(save_items.len(), 1);
+        assert!(save_items[0].from.ends_with("saves"));
+
+        // ReVIve's own package and %LOCALAPPDATA%\ReVIve are refused!
+        let rv_pkg = d.join("ReVIve-pkg");
+        std::fs::create_dir_all(title_dir(&rv_pkg.join("data"))).unwrap();
+        std::fs::write(rv_pkg.join("revive.exe"), b"x").unwrap();
+        assert!(
+            install_root_in(&rv_pkg, &local)
+                .unwrap_err()
+                .contains("is ReVIve's own folder")
+        );
+        assert!(install_root_in(&d, &local).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn a_separate_install_under_the_launchers_folder_is_taken() {
+    fn revive_own_localappdata_folders_are_always_refused() {
         let local = temp("nested");
-        let app = local.join("VictoryX");
-        let install = |root: PathBuf| {
-            std::fs::create_dir_all(root.join("bin")).unwrap();
-            std::fs::create_dir_all(title_dir(&root.join("data"))).unwrap();
-            std::fs::write(root.join("bin").join(INSTALL_EXE), b"x").unwrap();
-            root
-        };
-        let earlier = install(app.join("earlier"));
-        assert_eq!(install_root_in(&earlier, &local), Ok(earlier.clone()));
-        // The runtime's own data, however it is written, and the launcher's other folders.
-        let game = app.join("game");
-        std::fs::create_dir_all(title_dir(&game.join("data"))).unwrap();
+        let app = local.join("ReVIve");
+        std::fs::create_dir_all(title_dir(&app.join("data"))).unwrap();
+        std::fs::create_dir_all(app.join("cache")).unwrap();
         std::fs::create_dir_all(app.join("logs")).unwrap();
-        let mut own = vec![game.clone(), game.join("data"), app.clone(), app.join("logs")];
-        own.push(earlier.join("..").join("game"));
+        let mut own = vec![app.clone(), app.join("data"), app.join("cache"), app.join("logs")];
         #[cfg(windows)]
-        own.push(PathBuf::from(game.to_string_lossy().to_uppercase()));
+        own.push(PathBuf::from(app.join("data").to_string_lossy().to_uppercase()));
         for p in own {
             let e = install_root_in(&p, &local).unwrap_err();
-            assert!(e.contains("ReVIve's own"), "{}: {e}", p.display());
+            assert!(e.contains("is ReVIve's own folder"), "{}: {e}", p.display());
         }
-        // Even with an install's exe in it.
-        install(game.clone());
-        assert!(install_root_in(&game, &local).is_err());
-        // A name that only begins the same is another folder.
-        let beside = install(local.join("VictoryX-old"));
-        assert_eq!(install_root_in(&beside, &local), Ok(beside.clone()));
-        // A ReVIve package under it stays refused.
-        std::fs::write(earlier.join("revive.exe"), b"x").unwrap();
-        assert!(install_root_in(&earlier, &local).is_err());
+        // A folder whose name only starts with ReVIve-old is a separate folder and allowed.
+        let beside = local.join("ReVIve-old");
+        std::fs::create_dir_all(beside.join("bin")).unwrap();
+        std::fs::create_dir_all(title_dir(&beside.join("data"))).unwrap();
+        std::fs::write(beside.join("bin").join(INSTALL_EXE), b"x").unwrap();
+        assert_eq!(install_root_in(&beside, &local), Ok(beside));
         let _ = std::fs::remove_dir_all(&local);
     }
 
@@ -767,6 +848,40 @@ mod tests {
         assert!(saves_import(&d, &data, None, None).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn copy_job_sanitizes_copied_foreign_settings_ini_immediately() {
+        let d = temp("copy-sanitize");
+        let foreign = d.join("ForeignFork");
+        let t = title_dir(&foreign.join("data"));
+        std::fs::create_dir_all(t.join("saves")).unwrap();
+        std::fs::write(t.join("saves").join("slot0"), b"save-data").unwrap();
+        std::fs::write(
+            t.join("settings.ini"),
+            b"[picture]\nresolution = 2560x1440\nforeign_key_a = 1\n[untested]\nwater_quality = ultra\n",
+        )
+        .unwrap();
+        let dst_data = d.join("ReVIveData");
+        let items = saves_import_in(&foreign, &dst_data, None, None, &d.join("Local")).unwrap();
+        let job = CopyJob::start("saves and settings", items, crate::process::no_wake());
+        let started = std::time::Instant::now();
+        while !job.finished() {
+            assert!(started.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(job.progress().done, Some(Ok(_))));
+        let ini = crate::gamesettings::Ini::load(&crate::gamesettings::settings_path(&dst_data));
+        assert!(crate::gamesettings::has_revive_stamp(&ini));
+        assert_eq!(ini.get("resolution"), Some("2560x1440"));
+        assert_eq!(ini.get("foreign_key_a"), None);
+        assert_eq!(ini.get("water_quality"), Some("default"));
+        assert!(title_dir(&dst_data).join("settings.before-revive.bak").is_file());
+        assert_eq!(
+            std::fs::read(title_dir(&dst_data).join("saves").join("slot0")).unwrap(),
+            b"save-data"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn saves_are_seen() {
         let d = temp("saves");

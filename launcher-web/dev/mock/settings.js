@@ -58,7 +58,7 @@ const cats = [
 cats.forEach((c) => { c.changes = [...c.main, ...c.more].filter((x) => x.marks.changed).length; });
 
 const hud = {
-  path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data\\7952987A\\menu_style.ini',
+  path: 'C:\\Users\\u\\AppData\\Local\\ReVIve\\data\\7952987A\\menu_style.ini',
   custom: false,
   preview: { x: 15, y: 15, w: 272, h: 230, accent: '#ff1a27', opacity: 0.9, bar: false, anchor: 'top-left', header: true, accent_bar: true, widgets: ['FPS', 'Frame time', '1% low', 'Graph', 'VRAM'] },
   rows: [

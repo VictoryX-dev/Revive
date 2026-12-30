@@ -17,7 +17,7 @@ pub(super) struct Entry<'a> {
 }
 
 /// A line's key and value, if it is a `key = value` line.
-fn entry(line: &str) -> Option<(&str, &str)> {
+pub(super) fn entry(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
     if t.is_empty() || t.starts_with([';', '#', '[']) {
         return None;
@@ -29,7 +29,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 
 /// A `key = value` line's inline comment, from its `;` or `#` on (what
 /// [`entry`] leaves out of the value), trailing spaces left out.
-fn inline_comment(line: &str) -> Option<&str> {
+pub(super) fn inline_comment(line: &str) -> Option<&str> {
     let (_, value) = line.split_once('=')?;
     let at = value.find([';', '#'])?;
     Some(value[at..].trim_end())
@@ -187,7 +187,9 @@ fn localize_start_reason(why: &str) -> &str {
 /// default, which leaves the title's own values.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
-        "; The compatibility layer's settings for this title: the title's graphics settings, which the
+        "; Project ReVIve settings (schema = 1)
+;
+; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
@@ -232,7 +234,11 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. REVIVE_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Host GPU vendor recorded when Project ReVIve validated this file.\n\
+         ; Values: default, nvidia, amd, intel, other.\n\
+         revive_vendor = default\n",
     );
     out
 }

@@ -17,10 +17,10 @@ const st = {
   log_level: null,
   paths: { game_exe: null, runtime_exe: null, fidelityfx_dir: null, dlss_dir: null, game_data_dir: null, game_cache_dir: 'D:\\ReVIve\\cache' },
   backups: [
-    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261213T101500Z-launch', ago: '25 min ago', why: 'Before a start', size: '3.1 MB', files: 12 },
-    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261212T201000Z-launch', ago: 'yesterday', why: 'Before a start', size: '3.1 MB', files: 12 },
-    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261211T190000Z-manual', ago: '2 days ago', why: 'Backed up by you', size: '3.0 MB', files: 12 },
-    { path: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-20261210T190000Z-restore', ago: '3 days ago', why: 'Before a restore', size: '2.9 MB', files: 11 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\ReVIve\\backups\\saves-20261213T101500Z-launch', ago: '25 min ago', why: 'Before a start', size: '3.1 MB', files: 12 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\ReVIve\\backups\\saves-20261212T201000Z-launch', ago: 'yesterday', why: 'Before a start', size: '3.1 MB', files: 12 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\ReVIve\\backups\\saves-20261211T190000Z-manual', ago: '2 days ago', why: 'Backed up by you', size: '3.0 MB', files: 12 },
+    { path: 'C:\\Users\\u\\AppData\\Local\\ReVIve\\backups\\saves-20261210T190000Z-restore', ago: '3 days ago', why: 'Before a restore', size: '2.9 MB', files: 11 },
   ],
 };
 
@@ -30,7 +30,7 @@ const RUNS = [
   { file: 'run-20261211T190000Z.log', ago: '2 days ago', end: 'stopped', end_label: 'Stopped', duration: '14 min' },
   { file: 'run-20261209T180000Z.log', ago: '4 days ago', end: 'unknown', end_label: 'End not recorded', duration: '' },
   { file: 'run-20261208T180000Z.log', ago: '5 days ago', end: 'clean', end_label: 'Clean exit', duration: '3 h 40 min' },
-].map((r) => ({ ...r, path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\logs\\${r.file}` }));
+].map((r) => ({ ...r, path: `C:\\Users\\u\\AppData\\Local\\ReVIve\\logs\\${r.file}` }));
 
 function makeLog(n, crash) {
   const out = ['> revive-runtime.exe run "D:\\Games\\MyGame\\game.exe" --execute --console series-x -- -skipToIIS', 'REVIVE_CACHE_DIR=D:\\ReVIve\\cache', 'REVIVE_WARM_FROM_BLOBS=1'];
@@ -68,24 +68,37 @@ function extraView() {
 
 function advanced() {
   const p = st.paths;
-  const legacySharedCache = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache';
-  const autoCache = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\revive-cache';
+  const legacySharedCaches = [
+    'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache',
+    'C:\\Users\\u\\AppData\\Local\\VictoryX\\cache',
+  ];
+  const legacySharedDatas = [
+    'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data',
+    'C:\\Users\\u\\AppData\\Local\\VictoryX\\data',
+  ];
+  const autoCache = 'C:\\Users\\u\\AppData\\Local\\ReVIve\\cache';
+  const autoData = 'C:\\Users\\u\\AppData\\Local\\ReVIve\\data';
   const effectiveCache = p.game_cache_dir || autoCache;
-  const cacheCheck = effectiveCache === legacySharedCache
+  const effectiveData = p.game_data_dir || autoData;
+  const norm = (s) => (s || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  const cacheCheck = legacySharedCaches.some((x) => norm(effectiveCache) === norm(x))
     ? { kind: 'warn', text: "shared with other forks — click auto to isolate ReVIve's cache" }
+    : { kind: 'ok', text: 'folder exists' };
+  const dataCheck = legacySharedDatas.some((x) => norm(effectiveData) === norm(x))
+    ? { kind: 'warn', text: "Shared legacy VictoryX data folder — other forks can overwrite settings.ini here. Clear to use ReVIve's isolated data folder." }
     : { kind: 'ok', text: 'folder exists' };
   const paths = [
     { id: 'game_exe', label: 'Game exe (your own dump)', value: p.game_exe, auto: 'D:\\Games\\MyGame\\game.exe', folder: false, check: { kind: 'ok', text: 'game.exe found' } },
     { id: 'runtime_exe', label: 'Runtime revive-runtime.exe', value: p.runtime_exe, auto: 'C:\\ReVIve\\revive-runtime.exe', folder: false, check: { kind: 'ok', text: 'revive-runtime 0.1.0 (2026.12.09-r9)' }, found: ['C:\\ReVIve\\revive-runtime.exe', 'D:\\old\\ReVIve\\revive-runtime.exe'], hash: 'blake3 4f1c09ab72de55c1' },
     { id: 'fidelityfx_dir', label: 'FidelityFX folder (REVIVE_FSR_PATH)', value: p.fidelityfx_dir, auto: 'C:\\ReVIve\\fidelityfx', folder: true, check: { kind: 'warn', text: 'FSR 3.1 found; FSR 4 needs an RDNA 4 card' } },
     { id: 'dlss_dir', label: 'DLSS folder (REVIVE_DLSS_PATH)', value: p.dlss_dir, auto: null, folder: true, check: { kind: 'bad', text: 'no nvngx_dlss.dll found' }, note: 'NVIDIA\'s nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA\'s.' },
-    { id: 'game_data_dir', label: 'Data folder: saves and settings (REVIVE_DATA_DIR)', value: p.game_data_dir, auto: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', folder: true, check: { kind: 'ok', text: 'folder exists' } },
-    { id: 'game_cache_dir', label: 'Cache folder (REVIVE_CACHE_DIR)', value: p.game_cache_dir, auto: autoCache, folder: true, check: cacheCheck, note: 'Isolated to %LOCALAPPDATA%\\VictoryX\\game\\revive-cache by default so other forks never contaminate ReVIve\'s pipeline or shader caches, while saves remain shared in VictoryX\\game\\data.' },
+    { id: 'game_data_dir', label: 'Data folder: saves and settings (REVIVE_DATA_DIR)', value: p.game_data_dir, auto: autoData, folder: true, check: dataCheck, note: 'Isolated to %LOCALAPPDATA%\\ReVIve\\data by default so other forks cannot overwrite settings.ini or saves.' },
+    { id: 'game_cache_dir', label: 'Cache folder (REVIVE_CACHE_DIR)', value: p.game_cache_dir, auto: autoCache, folder: true, check: cacheCheck, note: 'Isolated to %LOCALAPPDATA%\\ReVIve\\cache by default so other forks never contaminate ReVIve\'s pipeline or shader caches.' },
   ];
   const ex = extraView();
   const rows = [
     ['paths', 'REVIVE_CACHE_DIR', effectiveCache, p.game_cache_dir ? 'your cache folder' : 'the default isolated ReVIve cache folder'],
-    ['paths', 'REVIVE_DATA_DIR', 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', 'the default data folder'],
+    ['paths', 'REVIVE_DATA_DIR', effectiveData, p.game_data_dir ? 'your data folder' : 'the default isolated ReVIve data folder'],
     ['paths', 'REVIVE_FSR_PATH', 'C:\\ReVIve\\fidelityfx', 'found beside the runtime'],
     ['launch', 'REVIVE_WARM_FROM_BLOBS', '1', 'always: warms all pipelines at the menu'],
     ['launch', 'REVIVE_FRAME_RATE', '60', 'the frame-rate cap'],
@@ -198,7 +211,7 @@ function view(tab) {
   }
   if (all || tab === 'saves') {
     v.saves = {
-      dir: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data\\saves',
+      dir: 'C:\\Users\\u\\AppData\\Local\\ReVIve\\data\\7952987A\\saves',
       entries: [
         { name: 'profile0', ago: '25 min ago', size: '2.8 MB' },
         { name: 'storage.bin', ago: '25 min ago', size: '220 KB' },
@@ -248,7 +261,7 @@ export default {
   tools_fixes_off: (_, m) => { st.fixes = {}; m.toast('Every fix is off again.'); return null; },
   tools_crash_fix_on: (_, m) => { st.fixes.dred = '1'; m.toast('GPU diagnostics enabled.'); return null; },
   tools_zip_report: (_, m) => {
-    m.toast('Report zip written: C:\\Users\\u\\AppData\\Local\\VictoryX\\logs\\revive-report-20261213T104000Z.zip (includes 6 new pipelines, 2 stalls > 25 ms)');
+    m.toast('Report zip written: C:\\Users\\u\\AppData\\Local\\ReVIve\\logs\\revive-report-20261213T104000Z.zip (includes 6 new pipelines, 2 stalls > 25 ms)');
     return null;
   },
   tools_log: ({ path }) => {
@@ -260,13 +273,13 @@ export default {
   },
   tools_open_folder: ({ which }, m) => { m.toast(`(preview) Explorer opens the ${which} folder.`, 'info'); return null; },
   tools_backup_now: (_, m) => {
-    st.backups.unshift({ path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-${Date.now()}-manual`, ago: 'just now', why: 'Backed up by you', size: '3.1 MB', files: 12 });
+    st.backups.unshift({ path: `C:\\Users\\u\\AppData\\Local\\ReVIve\\backups\\saves-${Date.now()}-manual`, ago: 'just now', why: 'Backed up by you', size: '3.1 MB', files: 12 });
     st.backups = st.backups.slice(0, 10);
     m.toast('Backup taken.');
     return null;
   },
   tools_restore: (_, m) => {
-    st.backups.unshift({ path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\backups\\saves-${Date.now()}-restore`, ago: 'just now', why: 'Before a restore', size: '3.1 MB', files: 12 });
+    st.backups.unshift({ path: `C:\\Users\\u\\AppData\\Local\\ReVIve\\backups\\saves-${Date.now()}-restore`, ago: 'just now', why: 'Before a restore', size: '3.1 MB', files: 12 });
     m.toast('Backup restored. The saves it replaced were backed up first.');
     return null;
   },

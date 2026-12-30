@@ -325,6 +325,10 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: very first statement of `main`, before `pipe_relay` or any other
+    // thread exists in this process, so mutating the process environment to
+    // promote legacy `VICTORYX_*` variables into `REVIVE_*` cannot race.
+    unsafe { vx_core::env::promote_legacy_process_env() };
     // Before anything prints: output survives a launcher that has gone
     // (`REVIVE_PIPE_RELAY`, `pipe_relay.rs`). Kept to the end of `main`.
     #[cfg(windows)]

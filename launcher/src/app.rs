@@ -315,6 +315,25 @@ impl LauncherApp {
         let mut game_page = crate::gamepage::GamePage::default();
         game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
         let mut message = None;
+        if shot.is_none() {
+            match crate::gamesettings::ensure_clean_vendor_settings(
+                &d.facts.paths.data_dir,
+                &hw,
+                &d.facts,
+                d.series_s,
+            ) {
+                Ok(outcome) => {
+                    if (outcome.sanitized_foreign || outcome.adapted_vendor)
+                        && let Some(summary) = outcome.summary
+                    {
+                        message = Some((summary, GREEN));
+                    }
+                }
+                Err(e) => {
+                    message = Some((format!("Could not verify settings.ini: {e}"), ORANGE));
+                }
+            }
+        }
         let mut rebuild_confirm = false;
         let mut settings_cat = 0;
         let mut search = String::new();
@@ -582,12 +601,26 @@ impl LauncherApp {
         if let Some(job) = &self.copy
             && let Some(done) = job.progress().done
         {
-            self.message = Some(match done {
+            let mut msg = match done {
                 Ok(what) => (format!("{} imported: {what}.", job.what), GREEN),
                 Err(e) => (format!("{} not imported: {e}", job.what), ORANGE),
-            });
+            };
             self.copy = None;
             self.rederive();
+            if let Ok(outcome) = crate::gamesettings::ensure_clean_vendor_settings(
+                &self.d.facts.paths.data_dir,
+                &self.hw,
+                &self.d.facts,
+                self.d.series_s,
+            ) && (outcome.sanitized_foreign || outcome.adapted_vendor)
+                && let Some(summary) = outcome.summary
+            {
+                msg.0.push(' ');
+                msg.0.push_str(&summary);
+            }
+            self.game_page = crate::gamepage::GamePage::default();
+            self.game_page.vendor = self.hw.gpu().map_or(0, |g| g.vendor_id);
+            self.message = Some(msg);
         }
     }
 
@@ -1898,7 +1931,9 @@ impl LauncherApp {
                 let runtime_dir = self.d.facts.paths.workdir();
                 let cache = self.d.facts.paths.cache_dir.clone();
                 let root = self.install_folder_row(ui);
-                let has_cache = root.as_ref().is_ok_and(|r| r.join("cache").is_dir());
+                let has_cache = root
+                    .as_ref()
+                    .is_ok_and(|r| r.join("cache").is_dir() && !crate::gamedata::is_foreign_cache_source(r));
                 ui.add_enabled_ui(has_cache, |ui| {
                     switch(
                         ui,

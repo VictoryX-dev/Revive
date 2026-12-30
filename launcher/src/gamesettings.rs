@@ -11,8 +11,34 @@
 //! comments and keys this launcher does not know stay.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::game_settings_table::{Page, SETTINGS, Setting, When};
+
+/// Shared provenance header written at line 0 of ReVIve's `settings.ini`.
+pub const PROVENANCE_STAMP: &str = "; Project ReVIve settings (schema = 1)";
+
+/// Valid `[layer]` keys recognized by ReVIve's runtime and launcher.
+pub const LAYER_KEYS: [&str; 3] = ["pipeline_cache_dir", "keep_graphics_pipelines", "revive_vendor"];
+
+/// Canonical `[layer]` `revive_vendor` token for a PCI vendor ID.
+pub fn vendor_tag(vendor_id: u32) -> Option<&'static str> {
+    match vendor_id {
+        crate::hw::VENDOR_NVIDIA => Some("nvidia"),
+        crate::hw::VENDOR_AMD => Some("amd"),
+        crate::hw::VENDOR_INTEL => Some("intel"),
+        _ => None,
+    }
+}
+
+fn vendor_display(vendor_id: u32) -> &'static str {
+    match vendor_id {
+        crate::hw::VENDOR_NVIDIA => "NVIDIA",
+        crate::hw::VENDOR_AMD => "AMD",
+        crate::hw::VENDOR_INTEL => "Intel",
+        _ => "default",
+    }
+}
 
 /// The section of the settings file a page's options are in.
 pub fn section(page: Page) -> &'static str {
@@ -49,7 +75,11 @@ pub struct Ini {
 impl Ini {
     pub fn parse(text: &str) -> Ini {
         Ini {
-            lines: text.lines().map(str::to_owned).collect(),
+            lines: text
+                .trim_start_matches('\u{FEFF}')
+                .lines()
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
@@ -110,14 +140,24 @@ impl Ini {
         text
     }
 
-    /// Written through a new file put in its place, as the runtime writes its files.
+    /// Written atomically through a temporary file beside `path` put in its place.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let new = path.with_extension("ini.new");
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.ini");
+        let new = path.with_file_name(format!(".{stem}.{}.{id}.tmp", std::process::id()));
         std::fs::write(&new, self.text())?;
-        std::fs::rename(&new, path)
+        let res = std::fs::rename(&new, path);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
+        res
     }
 }
 
@@ -183,7 +223,8 @@ pub fn parse_value(s: &Setting, value: &str) -> Option<Option<usize>> {
 /// The file as the runtime writes it when there is none: every option at
 /// default, with its comment (`vx-hle` `settings::file::default_text`).
 pub fn default_text() -> String {
-    let mut out = String::from(
+    let mut out = format!("{PROVENANCE_STAMP}\n");
+    out.push_str(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
@@ -215,7 +256,478 @@ pub fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
+    out.push_str(
+        "\n; Layer settings read at startup.\n\
+         [layer]\n\
+         \n\
+         ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
+         ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
+         ; cannot be written here (the variable takes any).\n\
+         ; Values: default, a folder's path. Takes effect at the next start. REVIVE_PIPELINE_CACHE_DIR wins over it.\n\
+         pipeline_cache_dir = default\n\
+         \n\
+         ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
+         ; or more of installed system RAM and sufficient commit headroom.\n\
+         ; Values: default (off), off, on. Takes effect at the next start. REVIVE_KEEP_GRAPHICS_PIPELINES wins.\n\
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Hardware vendor this settings file was configured for (nvidia, amd, intel, or default).\n\
+         revive_vendor = default\n",
+    );
     out
+}
+
+fn has_provenance_comment(ini: &Ini) -> bool {
+    ini.lines.iter().any(|l| {
+        let t = l.trim();
+        (t.starts_with(';') || t.starts_with('#'))
+            && t.to_ascii_lowercase()
+                .contains("project revive settings (schema =")
+    })
+}
+
+/// Whether `ini` carries ReVIve's provenance stamp or an explicit `revive_vendor` tag.
+pub fn has_revive_stamp(ini: &Ini) -> bool {
+    has_provenance_comment(ini)
+        || ini
+            .get("revive_vendor")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "nvidia" | "amd" | "intel"))
+}
+
+/// Ensures `; Project ReVIve settings (schema = 1)` is present at the top of `ini` (inserting at
+/// line 0 if missing) and records `revive_vendor` under `[layer]` when `vendor_id` is known.
+pub fn stamp_revive_provenance(ini: &mut Ini, vendor_id: u32) {
+    if !has_provenance_comment(ini) {
+        ini.lines.insert(0, PROVENANCE_STAMP.to_owned());
+    }
+    if ini.get("pipeline_cache_dir").is_none() {
+        ini.set("pipeline_cache_dir", "default", Some("layer"));
+    }
+    if ini.get("keep_graphics_pipelines").is_none() {
+        ini.set("keep_graphics_pipelines", "default", Some("layer"));
+    }
+    if let Some(v) = vendor_tag(vendor_id) {
+        ini.set("revive_vendor", v, Some("layer"));
+    } else if ini.get("revive_vendor").is_none() {
+        ini.set("revive_vendor", "default", Some("layer"));
+    }
+}
+
+/// What [`ensure_clean_vendor_settings`] or [`sanitize_settings_file`] did to `<data>\7952987A\settings.ini`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SanitizeOutcome {
+    pub seeded_defaults: bool,
+    pub sanitized_foreign: bool,
+    pub adapted_vendor: bool,
+    pub removed_unknown_keys: usize,
+    pub reset_untested_keys: usize,
+    pub fixed_keys: usize,
+    pub backup_path: Option<PathBuf>,
+    pub summary: Option<String>,
+}
+
+fn find_setting(key: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.key == key)
+}
+
+fn is_valid_keep_pipelines(val: &str) -> bool {
+    matches!(val.trim().to_ascii_lowercase().as_str(), "default" | "off" | "on")
+}
+
+/// Deduplicates repeated `key = value` lines in `ini`, keeping only the last occurrence of each key.
+fn deduplicate_entries(ini: &mut Ini) {
+    let mut seen = std::collections::HashSet::new();
+    let mut keep = vec![true; ini.lines.len()];
+    for (idx, line) in ini.lines.iter().enumerate().rev() {
+        if let Some((k, _)) = entry(line)
+            && !seen.insert(k.to_owned())
+        {
+            keep[idx] = false;
+        }
+    }
+    let mut it = keep.into_iter();
+    ini.lines.retain(|_| it.next().unwrap_or(true));
+}
+
+/// Sanitizes an existing `<data_dir>\7952987A\settings.ini` when copied from an earlier or foreign
+/// install before hardware-specific adaptation runs. Leaves `revive_vendor = pending` on sanitized
+/// foreign files so the next [`ensure_clean_vendor_settings`] call adapts vendor keys to the GPU.
+pub fn sanitize_settings_file(data_dir: &Path) -> Result<SanitizeOutcome, String> {
+    let path = settings_path(data_dir);
+    if !path.is_file() {
+        return Ok(SanitizeOutcome::default());
+    }
+    ensure_clean_vendor_settings_inner(
+        data_dir,
+        &crate::hw::HardwareInfo::default(),
+        &crate::profile::Facts::default(),
+        false,
+        true,
+    )
+}
+
+/// Ensures `<data_dir>\7952987A\settings.ini` exists, is free of foreign-fork overrides, and is
+/// compatible with this PC's GPU vendor and installed upscaler DLLs.
+pub fn ensure_clean_vendor_settings(
+    data_dir: &Path,
+    hw: &crate::hw::HardwareInfo,
+    facts: &crate::profile::Facts,
+    series_s: bool,
+) -> Result<SanitizeOutcome, String> {
+    ensure_clean_vendor_settings_inner(data_dir, hw, facts, series_s, false)
+}
+
+fn ensure_clean_vendor_settings_inner(
+    data_dir: &Path,
+    hw: &crate::hw::HardwareInfo,
+    facts: &crate::profile::Facts,
+    series_s: bool,
+    pending_vendor_on_unknown_hw: bool,
+) -> Result<SanitizeOutcome, String> {
+    let path = settings_path(data_dir);
+    let vendor_id = hw.gpu().map_or(0, |g| g.vendor_id);
+
+    // Case A — No `settings.ini` exists yet: seed built-in per-vendor defaults.
+    if !path.exists() {
+        let mut ini = Ini::parse(&default_text());
+        for (k, v) in crate::recommend::vendor_seed_settings(hw, facts, series_s) {
+            if let Some(s) = find_setting(k) {
+                ini.set(k, v, Some(section(s.page)));
+            }
+        }
+        stamp_revive_provenance(&mut ini, vendor_id);
+        ini.save(&path)
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        let summary = match vendor_tag(vendor_id) {
+            Some(_) => format!(
+                "settings.ini: initialized built-in {} defaults for this PC",
+                vendor_display(vendor_id)
+            ),
+            None => "settings.ini: initialized built-in defaults".to_owned(),
+        };
+        return Ok(SanitizeOutcome {
+            seeded_defaults: true,
+            summary: Some(summary),
+            ..Default::default()
+        });
+    }
+
+    let raw_bytes = std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let raw_text = String::from_utf8_lossy(&raw_bytes);
+    let mut ini = Ini::parse(&raw_text);
+    let stamped = has_revive_stamp(&ini);
+
+    // Inspect entries for foreign keys, non-default untested overrides, and invalid values.
+    let mut unknown_line_count = 0usize;
+    let mut untested_non_default_keys = std::collections::BTreeSet::new();
+    let mut invalid_value_count = 0usize;
+    for line in &ini.lines {
+        if let Some((k, v)) = entry(line) {
+            if let Some(s) = find_setting(k) {
+                if parse_value(s, v).is_none() {
+                    invalid_value_count += 1;
+                }
+                if s.page == Page::Untested && !v.eq_ignore_ascii_case("default") {
+                    untested_non_default_keys.insert(s.key);
+                }
+            } else if LAYER_KEYS.contains(&k) {
+                if k == "keep_graphics_pipelines" && !is_valid_keep_pipelines(v) {
+                    invalid_value_count += 1;
+                }
+            } else {
+                unknown_line_count += 1;
+            }
+        }
+    }
+
+    // Case B — Foreign / copied `settings.ini` from another fork.
+    if !stamped && (unknown_line_count > 0 || !untested_non_default_keys.is_empty() || invalid_value_count > 0) {
+        let bak_primary = path.with_file_name("settings.before-revive.bak");
+        let bak_path = if bak_primary.exists() {
+            path.with_file_name("settings.before-revive.last.bak")
+        } else {
+            bak_primary
+        };
+        std::fs::write(&bak_path, &raw_bytes)
+            .map_err(|e| format!("could not write backup {}: {e}", bak_path.display()))?;
+        let bak_name = bak_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.before-revive.bak")
+            .to_owned();
+
+        // Strip all unknown/foreign key lines and foreign section headers.
+        let mut removed_unknown_keys = 0usize;
+        ini.lines.retain(|line| {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                let sec = &t[1..t.len() - 1].trim();
+                return matches!(*sec, "picture" | "untested" | "layer");
+            }
+            match entry(line) {
+                Some((k, _)) if find_setting(k).is_none() && !LAYER_KEYS.contains(&k) => {
+                    removed_unknown_keys += 1;
+                    false
+                }
+                _ => true,
+            }
+        });
+        deduplicate_entries(&mut ini);
+
+        // Reset all Page::Untested keys to "default" (except global_illumination_quality = "medium" on Series S).
+        let reset_untested_keys = untested_non_default_keys.len();
+        for s in SETTINGS.iter().filter(|s| s.page == Page::Untested) {
+            let target = if s.key == "global_illumination_quality" && series_s {
+                "medium"
+            } else {
+                "default"
+            };
+            if let Some(cur) = ini.get(s.key) {
+                if !cur.eq_ignore_ascii_case(target) {
+                    ini.set(s.key, target, Some("untested"));
+                }
+            } else if target != "default" {
+                ini.set(s.key, target, Some("untested"));
+            }
+        }
+
+        // Reset invalid Page::Picture values, reset unstamped ray_reconstruction = "on" -> "off",
+        // and apply vendor_seed_settings for vendor-specific keys while preserving valid user [picture] choices.
+        let mut fixed_keys = 0usize;
+        let mut changed_set = std::collections::BTreeSet::new();
+        for s in SETTINGS.iter().filter(|s| s.page == Page::Picture) {
+            if let Some(cur) = ini.get(s.key)
+                && parse_value(s, cur).is_none()
+            {
+                ini.set(s.key, "default", Some("picture"));
+                if changed_set.insert(s.key) {
+                    fixed_keys += 1;
+                }
+            }
+        }
+        if let Some(cur) = ini.get("keep_graphics_pipelines")
+            && !is_valid_keep_pipelines(cur)
+        {
+            ini.set("keep_graphics_pipelines", "default", Some("layer"));
+            if changed_set.insert("keep_graphics_pipelines") {
+                fixed_keys += 1;
+            }
+        }
+        if ini
+            .get("ray_reconstruction")
+            .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+        {
+            ini.set("ray_reconstruction", "off", Some("picture"));
+            if changed_set.insert("ray_reconstruction") {
+                fixed_keys += 1;
+            }
+        }
+
+        if hw.gpu().is_some() {
+            let seeds = crate::recommend::vendor_seed_settings(hw, facts, series_s);
+            let seed_of = |key: &str| seeds.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+            for k in [
+                "upscaler",
+                "frame_generator",
+                "reflex",
+                "antilag2",
+                "ray_reconstruction",
+            ] {
+                if let Some(seed_val) = seed_of(k) {
+                    let differs = ini.get(k).map(|v| !v.eq_ignore_ascii_case(seed_val)).unwrap_or(true);
+                    if differs {
+                        ini.set(k, seed_val, Some("picture"));
+                        if changed_set.insert(k) {
+                            fixed_keys += 1;
+                        }
+                    }
+                }
+            }
+            for k in ["upscaler_mode", "texture_detail"] {
+                if let Some(seed_val) = seed_of(k)
+                    && ini.get(k).is_none_or(|v| v.eq_ignore_ascii_case("default"))
+                {
+                    ini.set(k, seed_val, Some("picture"));
+                    if changed_set.insert(k) {
+                        fixed_keys += 1;
+                    }
+                }
+            }
+        }
+
+        stamp_revive_provenance(&mut ini, vendor_id);
+        if vendor_id == 0 && pending_vendor_on_unknown_hw {
+            ini.set("revive_vendor", "pending", Some("layer"));
+        }
+        ini.save(&path)
+            .map_err(|e| format!("could not save sanitized {}: {e}", path.display()))?;
+
+        let summary = format!(
+            "Cleaned copied settings.ini for your GPU (kept your saves, removed {removed_unknown_keys} foreign keys, reset {reset_untested_keys} experimental overrides to console parity; backup saved as {bak_name})"
+        );
+        return Ok(SanitizeOutcome {
+            sanitized_foreign: true,
+            removed_unknown_keys,
+            reset_untested_keys,
+            fixed_keys,
+            backup_path: Some(bak_path),
+            summary: Some(summary),
+            ..Default::default()
+        });
+    }
+
+    // Case C — ReVIve-stamped (or clean) `settings.ini`: check GPU vendor & installed DLL compatibility.
+    let had_comment_stamp = has_provenance_comment(&ini);
+    let prev_vendor = ini
+        .get("revive_vendor")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let cur_vendor = vendor_tag(vendor_id);
+    let mut fixed_keys = 0usize;
+    let mut set_pic = |ini: &mut Ini, key: &'static str, new_val: &str| {
+        if !ini.get(key).is_some_and(|v| v.eq_ignore_ascii_case(new_val)) {
+            ini.set(key, new_val, Some("picture"));
+            fixed_keys += 1;
+        }
+    };
+
+    if hw.gpu().is_some() {
+        let up = ini.get("upscaler").unwrap_or("default").to_ascii_lowercase();
+        let fg = ini.get("frame_generator").unwrap_or("default").to_ascii_lowercase();
+        let rr = ini.get("ray_reconstruction").unwrap_or("default").to_ascii_lowercase();
+        let reflex = ini.get("reflex").unwrap_or("default").to_ascii_lowercase();
+        let antilag2 = ini.get("antilag2").unwrap_or("default").to_ascii_lowercase();
+        let fsr_ok = facts.fsr_loader && facts.fsr_upscaler;
+        let can_dlss = facts.dlss && crate::recommend::nvidia_supports_dlss(hw);
+        let was_pending = prev_vendor.as_deref() == Some("pending");
+
+        match vendor_id {
+            crate::hw::VENDOR_AMD => {
+                if up == "dlss"
+                    || (up == "xess" && !facts.xess)
+                    || (was_pending && up == "default" && fsr_ok)
+                {
+                    set_pic(&mut ini, "upscaler", "fsr");
+                }
+                if fg == "dlss" || (fg == "xefg" && !facts.xess_fg) {
+                    set_pic(&mut ini, "frame_generator", "fsr");
+                }
+                if rr == "on" {
+                    set_pic(&mut ini, "ray_reconstruction", "off");
+                }
+                if reflex != "off" && reflex != "default" {
+                    set_pic(&mut ini, "reflex", "off");
+                }
+                if was_pending && antilag2 == "on" {
+                    set_pic(&mut ini, "antilag2", "off");
+                }
+            }
+            crate::hw::VENDOR_NVIDIA => {
+                if antilag2 == "on" {
+                    set_pic(&mut ini, "antilag2", "off");
+                }
+                if matches!(prev_vendor.as_deref(), Some("amd" | "intel" | "pending")) {
+                    let target_up = if can_dlss { "dlss" } else { "fsr" };
+                    if up != "off" || was_pending {
+                        set_pic(&mut ini, "upscaler", target_up);
+                    }
+                    set_pic(&mut ini, "frame_generator", if can_dlss { "dlss" } else { "fsr" });
+                    set_pic(&mut ini, "reflex", "on");
+                } else if up == "dlss" && !can_dlss && fsr_ok {
+                    set_pic(&mut ini, "upscaler", "fsr");
+                }
+                if !crate::recommend::nvidia_supports_dlss(hw) {
+                    if up == "dlss" {
+                        set_pic(&mut ini, "upscaler", if fsr_ok { "fsr" } else { "default" });
+                    }
+                    if fg == "dlss" {
+                        set_pic(&mut ini, "frame_generator", "fsr");
+                    }
+                    if rr == "on" {
+                        set_pic(&mut ini, "ray_reconstruction", "off");
+                    }
+                }
+                if fg == "xefg" && !facts.xess_fg {
+                    set_pic(&mut ini, "frame_generator", if can_dlss { "dlss" } else { "fsr" });
+                }
+            }
+            crate::hw::VENDOR_INTEL => {
+                let target_up = if facts.xess { "xess" } else { "fsr" };
+                let target_fg = if facts.xess_fg { "xefg" } else { "fsr" };
+                if up == "dlss" {
+                    set_pic(&mut ini, "upscaler", target_up);
+                } else if up == "xess" && !facts.xess && facts.fsr_upscaler {
+                    set_pic(&mut ini, "upscaler", "fsr");
+                } else if matches!(prev_vendor.as_deref(), Some("nvidia" | "amd" | "pending"))
+                    && (up != "off" || was_pending)
+                {
+                    set_pic(&mut ini, "upscaler", target_up);
+                }
+                if fg == "dlss"
+                    || (fg == "xefg" && !facts.xess_fg)
+                    || matches!(prev_vendor.as_deref(), Some("nvidia" | "amd" | "pending"))
+                {
+                    set_pic(&mut ini, "frame_generator", target_fg);
+                }
+                if rr == "on" {
+                    set_pic(&mut ini, "ray_reconstruction", "off");
+                }
+                if reflex != "off" && reflex != "default" {
+                    set_pic(&mut ini, "reflex", "off");
+                }
+                if antilag2 == "on" {
+                    set_pic(&mut ini, "antilag2", "off");
+                }
+            }
+            _ => {}
+        }
+
+        if was_pending {
+            let seeds = crate::recommend::vendor_seed_settings(hw, facts, series_s);
+            for k in ["upscaler_mode", "texture_detail"] {
+                if let Some((_, seed_val)) = seeds.iter().find(|(sk, _)| *sk == k)
+                    && ini.get(k).is_none_or(|v| v.eq_ignore_ascii_case("default"))
+                {
+                    set_pic(&mut ini, k, seed_val);
+                }
+            }
+            if series_s
+                && ini
+                    .get("global_illumination_quality")
+                    .is_none_or(|v| v.eq_ignore_ascii_case("default"))
+            {
+                ini.set("global_illumination_quality", "medium", Some("untested"));
+                fixed_keys += 1;
+            }
+        }
+    }
+
+    let cross_vendor_switch = cur_vendor.is_some()
+        && matches!(prev_vendor.as_deref(), Some("nvidia" | "amd" | "intel"))
+        && prev_vendor.as_deref() != cur_vendor;
+    let vendor_meta_needs_update = cur_vendor.is_some() && prev_vendor.as_deref() != cur_vendor;
+
+    if fixed_keys > 0 || !had_comment_stamp || vendor_meta_needs_update {
+        stamp_revive_provenance(&mut ini, vendor_id);
+        ini.save(&path)
+            .map_err(|e| format!("could not save {}: {e}", path.display()))?;
+    }
+
+    let adapted_vendor = fixed_keys > 0 || cross_vendor_switch;
+    let summary = adapted_vendor.then(|| {
+        format!(
+            "settings.ini: adapted {} setting{} for {} on this PC",
+            fixed_keys,
+            if fixed_keys == 1 { "" } else { "s" },
+            vendor_display(vendor_id)
+        )
+    });
+
+    Ok(SanitizeOutcome {
+        adapted_vendor,
+        fixed_keys,
+        summary,
+        ..Default::default()
+    })
 }
 
 /// The settings file of a data folder, as the runtime would read it (its default text when there is none yet).
@@ -583,7 +1095,12 @@ mod tests {
         );
         assert!(SETTINGS.iter().any(|s| s.page == Page::Untested));
         let text = default_text();
+        assert!(text.starts_with("; Project ReVIve settings (schema = 1)\n"));
         let ini = Ini::parse(&text);
+        assert!(has_revive_stamp(&ini));
+        assert_eq!(ini.get("pipeline_cache_dir"), Some("default"));
+        assert_eq!(ini.get("keep_graphics_pipelines"), Some("default"));
+        assert_eq!(ini.get("revive_vendor"), Some("default"));
         for s in SETTINGS {
             assert_eq!(ini.get(s.key), Some("default"), "{}", s.key);
         }
@@ -715,5 +1232,298 @@ mod tests {
             assert!(look.contains(&format!("(\"{v}\", \"look.text.")), "text {v}");
         }
         assert!(look.contains("TEXTS: [(&str, &str, f32); 4]"));
+    }
+
+    fn temp_data(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rv-gamesettings-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn make_hw(name: &str, vendor: u32, device: u32, vram_gib: f64, width: u32, height: u32) -> crate::hw::HardwareInfo {
+        let mut hw = crate::hw::tests::owner_pc();
+        hw.gpus = vec![crate::hw::tests::gpu(0, name, vendor, device, vram_gib, Some(0))];
+        hw.selected_gpu = crate::hw::select_gpu(&hw.gpus);
+        hw.monitor = Some(crate::hw::MonitorInfo {
+            width,
+            height,
+            refresh_hz: 144,
+        });
+        hw
+    }
+
+    #[test]
+    fn fresh_install_seeds_per_vendor_defaults_for_nvidia_amd_intel_and_series_s() {
+        use crate::hw::{VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA};
+        use crate::profile::Facts;
+
+        let all_facts = Facts {
+            fsr_loader: true,
+            fsr_upscaler: true,
+            fsr_framegen: true,
+            dlss: true,
+            xess: true,
+            xess_fg: true,
+            ..Default::default()
+        };
+        let fsr_facts = Facts {
+            fsr_loader: true,
+            fsr_upscaler: true,
+            fsr_framegen: true,
+            ..Default::default()
+        };
+
+        // 1. NVIDIA RTX with DLSS installed (16 GB, 2560x1440).
+        let d_nv = temp_data("seed-nv-dlss");
+        let hw_nv = make_hw("NVIDIA GeForce RTX 4080", VENDOR_NVIDIA, 0x2704, 15.9, 2560, 1440);
+        let out = ensure_clean_vendor_settings(&d_nv, &hw_nv, &all_facts, false).unwrap();
+        assert!(out.seeded_defaults && !out.sanitized_foreign && !out.adapted_vendor);
+        let ini = Ini::load(&settings_path(&d_nv));
+        assert!(ini.text().starts_with("; Project ReVIve settings (schema = 1)\n"));
+        assert_eq!(ini.get("revive_vendor"), Some("nvidia"));
+        assert_eq!(ini.get("resolution"), Some("2560x1440"));
+        assert_eq!(ini.get("upscaler"), Some("dlss"));
+        assert_eq!(ini.get("upscaler_mode"), Some("quality"));
+        assert_eq!(ini.get("frame_generation"), Some("off"));
+        assert_eq!(ini.get("frame_generator"), Some("dlss"));
+        assert_eq!(ini.get("ray_reconstruction"), Some("off"));
+        assert_eq!(ini.get("reflex"), Some("on"));
+        assert_eq!(ini.get("antilag2"), Some("off"));
+        assert_eq!(ini.get("texture_detail"), Some("full"));
+        assert_eq!(ini.get("global_illumination_quality"), Some("default"));
+        let _ = std::fs::remove_dir_all(&d_nv);
+
+        // 2. NVIDIA RTX before DLSS is installed -> falls back to FSR cleanly.
+        let d_nv_fsr = temp_data("seed-nv-nodlss");
+        let out = ensure_clean_vendor_settings(&d_nv_fsr, &hw_nv, &fsr_facts, false).unwrap();
+        assert!(out.seeded_defaults);
+        let ini = Ini::load(&settings_path(&d_nv_fsr));
+        assert_eq!(ini.get("revive_vendor"), Some("nvidia"));
+        assert_eq!(ini.get("upscaler"), Some("fsr"));
+        assert_eq!(ini.get("frame_generator"), Some("fsr"));
+        assert_eq!(ini.get("reflex"), Some("on"));
+        let _ = std::fs::remove_dir_all(&d_nv_fsr);
+
+        // 3. AMD RDNA 4 (16 GB, 3840x2160 4K -> balanced).
+        let d_amd = temp_data("seed-amd");
+        let hw_amd = make_hw("AMD Radeon RX 9070 XT", VENDOR_AMD, 0x7550, 15.9, 3840, 2160);
+        let out = ensure_clean_vendor_settings(&d_amd, &hw_amd, &fsr_facts, false).unwrap();
+        assert!(out.seeded_defaults);
+        let ini = Ini::load(&settings_path(&d_amd));
+        assert_eq!(ini.get("revive_vendor"), Some("amd"));
+        assert_eq!(ini.get("resolution"), Some("3840x2160"));
+        assert_eq!(ini.get("upscaler"), Some("fsr"));
+        assert_eq!(ini.get("upscaler_mode"), Some("balanced"));
+        assert_eq!(ini.get("frame_generation"), Some("off"));
+        assert_eq!(ini.get("frame_generator"), Some("fsr"));
+        assert_eq!(ini.get("ray_reconstruction"), Some("off"));
+        assert_eq!(ini.get("antilag2"), Some("off"));
+        assert_eq!(ini.get("reflex"), Some("off"));
+        assert_eq!(ini.get("texture_detail"), Some("full"));
+        let _ = std::fs::remove_dir_all(&d_amd);
+
+        // 4. Intel Arc with XeSS (12 GB, 2560x1440).
+        let d_intel = temp_data("seed-intel");
+        let hw_intel = make_hw("Intel(R) Arc(TM) B580 Graphics", VENDOR_INTEL, 0xE20B, 11.9, 2560, 1440);
+        let out = ensure_clean_vendor_settings(&d_intel, &hw_intel, &all_facts, false).unwrap();
+        assert!(out.seeded_defaults);
+        let ini = Ini::load(&settings_path(&d_intel));
+        assert_eq!(ini.get("revive_vendor"), Some("intel"));
+        assert_eq!(ini.get("resolution"), Some("2560x1440"));
+        assert_eq!(ini.get("upscaler"), Some("xess"));
+        assert_eq!(ini.get("upscaler_mode"), Some("quality"));
+        assert_eq!(ini.get("frame_generator"), Some("xefg"));
+        assert_eq!(ini.get("reflex"), Some("off"));
+        assert_eq!(ini.get("antilag2"), Some("off"));
+        let _ = std::fs::remove_dir_all(&d_intel);
+
+        // 5. < 12 GiB Series S card (8 GB, 2560x1440 monitor -> capped to 1920x1080, GI = medium, 1 level down).
+        let d_small = temp_data("seed-series-s");
+        let hw_small = make_hw("AMD Radeon RX 7600", VENDOR_AMD, 0x7480, 7.98, 2560, 1440);
+        let out = ensure_clean_vendor_settings(&d_small, &hw_small, &fsr_facts, true).unwrap();
+        assert!(out.seeded_defaults);
+        let ini = Ini::load(&settings_path(&d_small));
+        assert_eq!(ini.get("resolution"), Some("1920x1080"));
+        assert_eq!(ini.get("upscaler_mode"), Some("balanced"));
+        assert_eq!(ini.get("texture_detail"), Some("1 level down"));
+        assert_eq!(ini.get("global_illumination_quality"), Some("medium"));
+        let _ = std::fs::remove_dir_all(&d_small);
+    }
+
+    #[test]
+    fn poisoned_foreign_settings_ini_is_backed_up_sanitized_and_later_stamped_edits_stay() {
+        use crate::hw::VENDOR_AMD;
+        use crate::profile::Facts;
+
+        let d = temp_data("poisoned");
+        let p = settings_path(&d);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+
+        // Build a poisoned foreign RTX 5080 settings.ini with:
+        // - valid user [picture] choices to preserve,
+        // - vendor-incompatible RTX 5080 settings (dlss, ray_reconstruction = on, reflex = boost),
+        // - 28 foreign fork keys,
+        // - 21 [untested] ultra/on overrides.
+        let mut poisoned = String::from(
+            "; Foreign fork configuration\n\
+             [picture]\n\
+             language = de\n\
+             resolution = 3440x1440\n\
+             motion_blur = off\n\
+             first_person = on\n\
+             upscaler_sharpening = 0.4\n\
+             exposure = +0.25\n\
+             upscaler = dlss\n\
+             upscaler_mode = default\n\
+             ray_reconstruction = on\n\
+             frame_generation = 4x\n\
+             frame_generator = dlss\n\
+             reflex = boost\n\
+             texture_detail = default\n",
+        );
+        for i in 1..=28 {
+            poisoned.push_str(&format!("foreign_fork_override_{i:02} = enabled\n"));
+        }
+        poisoned.push_str("\n[untested]\n");
+        let untested_keys: Vec<&'static Setting> =
+            SETTINGS.iter().filter(|s| s.page == Page::Untested).take(21).collect();
+        assert_eq!(untested_keys.len(), 21);
+        for s in &untested_keys {
+            // Pick the highest/last non-default choice (e.g. "ultra" or "on" or max distance).
+            let val = s.choices.last().unwrap().text;
+            poisoned.push_str(&format!("{} = {}\n", s.key, val));
+        }
+        std::fs::write(&p, poisoned.as_bytes()).unwrap();
+
+        let hw_amd = make_hw("AMD Radeon RX 9070 XT", VENDOR_AMD, 0x7550, 15.9, 3440, 1440);
+        let facts = Facts {
+            fsr_loader: true,
+            fsr_upscaler: true,
+            ..Default::default()
+        };
+        let out = ensure_clean_vendor_settings(&d, &hw_amd, &facts, false).unwrap();
+        assert!(out.sanitized_foreign);
+        assert!(!out.seeded_defaults);
+        assert_eq!(out.removed_unknown_keys, 28);
+        assert_eq!(out.reset_untested_keys, 21);
+        let bak = out.backup_path.as_ref().expect("backup path");
+        assert_eq!(bak.file_name().and_then(|n| n.to_str()), Some("settings.before-revive.bak"));
+        assert_eq!(std::fs::read(bak).unwrap(), poisoned.as_bytes());
+        assert!(
+            out.summary
+                .as_deref()
+                .is_some_and(|s| s.contains("removed 28 foreign keys") && s.contains("reset 21 experimental overrides")),
+            "{:?}",
+            out.summary
+        );
+
+        let cleaned = Ini::load(&p);
+        assert!(cleaned.text().starts_with("; Project ReVIve settings (schema = 1)\n"));
+        assert!(has_revive_stamp(&cleaned));
+        assert_eq!(cleaned.get("revive_vendor"), Some("amd"));
+
+        // All 28 foreign keys stripped.
+        for i in 1..=28 {
+            assert_eq!(cleaned.get(&format!("foreign_fork_override_{i:02}")), None);
+        }
+        // All 21 [untested] overrides reset to default.
+        for s in &untested_keys {
+            assert_eq!(cleaned.get(s.key), Some("default"), "{}", s.key);
+        }
+        // Valid user [picture] choices preserved!
+        assert_eq!(cleaned.get("language"), Some("de"));
+        assert_eq!(cleaned.get("resolution"), Some("3440x1440"));
+        assert_eq!(cleaned.get("motion_blur"), Some("off"));
+        assert_eq!(cleaned.get("first_person"), Some("on"));
+        assert_eq!(cleaned.get("upscaler_sharpening"), Some("0.4"));
+        assert_eq!(cleaned.get("exposure"), Some("+0.25"));
+        // Vendor-specific keys adapted for AMD!
+        assert_eq!(cleaned.get("upscaler"), Some("fsr"));
+        assert_eq!(cleaned.get("frame_generator"), Some("fsr"));
+        assert_eq!(cleaned.get("ray_reconstruction"), Some("off"));
+        assert_eq!(cleaned.get("reflex"), Some("off"));
+        assert_eq!(cleaned.get("antilag2"), Some("off"));
+        assert_eq!(cleaned.get("upscaler_mode"), Some("balanced"));
+        assert_eq!(cleaned.get("texture_detail"), Some("full"));
+
+        // Now user deliberately edits [untested] on this ReVIve-stamped file -> preserved!
+        let mut user_edit = Ini::load(&p);
+        user_edit.set("water_quality", "ultra", Some("untested"));
+        user_edit.set("reflection_quality", "high", Some("untested"));
+        user_edit.save(&p).unwrap();
+
+        let out2 = ensure_clean_vendor_settings(&d, &hw_amd, &facts, false).unwrap();
+        assert!(!out2.sanitized_foreign && !out2.seeded_defaults && !out2.adapted_vendor);
+        let after = Ini::load(&p);
+        assert_eq!(after.get("water_quality"), Some("ultra"));
+        assert_eq!(after.get("reflection_quality"), Some("high"));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cross_vendor_revive_settings_ini_adapts_nvidia_to_amd_and_amd_to_nvidia() {
+        use crate::hw::{VENDOR_AMD, VENDOR_NVIDIA};
+        use crate::profile::Facts;
+
+        let d = temp_data("cross-vendor");
+        let hw_nv = make_hw("NVIDIA GeForce RTX 5080", VENDOR_NVIDIA, 0x2C02, 15.9, 2560, 1440);
+        let hw_amd = make_hw("AMD Radeon RX 9070 XT", VENDOR_AMD, 0x7550, 15.9, 2560, 1440);
+        let all_facts = Facts {
+            fsr_loader: true,
+            fsr_upscaler: true,
+            dlss: true,
+            ..Default::default()
+        };
+        let fsr_facts = Facts {
+            fsr_loader: true,
+            fsr_upscaler: true,
+            dlss: false,
+            ..Default::default()
+        };
+
+        // Start as NVIDIA with DLSS + Ray Reconstruction on + Reflex boost + user water_quality = high.
+        ensure_clean_vendor_settings(&d, &hw_nv, &all_facts, false).unwrap();
+        let p = settings_path(&d);
+        let mut ini = Ini::load(&p);
+        ini.set("ray_reconstruction", "on", Some("picture"));
+        ini.set("reflex", "boost", Some("picture"));
+        ini.set("water_quality", "high", Some("untested"));
+        ini.save(&p).unwrap();
+
+        // Copy / move to AMD PC -> NVIDIA -> AMD adaptation!
+        let to_amd = ensure_clean_vendor_settings(&d, &hw_amd, &fsr_facts, false).unwrap();
+        assert!(to_amd.adapted_vendor && !to_amd.sanitized_foreign);
+        let ini_amd = Ini::load(&p);
+        assert_eq!(ini_amd.get("revive_vendor"), Some("amd"));
+        assert_eq!(ini_amd.get("upscaler"), Some("fsr"));
+        assert_eq!(ini_amd.get("frame_generator"), Some("fsr"));
+        assert_eq!(ini_amd.get("ray_reconstruction"), Some("off"));
+        assert_eq!(ini_amd.get("reflex"), Some("off"));
+        // Stamped ReVIve [untested] choice stays intact across vendor move!
+        assert_eq!(ini_amd.get("water_quality"), Some("high"));
+
+        // Now set antilag2 = on on AMD and move back to NVIDIA PC (with DLSS) -> AMD -> NVIDIA adaptation!
+        let mut ini_amd_edit = Ini::load(&p);
+        ini_amd_edit.set("antilag2", "on", Some("picture"));
+        ini_amd_edit.save(&p).unwrap();
+
+        let to_nv = ensure_clean_vendor_settings(&d, &hw_nv, &all_facts, false).unwrap();
+        assert!(to_nv.adapted_vendor && !to_nv.sanitized_foreign);
+        let ini_nv = Ini::load(&p);
+        assert_eq!(ini_nv.get("revive_vendor"), Some("nvidia"));
+        assert_eq!(ini_nv.get("upscaler"), Some("dlss"));
+        assert_eq!(ini_nv.get("frame_generator"), Some("dlss"));
+        assert_eq!(ini_nv.get("reflex"), Some("on"));
+        assert_eq!(ini_nv.get("antilag2"), Some("off"));
+        assert_eq!(ini_nv.get("water_quality"), Some("high"));
+
+        // And if nvngx_dlss.dll is later removed on NVIDIA while FSR is present, upscaler switches to fsr.
+        let no_dlss = ensure_clean_vendor_settings(&d, &hw_nv, &fsr_facts, false).unwrap();
+        assert!(no_dlss.adapted_vendor);
+        assert_eq!(Ini::load(&p).get("upscaler"), Some("fsr"));
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

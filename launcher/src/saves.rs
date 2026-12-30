@@ -1,5 +1,5 @@
 //! The game's saves (`<data>\7952987A\saves`) and their backups in
-//! `%LOCALAPPDATA%\VictoryX\backups\saves-<UTC stamp>-<why>`: a copy is taken before each start
+//! `%LOCALAPPDATA%\ReVIve\backups\saves-<UTC stamp>-<why>`: a copy is taken before each start
 //! from the launcher and when asked, the newest [`KEEP`] are kept, and one can be put back (the
 //! saves there are backed up first, so a restore can be undone).
 

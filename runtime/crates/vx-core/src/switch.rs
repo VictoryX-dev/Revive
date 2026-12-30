@@ -14,14 +14,14 @@ use std::ffi::OsStr;
 /// call reads the variable again and warns again, so a caller that needs a
 /// fixed answer caches it.
 pub fn on(name: &str) -> bool {
-    value_on(name, std::env::var_os(name).as_deref())
+    value_on(name, crate::env::var_os(name).as_deref())
 }
 
 /// Read the switch `name` from the environment: on when unset or an on
 /// word, off for an off word (an empty value is one), and on with a warning
 /// for any other value. For a switch whose default is on.
 pub fn on_unless_off(name: &str) -> bool {
-    value_on_unless_off(name, std::env::var_os(name).as_deref())
+    value_on_unless_off(name, crate::env::var_os(name).as_deref())
 }
 
 fn value_on_unless_off(name: &str, value: Option<&OsStr>) -> bool {
@@ -46,7 +46,7 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
 /// a caller that needs a fixed answer caches it.
 pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
-    word_in(name, std::env::var_os(name).as_deref(), words)
+    word_in(name, crate::env::var_os(name).as_deref(), words)
 }
 
 /// Read a word variable from a value already read, as [`word`] does; `name`
@@ -239,6 +239,38 @@ mod tests {
         }
         for v in ["1", "on", "true", "yes", "2"] {
             assert!(value_on_unless_off("X", Some(OsStr::new(v))), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn switches_and_words_honor_legacy_fallback_and_revive_precedence() {
+        const NEW: &str = "REVIVE_LOG_SWITCH_LEGACY_UNIT";
+        const OLD: &str = "VICTORYX_LOG_SWITCH_LEGACY_UNIT";
+        // SAFETY: isolated variable names read only by this test.
+        unsafe {
+            std::env::remove_var(NEW);
+            std::env::set_var(OLD, "1");
+        }
+        assert!(super::on(NEW));
+        assert!(super::on_unless_off(NEW));
+
+        // Explicit REVIVE_*="0" overrides VICTORYX_*="1".
+        unsafe { std::env::set_var(NEW, "0") };
+        assert!(!super::on(NEW));
+        assert!(!super::on_unless_off(NEW));
+
+        // Word fallback and override.
+        unsafe {
+            std::env::remove_var(NEW);
+            std::env::set_var(OLD, "fast");
+        }
+        assert_eq!(super::word(NEW, WORDS), Some("fast"));
+        unsafe { std::env::set_var(NEW, "") };
+        assert_eq!(super::word(NEW, WORDS), None);
+
+        unsafe {
+            std::env::remove_var(NEW);
+            std::env::remove_var(OLD);
         }
     }
 }

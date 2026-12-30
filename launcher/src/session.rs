@@ -60,6 +60,8 @@ pub fn runtime_version(state: &mut State, runtime: &Path, hash: &str) -> String 
 
 /// Everything derived from the current settings.
 pub struct Derived {
+    pub hw: HardwareInfo,
+    pub series_s: bool,
     pub facts: Facts,
     pub plan: LaunchPlan,
     pub runtime_hash: Option<String>,
@@ -70,6 +72,7 @@ pub struct Derived {
 pub fn derive(hw: &HardwareInfo, user: &UserSettings, state: &mut State, hashes: &mut HashCache) -> Derived {
     let facts = Facts::gather(user);
     let plan = profile::plan(hw, user, &facts);
+    let series_s = plan.decisions.console == crate::profile::Console::SeriesS;
     let runtime = facts.paths.runtime_exe.clone().filter(|p| p.is_file());
     let runtime_hash = runtime.as_deref().and_then(|p| hashes.get(p));
     let runtime_version = match (&runtime, &runtime_hash) {
@@ -78,6 +81,8 @@ pub fn derive(hw: &HardwareInfo, user: &UserSettings, state: &mut State, hashes:
         _ => None,
     };
     Derived {
+        hw: hw.clone(),
+        series_s,
         facts,
         plan,
         runtime_hash,
@@ -113,6 +118,25 @@ pub fn launch_blockers(d: &Derived) -> Vec<String> {
     v
 }
 
+fn effective_data_dir(d: &Derived) -> PathBuf {
+    d.plan
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("REVIVE_DATA_DIR"))
+        .and_then(|(_, v)| {
+            let trimmed = v.trim().trim_matches('"').trim();
+            (!trimmed.is_empty()).then(|| {
+                d.plan
+                    .workdir
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join(trimmed)
+            })
+        })
+        .unwrap_or_else(|| d.facts.paths.data_dir.clone())
+}
+
 fn prepare_launch(d: &Derived) -> anyhow::Result<(PathBuf, PathBuf, Vec<String>)> {
     let mut notes: Vec<String> = Vec::new();
     let program = d
@@ -120,11 +144,20 @@ fn prepare_launch(d: &Derived) -> anyhow::Result<(PathBuf, PathBuf, Vec<String>)
         .program
         .clone()
         .ok_or_else(|| anyhow::anyhow!("no runtime exe"))?;
-    for dir in [&d.facts.paths.cache_dir, &d.facts.paths.data_dir] {
+    let data_dir = effective_data_dir(d);
+    for dir in [&d.facts.paths.cache_dir, &d.facts.paths.data_dir, &data_dir] {
         std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("creating {}: {e}", dir.display()))?;
     }
+    match crate::gamesettings::ensure_clean_vendor_settings(&data_dir, &d.hw, &d.facts, d.series_s) {
+        Ok(outcome) => {
+            if let Some(summary) = outcome.summary {
+                notes.push(summary);
+            }
+        }
+        Err(e) => notes.push(format!("settings.ini not updated: {e}")),
+    }
     // The F10 menu in the ReVIve look, unless a look was chosen there.
-    match crate::gamesettings::ensure_new_style(&d.facts.paths.data_dir) {
+    match crate::gamesettings::ensure_new_style(&data_dir) {
         Ok(true) => notes.push("menu_style.ini: style = new (the ReVIve look of the menu, F10)".into()),
         Ok(false) => {}
         Err(e) => notes.push(format!("menu_style.ini not written: {e}")),
@@ -162,4 +195,61 @@ pub fn start_launch_detached(d: &Derived) -> anyhow::Result<(PathBuf, Vec<String
         log_file: Some(log.clone()),
     })?;
     Ok((log, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_launch_seeds_and_sanitizes_settings_ini_in_temp_dirs() {
+        let root = std::env::temp_dir().join(format!("rv-session-prep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        let rt_dir = root.join("pkg");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let rt_exe = rt_dir.join(crate::settings::RUNTIME_EXE);
+        std::fs::write(&rt_exe, b"stub").unwrap();
+
+        let hw = crate::hw::tests::owner_pc();
+        let user = UserSettings {
+            runtime_exe: Some(rt_exe.clone()),
+            game_data_dir: Some(data_dir.clone()),
+            game_cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        let mut st = State::default();
+        // Pre-seed runtime_probe so derive does not need to spawn the stub binary.
+        let hash = state::file_hash(&rt_exe).unwrap();
+        st.runtime_probe = Some(RuntimeProbe {
+            runtime_hash: hash,
+            version: "revive-runtime 1.2.0".into(),
+        });
+        let mut hashes = HashCache::default();
+        let d = derive(&hw, &user, &mut st, &mut hashes);
+
+        // 1. Fresh data_dir: prepare_launch seeds AMD vendor defaults.
+        let (_, _, notes) = prepare_launch(&d).unwrap();
+        assert!(notes.iter().any(|n| n.contains("initialized built-in AMD defaults")), "{notes:?}");
+        let ini = crate::gamesettings::Ini::load(&crate::gamesettings::settings_path(&data_dir));
+        assert!(crate::gamesettings::has_revive_stamp(&ini));
+        assert_eq!(ini.get("revive_vendor"), Some("amd"));
+
+        // 2. Replace with a poisoned foreign settings.ini: prepare_launch sanitizes and backs up.
+        std::fs::write(
+            crate::gamesettings::settings_path(&data_dir),
+            "[picture]\nupscaler = dlss\nforeign_key = 99\n[untested]\nwater_quality = ultra\n",
+        )
+        .unwrap();
+        let (_, _, notes2) = prepare_launch(&d).unwrap();
+        assert!(notes2.iter().any(|n| n.contains("Cleaned copied settings.ini")), "{notes2:?}");
+        let cleaned = crate::gamesettings::Ini::load(&crate::gamesettings::settings_path(&data_dir));
+        assert_eq!(cleaned.get("foreign_key"), None);
+        assert_eq!(cleaned.get("water_quality"), Some("default"));
+        assert_eq!(cleaned.get("upscaler"), Some("default"));
+        assert_eq!(cleaned.get("revive_vendor"), Some("amd"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

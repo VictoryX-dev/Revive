@@ -24,7 +24,7 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let env_path = |k: &str| crate::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("REVIVE_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("REVIVE_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("REVIVE_GAME_DIR"), cache_dir, data_dir })
@@ -88,14 +88,31 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/VictoryX/<name>` (elsewhere the XDG or home cache).
+/// `<base>/ReVIve/<name>`. When resolving `"cache"` and `<base>/ReVIve/cache`
+/// does not yet exist, seamlessly moves an existing ReVIve-only legacy cache
+/// from `<base>/VictoryX/game/revive-cache` without ever touching
+/// `<base>/VictoryX/game/cache` or `<base>/VictoryX/game/data`.
+pub fn default_dir_in(base: &Path, name: &str) -> PathBuf {
+    let revive_root = base.join("ReVIve");
+    let target = revive_root.join(name);
+    if name == "cache" && !target.exists() {
+        let legacy_revive_cache = base.join("VictoryX").join("game").join("revive-cache");
+        if legacy_revive_cache.is_dir() {
+            let _ = std::fs::create_dir_all(&revive_root);
+            let _ = std::fs::rename(&legacy_revive_cache, &target);
+        }
+    }
+    target
+}
+
+/// `%LOCALAPPDATA%/ReVIve/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set REVIVE_CACHE_DIR and REVIVE_DATA_DIR")?;
-    Ok(base.join("VictoryX").join(name))
+    Ok(default_dir_in(&base, name))
 }
 
 #[cfg(test)]
@@ -209,5 +226,134 @@ mod tests {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
+    }
+
+    #[test]
+    fn default_dir_in_uses_revive_cache_and_data_folders() {
+        let base = scratch("revive-defaults");
+        std::fs::create_dir_all(&base).expect("scratch base");
+        assert_eq!(default_dir_in(&base, "cache"), base.join("ReVIve").join("cache"));
+        assert_eq!(default_dir_in(&base, "data"), base.join("ReVIve").join("data"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_dir_in_migrates_legacy_revive_cache_without_touching_victoryx_cache_or_data() {
+        let base = scratch("revive-cache-migration");
+        let vx_game = base.join("VictoryX").join("game");
+        let legacy_revive_cache = vx_game.join("revive-cache");
+        let foreign_cache = vx_game.join("cache");
+        let foreign_data = vx_game.join("data");
+
+        std::fs::create_dir_all(legacy_revive_cache.join("pipelines")).unwrap();
+        std::fs::write(legacy_revive_cache.join("shader-pack.bin"), b"revive-pack").unwrap();
+        std::fs::write(
+            legacy_revive_cache.join("pipelines").join("warm-manifest-v1.bin"),
+            b"revive-manifest",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(&foreign_cache).unwrap();
+        std::fs::write(foreign_cache.join("foreign.bin"), b"keep-foreign-cache").unwrap();
+        std::fs::create_dir_all(&foreign_data).unwrap();
+        std::fs::write(foreign_data.join("save.dat"), b"keep-foreign-data").unwrap();
+
+        let data_target = default_dir_in(&base, "data");
+        assert_eq!(data_target, base.join("ReVIve").join("data"));
+        // Resolving "data" must not move the cache yet or touch VictoryX\game\data.
+        assert!(legacy_revive_cache.is_dir());
+
+        let cache_target = default_dir_in(&base, "cache");
+        assert_eq!(cache_target, base.join("ReVIve").join("cache"));
+        assert!(cache_target.is_dir(), "legacy revive-cache moved to ReVIve/cache");
+        assert!(!legacy_revive_cache.exists(), "old revive-cache relocated");
+        assert_eq!(
+            std::fs::read(cache_target.join("shader-pack.bin")).unwrap(),
+            b"revive-pack"
+        );
+        assert_eq!(
+            std::fs::read(cache_target.join("pipelines").join("warm-manifest-v1.bin")).unwrap(),
+            b"revive-manifest"
+        );
+
+        // VictoryX\game\cache and VictoryX\game\data remain completely untouched.
+        assert_eq!(
+            std::fs::read(foreign_cache.join("foreign.bin")).unwrap(),
+            b"keep-foreign-cache"
+        );
+        assert_eq!(
+            std::fs::read(foreign_data.join("save.dat")).unwrap(),
+            b"keep-foreign-data"
+        );
+
+        // If ReVIve\cache already exists, a stale VictoryX\game\revive-cache is left untouched.
+        std::fs::create_dir_all(&legacy_revive_cache).unwrap();
+        std::fs::write(legacy_revive_cache.join("shader-pack.bin"), b"stale-pack").unwrap();
+        assert_eq!(default_dir_in(&base, "cache"), cache_target);
+        assert_eq!(
+            std::fs::read(cache_target.join("shader-pack.bin")).unwrap(),
+            b"revive-pack"
+        );
+        assert!(legacy_revive_cache.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_load_falls_back_to_legacy_victoryx_dirs_and_prefers_revive_dirs() {
+        let base = scratch("config-env-fallback");
+        let old_cache = base.join("old-cache");
+        let old_data = base.join("old-data");
+        let old_game = base.join("old-game");
+        let new_cache = base.join("new-cache");
+        let new_data = base.join("new-data");
+        let new_game = base.join("new-game");
+
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "REVIVE_CACHE_DIR",
+            "REVIVE_DATA_DIR",
+            "REVIVE_GAME_DIR",
+            "VICTORYX_CACHE_DIR",
+            "VICTORYX_DATA_DIR",
+            "VICTORYX_GAME_DIR",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
+
+        // SAFETY: only this test in `vx-core` calls `Config::load()`, and all
+        // original values are restored immediately below.
+        unsafe {
+            std::env::remove_var("REVIVE_CACHE_DIR");
+            std::env::remove_var("REVIVE_DATA_DIR");
+            std::env::remove_var("REVIVE_GAME_DIR");
+            std::env::set_var("VICTORYX_CACHE_DIR", &old_cache);
+            std::env::set_var("VICTORYX_DATA_DIR", &old_data);
+            std::env::set_var("VICTORYX_GAME_DIR", &old_game);
+        }
+        let legacy_cfg = Config::load().expect("loads from VICTORYX_* fallback");
+        assert_eq!(legacy_cfg.cache_dir, old_cache);
+        assert_eq!(legacy_cfg.data_dir, old_data);
+        assert_eq!(legacy_cfg.game_dir.as_deref(), Some(old_game.as_path()));
+
+        unsafe {
+            std::env::set_var("REVIVE_CACHE_DIR", &new_cache);
+            std::env::set_var("REVIVE_DATA_DIR", &new_data);
+            std::env::set_var("REVIVE_GAME_DIR", &new_game);
+        }
+        let revive_cfg = Config::load().expect("REVIVE_* overrides VICTORYX_*");
+        assert_eq!(revive_cfg.cache_dir, new_cache);
+        assert_eq!(revive_cfg.data_dir, new_data);
+        assert_eq!(revive_cfg.game_dir.as_deref(), Some(new_game.as_path()));
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

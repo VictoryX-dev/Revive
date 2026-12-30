@@ -409,13 +409,30 @@ impl Invocation {
         let mut env = env.clone();
         // The default is to prime the driver's cache too. An explicit
         // opt-out permits verified disk hits to bypass driver creation.
-        let disk_only = env.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("REVIVE_WARM_FROM_BLOBS") && matches!(v.trim(), "0" | "off")
-        });
-        for (name, value) in [("REVIVE_PRELOAD", "1"), ("REVIVE_WARM_FROM_BLOBS", if disk_only { "0" } else { "1" })] {
-            env.retain(|k, _| !k.eq_ignore_ascii_case(name));
-            env.insert(name.into(), value.into());
-        }
+        let is_warm_from_blobs = |k: &str| {
+            k.eq_ignore_ascii_case("REVIVE_WARM_FROM_BLOBS")
+                || k.eq_ignore_ascii_case("VICTORYX_WARM_FROM_BLOBS")
+        };
+        let is_preload = |k: &str| {
+            k.eq_ignore_ascii_case("REVIVE_PRELOAD") || k.eq_ignore_ascii_case("VICTORYX_PRELOAD")
+        };
+        let warm_setting = env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("REVIVE_WARM_FROM_BLOBS"))
+            .or_else(|| {
+                env.iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("VICTORYX_WARM_FROM_BLOBS"))
+            })
+            .map(|(_, v)| v.trim());
+        let disk_only = warm_setting.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+        env.retain(|k, _| !is_preload(k) && !is_warm_from_blobs(k));
+        env.insert("REVIVE_PRELOAD".into(), "1".into());
+        env.insert(
+            "REVIVE_WARM_FROM_BLOBS".into(),
+            if disk_only { "0" } else { "1" }.into(),
+        );
         Ok(Invocation {
             program: program.to_path_buf(),
             game,
@@ -2108,30 +2125,46 @@ mod tests {
 
     #[test]
     fn disk_only_is_explicit_and_handles_windows_variable_casing() {
-        let env = BTreeMap::from([("victoryx_warm_from_blobs".to_owned(), "0".to_owned())]);
-        let inv = Invocation::new(Some(Path::new("runtime.exe")), None, &env, Path::new("game.exe"), false).unwrap();
-        assert_eq!(inv.env["REVIVE_WARM_FROM_BLOBS"], "0");
-        assert_eq!(inv.env["REVIVE_PRELOAD"], "1");
+        for key in ["revive_warm_from_blobs", "victoryx_warm_from_blobs"] {
+            let env = BTreeMap::from([(key.to_owned(), "0".to_owned())]);
+            let inv =
+                Invocation::new(Some(Path::new("runtime.exe")), None, &env, Path::new("game.exe"), false).unwrap();
+            assert_eq!(inv.env["REVIVE_WARM_FROM_BLOBS"], "0", "{key}");
+            assert_eq!(inv.env["REVIVE_PRELOAD"], "1", "{key}");
+            assert_eq!(inv.env.len(), 2, "{key}");
+        }
+        // Primary REVIVE_* wins over legacy VICTORYX_* when both are present.
+        let both = BTreeMap::from([
+            ("revive_warm_from_blobs".to_owned(), "1".to_owned()),
+            ("victoryx_warm_from_blobs".to_owned(), "0".to_owned()),
+        ]);
+        let inv =
+            Invocation::new(Some(Path::new("runtime.exe")), None, &both, Path::new("game.exe"), false).unwrap();
+        assert_eq!(inv.env["REVIVE_WARM_FROM_BLOBS"], "1");
         assert_eq!(inv.env.len(), 2);
     }
 
     #[test]
     fn forces_the_two_switches_and_an_absolute_game_path() {
-        let env = BTreeMap::from([
-            ("victoryx_preload".to_owned(), "0".to_owned()),
-            ("REVIVE_OTHER".to_owned(), "x".to_owned()),
-        ]);
-        let inv = Invocation::new(Some(Path::new("runtime.exe")), None, &env, Path::new("game.exe"), false).unwrap();
-        assert_eq!(
-            inv.env,
-            BTreeMap::from([
+        for preload_key in ["revive_preload", "victoryx_preload"] {
+            let env = BTreeMap::from([
+                (preload_key.to_owned(), "0".to_owned()),
                 ("REVIVE_OTHER".to_owned(), "x".to_owned()),
-                ("REVIVE_PRELOAD".to_owned(), "1".to_owned()),
-                ("REVIVE_WARM_FROM_BLOBS".to_owned(), "1".to_owned()),
-            ])
-        );
-        assert!(inv.game.is_absolute());
-        assert!(Invocation::new(None, None, &env, Path::new("game.exe"), false).is_err());
+            ]);
+            let inv =
+                Invocation::new(Some(Path::new("runtime.exe")), None, &env, Path::new("game.exe"), false).unwrap();
+            assert_eq!(
+                inv.env,
+                BTreeMap::from([
+                    ("REVIVE_OTHER".to_owned(), "x".to_owned()),
+                    ("REVIVE_PRELOAD".to_owned(), "1".to_owned()),
+                    ("REVIVE_WARM_FROM_BLOBS".to_owned(), "1".to_owned()),
+                ]),
+                "{preload_key}"
+            );
+            assert!(inv.game.is_absolute());
+            assert!(Invocation::new(None, None, &env, Path::new("game.exe"), false).is_err());
+        }
     }
 
     #[test]
@@ -2632,7 +2665,7 @@ mod tests {
             Some(path_dxc)
         );
         assert_eq!(find_dxc_with(None, None, None, None, None), None);
-        assert!(managed_dxc_dir().ends_with(Path::new("VictoryX").join("tools").join("dxc-1.8.2502")));
+        assert_eq!(managed_dxc_dir(), crate::settings::app_dir().join("tools").join("dxc-1.8.2502"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

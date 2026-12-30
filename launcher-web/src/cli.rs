@@ -22,8 +22,8 @@ Options:
   --cache-dir <folder>              with the commands above: this REVIVE_CACHE_DIR instead of the saved one; not saved
   -h, --help                        this text
 
-Settings: %LOCALAPPDATA%\\VictoryX\\launcher.toml; the game's data and the runtime's isolated cache:
-%LOCALAPPDATA%\\VictoryX\\game\\{data,revive-cache}";
+Settings: %LOCALAPPDATA%\\ReVIve\\launcher.toml; the game's isolated data and cache:
+%LOCALAPPDATA%\\ReVIve\\{data,cache}";
 
 /// What the command line changes of the saved settings for one headless
 /// command (never saved).
@@ -229,6 +229,7 @@ fn launch_plan(o: &Overrides, state: &mut State) -> Result<session::Derived, Str
     let mut user = o.apply(UserSettings::load());
     let mut hashes = HashCache::default();
     let d = crate::core::derive(&hw, &user, state, &mut hashes);
+    let _ = crate::core::reconcile_game_settings_in(&hw, &d, &d.facts.paths.data_dir);
     if *o == Overrides::default() && session::launch_blockers(&d).is_empty()
         && let Some(pick) = crate::core::first_tune(&hw, &user, state, &d)
     {

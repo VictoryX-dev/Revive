@@ -43,6 +43,10 @@ fn why_rows(c: &Core) -> Vec<Value> {
 }
 
 pub fn view(c: &mut Core) -> Value {
+    c.poll_sdk_install();
+    if !c.running() && !c.copying() && !c.preparing() && !c.game_page.dirty() {
+        c.reconcile_game_settings();
+    }
     let blockers = crate::session::launch_blockers(&c.d);
     let running = c.running();
     let first = !c.cache_filled();

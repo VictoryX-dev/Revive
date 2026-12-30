@@ -357,7 +357,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 /// there (as `crate::modules::gameinput` looks), else one beside revive-runtime.exe.
 fn controls_path() -> PathBuf {
     let mut places = Vec::new();
-    if let Ok(p) = std::env::var("REVIVE_CONTROLS_INI")
+    if let Ok(p) = vx_core::env::var("REVIVE_CONTROLS_INI")
         && !p.trim().is_empty()
     {
         places.push(PathBuf::from(p.trim()));
@@ -496,7 +496,7 @@ fn nearest(o: &Start, value: &str) -> Option<usize> {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => vx_core::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
     }
 }

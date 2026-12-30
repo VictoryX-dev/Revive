@@ -123,7 +123,7 @@ impl SdkKind {
     }
 
     /// Subfolder name for SDKs that support `<runtime_dir>\<sub_dir>` and
-    /// `%LOCALAPPDATA%\VictoryX\sdk\<sub_dir>` fallback.
+    /// `%LOCALAPPDATA%\ReVIve\sdk\<sub_dir>` fallback.
     pub fn fallback_subdir(self) -> Option<&'static str> {
         match self {
             Self::Dlss => Some("dlss"),
@@ -558,10 +558,10 @@ fn unique_suffix(prefix: &str, suffix: &str) -> String {
     format!("{prefix}-{}-{nanos}{suffix}", std::process::id())
 }
 
-/// `%LOCALAPPDATA%\VictoryX\sdk\<sub_dir>` fallback root for DLSS, XeSS, and FidelityFX.
+/// `%LOCALAPPDATA%\ReVIve\sdk\<sub_dir>` fallback root for DLSS, XeSS, and FidelityFX.
 pub fn fallback_sdk_dir(local_appdata: &Path, kind: SdkKind) -> Option<PathBuf> {
     kind.fallback_subdir()
-        .map(|sub| local_appdata.join("VictoryX").join("sdk").join(sub))
+        .map(|sub| local_appdata.join("ReVIve").join("sdk").join(sub))
 }
 
 /// Checks whether `dir` (or its nearest existing ancestor directory, without creating `dir` as a
@@ -598,7 +598,7 @@ pub struct TargetResolution {
 /// Resolves the installation folder for `kind`:
 /// - `Dlss` / `Xess` / `FidelityFx`: prefers `<runtime_dir>\<sub_dir>` when `runtime_dir` exists
 ///   and is writable (or an explicit custom override different from fallback when writable), else
-///   falls back to `%LOCALAPPDATA%\VictoryX\sdk\<sub_dir>`.
+///   falls back to `%LOCALAPPDATA%\ReVIve\sdk\<sub_dir>`.
 /// - `Agility`: `<runtime_dir>\D3D12\` (requires writable `runtime_dir`).
 /// - `Sdl3`: `<runtime_dir>\` (requires writable `runtime_dir`).
 pub fn resolve_target_dir(
@@ -1812,7 +1812,7 @@ mod tests {
         let sdl = resolve_target_dir(SdkKind::Sdl3, Some(&rt), &appdata, None).unwrap();
         assert_eq!(sdl, TargetResolution { dir: rt.clone(), used_fallback: false });
 
-        // Missing runtime_dir: upscaler SDKs fall back to %LOCALAPPDATA%\VictoryX\sdk\<sub_dir>;
+        // Missing runtime_dir: upscaler SDKs fall back to %LOCALAPPDATA%\ReVIve\sdk\<sub_dir>;
         // Agility and SDL3 require runtime_dir.
         for (kind, sub) in [
             (SdkKind::Dlss, "dlss"),
@@ -1821,7 +1821,7 @@ mod tests {
         ] {
             let res = resolve_target_dir(kind, None, &appdata, None).unwrap();
             assert!(res.used_fallback);
-            assert_eq!(res.dir, appdata.join("VictoryX").join("sdk").join(sub));
+            assert_eq!(res.dir, appdata.join("ReVIve").join("sdk").join(sub));
         }
         assert!(resolve_target_dir(SdkKind::Agility, None, &appdata, None).is_err());
         assert!(resolve_target_dir(SdkKind::Sdl3, None, &appdata, None).is_err());
@@ -1844,7 +1844,7 @@ mod tests {
 
             let res_dlss = res_dlss.unwrap();
             assert!(res_dlss.used_fallback);
-            assert_eq!(res_dlss.dir, appdata.join("VictoryX").join("sdk").join("dlss"));
+            assert_eq!(res_dlss.dir, appdata.join("ReVIve").join("sdk").join("dlss"));
             assert!(res_agility.is_err());
             assert!(res_sdl.is_err());
         }

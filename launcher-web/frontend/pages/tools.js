@@ -1,7 +1,7 @@
 // Tools: Fix problems, Crashes & logs, Saves, This PC and Advanced (app/pages.rs's tools page).
 // Commands: src/commands/tools.rs. The tab, the open folds, the log's filter and the variables'
 // filter are this page's own state; everything else comes from tools_view.
-import { t } from '../js/i18n.js';
+import { t, tb } from '../js/i18n.js';
 
 const TABS = [
   { id: 'fix', name: 'Fix problems' },
@@ -406,8 +406,8 @@ export function mount(el, api, opts = {}) {
       <div class="tl-plabel">${esc(p.label)}</div>
       <div class="tl-pinput"><input class="field mono" data-path="${p.id}" value="${esc(p.value ?? '')}" placeholder="${esc(p.auto ? `auto: ${p.auto}` : '(not found)')}" spellcheck="false">
         ${sdkBtn}${ui.btn('Browse…', { kind: 'sm', act: 'browse', data: { id: p.id } })}${ui.btn('auto', { kind: 'sm ghost', act: 'auto', data: { id: p.id }, title: 'Use the discovered path', disabled: p.value == null })}</div>
-      <div class="tl-check ${p.check.kind}">${esc(sdkActive ? (sdk.job.step_label || 'Downloading…') : p.check.text)}${found}</div>
-      ${p.hash ? `<div class="faint mono">${esc(p.hash)}</div>` : ''}${p.note ? `<div class="faint tl-small">${esc(p.note)}</div>` : ''}</div>`;
+      <div class="tl-check ${p.check.kind}">${esc(sdkActive ? (sdk.job.step_label || 'Downloading…') : tb(p.check.text))}${found}</div>
+      ${p.hash ? `<div class="faint mono">${esc(p.hash)}</div>` : ''}${p.note ? `<div class="faint tl-small">${esc(tb(p.note))}</div>` : ''}</div>`;
   };
 
   const extraBody = (x) => {
