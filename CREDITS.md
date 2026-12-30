@@ -537,6 +537,13 @@ The following were adapted from Xiaohu (GPL-3.0-or-later) for this runtime.
     which this runtime has no counterpart of; its 10 s recent window is used for the order only.
   - Not taken: `BOGDY_COPY_SLAB_REUSE` (tied to an unexplained GPU hang there) and the changes
     that alter the picture (anisotropy, night shadow levels).
+  - From later VIctory Bogdy V3.1.0 (`ByBogdy/victory-bogdy`, GPL-3.0-only, used under GPLv3):
+    the DualSense `Weak` (`0x26`) trigger vibration amplitude clamp (`<= 2`) in
+    `runtime/crates/vx-hle/src/modules/gameinput/ps5_trigger.rs`, and dropping
+    `CARGO_PKG_VERSION` from `shader_cache::build()` (extended here to hash `pipeline.rs`
+    directly so `NativeMeta` edits still invalidate stale caches). Not taken:
+    `BOGDY_CACHE_PURGE_AFTER_TDR`, which targets a loose-file layout rather than ReVIve's
+    append-only `pack.data`/`pack.index`.
 
 ## Upload and streamed-buffer allocation ideas from Xiaohu (GPL-3.0-or-later)
 
@@ -575,6 +582,45 @@ The following work was adapted for this build under GPL-3.0-or-later.
   [VODKA #4360](https://github.com/skuza-oss/vodka/pull/4360), integrated in
   [ae22008](https://github.com/skuza-oss/vodka/commit/ae220087fe4f3a239ae85b5e062467bb7e8b3201)
   (GPL-3.0-or-later).
+
+## Community VRAM, shader, water, and CPU picks, 2026-12-30
+
+The following verified contributions were adapted under GPL-3.0-or-later (each ported file
+retains its attribution comment):
+
+- **VODKA** (`https://github.com/skuza-oss/vodka`, GPL-3.0-or-later): road parallax UV
+  derivative hoisting (`#1566`, `9bd9f87`), DXIL quad-derivative unary opcode lane-dependency
+  classification and replacement shader specular/shadow-mask arithmetic fixes (`1b022a5`,
+  `951bb66`, `02b49c4`), `fold_uniform_wave_reads` live-block walk, shadow-pipeline compile
+  waits (`VICTORYX_SHADOW_WAIT`), comparison-sampler mip-bias `reduction == 1` filter check
+  (`#4160`), contiguous bundle tail preservation (`#4007`), hybrid-CPU stream worker topology
+  (`#4905`), VRAM pressure bounce decay + `wcdemand` commit underflow guards (`ccc1da2`,
+  `4bda76b`), per-worker DirectStorage `inflate_cache` spare buffer reuse (`eaee8e6`), and
+  rectangle/foreign-window presentation guards (`de38e0d`).
+- **vodka-rdna** (`https://github.com/VGLALALA/vodka-rdna`, GPL-3.0-or-later): `<= 512 MiB`
+  split alias-pool heaps (`#442`, `VICTORYX_ALIAS_HEAP_MAX_MB`, adapted with minimum-growth
+  placement while keeping AMD 3-heap Tier-1 separation), retired-heap low WDDM residency
+  (`VICTORYX_ALIAS_OLD_HEAPS_LOW`), segregated fullest-first 2 MiB RT slabs and staging-slab
+  LIFO evacuation (`VICTORYX_RT_COMPACT_SEGREGATE`, `VICTORYX_RT_SLAB_MB`), segregated sparse
+  tile/RT card heap kinds and `VICTORYX_GEOMETRY_CHUNK_MB`, placed-texture unmap/drop eviction
+  (`02b78ae`, `VICTORYX_PLACED_UNMAP_EVICT`, `VICTORYX_PLACED_DROP_EVICT`), comparison sampler
+  reduction-bit replacement (`b2dfd4a`), far-lamp cube-array lowering (`dcc44c2`,
+  `VICTORYX_CUBE_ARRAYS`), and foreign mod window filtering (`bfdcf45`).
+- **tequila** (`https://github.com/recompdev/tequila`, GPL-3.0-or-later): SSE4a `insertq` to
+  native SSE2 thunk patching and decoded instruction cache on Intel CPUs
+  (`VICTORYX_PATCH_INSERTQ`, `VICTORYX_INSN_CACHE`), parallel EcoQoS-exempt descriptor heap pass
+  (`9837a4c`, `VICTORYX_PARALLEL_HEAP_PASS`, adapted with normal thread priority and
+  golden-ratio chunk striding), and 256-byte padded D3D12 phone-photo readback row-pitch
+  correction (`5caa26f`).
+- **larp-more-better** (`https://github.com/larp-more-better/larp-more-better`,
+  GPL-3.0-or-later): full-resolution RT water reflection temporal resolve indirect record
+  recovery (`draw/water.rs`) and `256×` `DepthBias` scaling for `D16_UNORM_S8_UINT` hosted as
+  `D24_UNORM_S8_UINT` (`VICTORYX_D16_BIAS`).
+- **Sauce** (`GPL-3.0-or-later`, community fork of `larpcity/larp`): 64-way cache-line-aligned
+  sharded placed-texture lookup tables (`ffcf29b`, `VICTORYX_SHARDED_TEX_TABLES`), per-recording
+  depth-plane view slot leasing with fence-retired overflow heap spill (`af3b826`,
+  `VICTORYX_DEPTH_PLANE_LEASE`), and copy-queue resident-before-tiles + `texture_send` overlap
+  (`5fd1990`, `b34bfb9`).
 
 This combined runtime is distributed under GPL version 3, including the
 GPL-3.0-only contributions listed above. ReVIve’s own contributions remain

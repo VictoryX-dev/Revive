@@ -145,6 +145,7 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
+mod sharded_map;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
@@ -173,7 +174,7 @@ mod writers;
 pub use host::{
     alt_enter, on_alt_enter, on_background_thread, on_clear_background_thread,
     on_clear_background_thread_handle, on_every_report, on_failure, on_frame_thread, on_report,
-    set_borderless, set_frame_threads,
+    set_borderless, set_frame_threads, set_stream_topology,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

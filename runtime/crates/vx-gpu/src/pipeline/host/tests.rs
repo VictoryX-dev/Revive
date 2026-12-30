@@ -121,3 +121,58 @@ fn a_geometry_material_and_a_shadow_foresee_what_the_title_creates_next() {
     assert!(GraphicsState { depth_format: DXGI_FORMAT_D16_UNORM, ..material() }.foreseen().is_none());
     assert!(GraphicsState { samples: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..material() }.foreseen().is_none());
 }
+
+#[test]
+fn d16_s8_depth_bias_scales_in_both_subobject_orders() {
+    use super::{D16_S8, d16_bias};
+
+    #[repr(C)]
+    struct RastSub {
+        kind: u32,
+        desc: D3D12_RASTERIZER_DESC,
+    }
+    #[repr(C)]
+    struct DsvSub {
+        kind: u32,
+        format: u32,
+    }
+
+    let rast = RastSub {
+        kind: 10,
+        desc: D3D12_RASTERIZER_DESC { DepthBias: -3, ..Default::default() },
+    };
+    let d16 = DsvSub { kind: 16, format: D16_S8 };
+    let d16_unorm = DsvSub { kind: 16, format: DXGI_FORMAT_D16_UNORM.0 as u32 };
+    let d32 = DsvSub { kind: 16, format: 40 }; // DXGI_FORMAT_D32_FLOAT
+
+    // Rasterizer before DSV format
+    let mut g = GraphicsState::default();
+    unsafe {
+        assert!(g.read(10, (&rast as *const RastSub).cast()));
+        assert_eq!(g.rasterizer.DepthBias, -3);
+        assert!(g.read(16, (&d16 as *const DsvSub).cast()));
+    }
+    assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+    assert_eq!(g.rasterizer.DepthBias, -768);
+
+    // DSV format before rasterizer
+    let mut g = GraphicsState::default();
+    unsafe {
+        assert!(g.read(16, (&d16 as *const DsvSub).cast()));
+        assert!(g.read(10, (&rast as *const RastSub).cast()));
+    }
+    assert_eq!(g.rasterizer.DepthBias, -768);
+
+    // D32_FLOAT (40) and native D16_UNORM (55) stay unscaled
+    for unscaled in [&d32, &d16_unorm] {
+        let mut g = GraphicsState::default();
+        unsafe {
+            assert!(g.read(16, (unscaled as *const DsvSub).cast()));
+            assert!(g.read(10, (&rast as *const RastSub).cast()));
+        }
+        assert_eq!(g.rasterizer.DepthBias, -3);
+    }
+
+    assert_eq!(d16_bias(i32::MAX), i32::MAX);
+    assert_eq!(d16_bias(i32::MIN), i32::MIN);
+}

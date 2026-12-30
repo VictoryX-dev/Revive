@@ -467,6 +467,28 @@ const RUNTIME_ONLY: &[&str] = &[
     // read on present and frame-reset paths only; no pipeline description sees them.
     "VICTORYX_MOVED_OUT",
     "VICTORYX_POOL_GO_FIRST",
+    // Community rollup verified runtime-only switches: sharded placed-texture
+    // tables, unmap/drop eviction, depth-plane slot leasing, RT slab sizing and
+    // segregation, split alias-pool heap caps and retired-heap low residency,
+    // geometry tile chunk sizing, adaptive VRAM band mip dropping, shadow
+    // pipeline compile waits, parallel heap pass, Intel AVX2 SIMD, and loader
+    // SSE4a `insertq` thunk / decode caching. (`VICTORYX_D16_BIAS` and
+    // `VICTORYX_CUBE_ARRAYS` intentionally stay out because they alter PSOs/DXIL.)
+    "VICTORYX_ALIAS_HEAP_MAX_MB",
+    "VICTORYX_ALIAS_OLD_HEAPS_LOW",
+    "VICTORYX_DEPTH_PLANE_LEASE",
+    "VICTORYX_GEOMETRY_CHUNK_MB",
+    "VICTORYX_INSN_CACHE",
+    "VICTORYX_INTEL_SIMD",
+    "VICTORYX_PARALLEL_HEAP_PASS",
+    "VICTORYX_PATCH_INSERTQ",
+    "VICTORYX_PLACED_DROP_EVICT",
+    "VICTORYX_PLACED_UNMAP_EVICT",
+    "VICTORYX_RT_COMPACT_SEGREGATE",
+    "VICTORYX_RT_SLAB_MB",
+    "VICTORYX_SHADOW_WAIT",
+    "VICTORYX_SHARDED_TEX_TABLES",
+    "VICTORYX_VRAM_ADAPTIVE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
@@ -795,6 +817,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
     ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
     ("draw.rs", include_str!("../draw.rs")),
+    ("draw/water.rs", include_str!("../draw/water.rs")),
     ("formatviews.rs", include_str!("../formatviews.rs")),
     ("halves.rs", include_str!("../halves.rs")),
     ("indirect.rs", include_str!("../indirect.rs")),
@@ -838,6 +861,7 @@ pub(crate) const SHADER_DATA_SOURCES: &[(&str, &str)] = &[
     ("emit/by_hash/chosen_samplers.rs", include_str!("../../../vx-shader/src/emit/by_hash/chosen_samplers.rs")),
     ("emit/by_hash/code.rs", include_str!("../../../vx-shader/src/emit/by_hash/code.rs")),
     ("emit/by_hash/counted_views.rs", include_str!("../../../vx-shader/src/emit/by_hash/counted_views.rs")),
+    ("emit/by_hash/cube_arrays.rs", include_str!("../../../vx-shader/src/emit/by_hash/cube_arrays.rs")),
     ("emit/by_hash/defrag_scan.rs", include_str!("../../../vx-shader/src/emit/by_hash/defrag_scan.rs")),
     ("emit/by_hash/exchanged_adds.rs", include_str!("../../../vx-shader/src/emit/by_hash/exchanged_adds.rs")),
     ("emit/by_hash/fog_tile_bounds.rs", include_str!("../../../vx-shader/src/emit/by_hash/fog_tile_bounds.rs")),

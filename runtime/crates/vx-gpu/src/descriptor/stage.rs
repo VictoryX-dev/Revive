@@ -617,7 +617,7 @@ static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    invalidate(start, end, true);
+    invalidate((start < end).then_some((start, end)).into_iter(), true);
 }
 
 /// What `crate::resource::object_at` or the texture registry
@@ -626,7 +626,14 @@ pub(crate) fn changed(start: u64, end: u64) {
 /// there answer no more, as with [`changed`], but the buffer answers keep
 /// ([`buffer_seq`]).
 pub(crate) fn placed_texture_changed(address: u64) {
-    invalidate(address, address.saturating_add(1), false);
+    placed_textures_changed(&[address]);
+}
+
+/// [`placed_texture_changed`] for every address of a batch, told as one
+/// change (the pager's unmap evicts placed textures in batches:
+/// `crate::resource::PlacedEvicted`). Leaves [`BUFFER_SEQ`] untouched.
+pub(crate) fn placed_textures_changed(addresses: &[u64]) {
+    invalidate(addresses.iter().filter_map(|&at| Some((at, at.checked_add(1)?))), false);
 }
 
 /// The texture a mip handle shows (`crate::texevents`' handle entry) is
@@ -715,11 +722,32 @@ fn count_change(seq: &AtomicU64, buffers: &AtomicU64, buffer: bool) -> u64 {
     seq.fetch_add(1, SeqCst) + 1
 }
 
-/// The counts and the log moved for a change of `[start, end)`, then the
-/// views it meets cleared; `buffer`: a buffer's host copy changed, not
+/// Appends one batch's ranges under count `seq`. Old batches leave whole:
+/// a cursor never sees only the tail of one ([`changes_in`]).
+fn record_changes(log: &mut VecDeque<(u64, u64, u64)>, seq: u64, ranges: impl Iterator<Item = (u64, u64)>) {
+    for (start, end) in ranges {
+        if log.len() == LOG {
+            let oldest = log[0].0;
+            if oldest == seq {
+                // One change exceeds the entire history. Conservatively
+                // report overlap everywhere until this count expires.
+                log.clear();
+                log.push_back((seq, 0, u64::MAX));
+                return;
+            }
+            while log.front().is_some_and(|c| c.0 == oldest) {
+                log.pop_front();
+            }
+        }
+        log.push_back((seq, start, end));
+    }
+}
+
+/// The counts and the log moved for a batch of `[start, end)` changes, then
+/// the views they meet cleared; `buffer`: a buffer's host copy changed, not
 /// only a texture's.
-fn invalidate(start: u64, end: u64, buffer: bool) {
-    if end <= start {
+fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone, buffer: bool) {
+    if ranges.clone().next().is_none() {
         return;
     }
     {
@@ -727,17 +755,17 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = count_change(&SEQ, &BUFFER_SEQ, buffer);
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        record_changes(&mut log, seq, ranges.clone());
     }
-    clear_meeting(start, end);
+    clear_meeting_ranges(ranges.clone());
     // The views of per-frame memory it meets: their slots are their sets'
     // no more. None lies outside the memory the sets' views have lain in.
     // (Read after the count: a view made there meanwhile sees the change
     // in the log, [`FrameSet::add`].)
-    if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
+    let from = FRAMED_FROM.load(SeqCst);
+    let to = FRAMED_TO.load(SeqCst);
+    let ranges = ranges.filter(|&(start, end)| from < end && start < to);
+    if ranges.clone().next().is_none() {
         count(N::PastFrames);
         return;
     }
@@ -747,7 +775,11 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
     for set in sets {
         let inner = set.inner.lock();
         count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
+        for f in inner
+            .framed
+            .iter()
+            .filter(|f| ranges.clone().any(|(start, end)| f.range.0 < end && start < f.range.1))
+        {
             if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
                 moved_now();
                 count(N::Cleared);
@@ -759,35 +791,43 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
 /// The views kept by entry or by address whose range meets `[start, end)`
 /// answer no more. Called after the change was counted.
 fn clear_meeting(start: u64, end: u64) {
+    clear_meeting_ranges(std::iter::once((start, end)));
+}
+
+fn clear_meeting_ranges(ranges: impl Iterator<Item = (u64, u64)> + Clone) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
     if let Some(ranged) = RANGED.lock().as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                if let Some(e) = entry_made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
                 }
-            }
-        });
-        count_n(N::Looked, looked);
-        count_n(N::Searched, searched);
+            });
+            count_n(N::Looked, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The same for the entries of placed textures and mip handles.
     if let Some(ranged) = RANGED_ENTRIES.lock().as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
                 }
-            }
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
@@ -797,14 +837,16 @@ fn clear_meeting(start: u64, end: u64) {
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
     if let Some(ranged) = RANGED_PLACED.lock().as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |_, kept| {
-            if !kept.met.swap(true, AcqRel) {
-                moved_now();
-                count(N::MetPlaced);
-            }
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges {
+            let (looked, searched) = ranged.meeting(start, end, |_, kept| {
+                if !kept.met.swap(true, AcqRel) {
+                    moved_now();
+                    count(N::MetPlaced);
+                }
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
 }
 
@@ -3302,5 +3344,33 @@ mod tests {
             rw_elapsed.as_nanos() as f64 / total,
             mutex_elapsed.as_secs_f64() / rw_elapsed.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn history_drops_whole_batches_and_bounds_overflow() {
+        let mut log = VecDeque::new();
+        record_changes(&mut log, 1, [(1, 2), (3, 4)].into_iter());
+        record_changes(&mut log, 2, (0..LOG - 2).map(|_| (5, 6)));
+        record_changes(&mut log, 3, std::iter::once((7, 8)));
+        assert_eq!(log.front().unwrap().0, 2);
+        record_changes(&mut log, 4, (0..=LOG).map(|_| (1, 2)));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0], (4, 0, u64::MAX));
+    }
+
+    #[test]
+    fn a_batch_of_placed_textures_is_one_change_of_its_addresses_without_moving_buffer_seq() {
+        let addr = 0x7_0000_0000_u64;
+        placed_textures_changed(&[]);
+        let start = seq();
+        let raw_buf_before = BUFFER_SEQ.load(SeqCst);
+        placed_textures_changed(&[addr, addr + 128, u64::MAX]);
+        let after = seq();
+        assert!(after > start);
+        assert_eq!(BUFFER_SEQ.load(SeqCst), raw_buf_before);
+        if let Some(told) = changes_in(start, after) {
+            assert!(told.contains(&(addr, addr + 1)) && told.contains(&(addr + 128, addr + 129)));
+            assert!(told.iter().all(|&(a, b)| a < b));
+        }
     }
 }

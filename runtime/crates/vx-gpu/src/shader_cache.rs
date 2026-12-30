@@ -807,8 +807,9 @@ pub(crate) fn counts() -> (u64, u64) {
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`vx_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with.
+/// program's key takes its own), of this file and `pipeline.rs` (the entries'
+/// encoding and `NativeMeta` store scanning), and of the translation settings
+/// it runs with. Unrelated `CARGO_PKG_VERSION` bumps keep warm caches valid.
 pub(crate) fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -820,11 +821,14 @@ pub(crate) fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in vx_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        for source in vx_shader::sources()
+            .iter()
+            .copied()
+            .chain([include_str!("shader_cache.rs"), include_str!("pipeline.rs")])
+        {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         crate::descriptor::host::probe_view_limit();
         hash.update(&vx_shader::emit::view_heap_limit().to_le_bytes());

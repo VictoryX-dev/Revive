@@ -2235,9 +2235,8 @@ impl Store {
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked != 0
-            && let Some([heaps, taken]) = crate::texheap::bytes()
+            && let Some(mut free) = counted_free_for(f.used > f.target(), going, crate::texheap::bytes())
         {
-            let mut free = heaps.saturating_sub(taken) + going;
             while free < asked {
                 let Some(bytes) = self.drop_next(frame, keep_hot()) else { break };
                 free += bytes;
@@ -2304,6 +2303,21 @@ impl Store {
         self.evicted.push(s.hosted);
         Some(bytes)
     }
+}
+
+/// Counts bytes already freed toward [`Store::trim`]'s reserve ask: when live
+/// VRAM usage exceeds `target()` (`over_target`), fragmented suballocator holes
+/// inside existing texture heaps do not return memory to WDDM and are ignored
+/// (`0`), counting only in-flight `going` drops so kept mips actually evict.
+#[inline]
+fn counted_free_for(over_target: bool, going: u64, texheap_bytes: Option<[u64; 2]>) -> Option<u64> {
+    let free = if over_target {
+        0
+    } else {
+        let [heaps, taken] = texheap_bytes?;
+        heaps.saturating_sub(taken)
+    };
+    Some(free.saturating_add(going))
 }
 
 /// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): the keys of [`Store::kept`] at or
@@ -4861,5 +4875,17 @@ mod read_pool_tests {
         let fourth = pooled(small).expect("pooled");
         assert_eq!(fourth.at, at);
         assert!(whole_block_is_zero(&fourth));
+    }
+
+    #[test]
+    fn over_target_trim_ignores_fragmented_texheap_holes() {
+        use super::counted_free_for;
+        const MIB: u64 = 1 << 20;
+        // Over target: holes (512 MiB) do NOT count; only in-flight drops (64 MiB) do.
+        assert_eq!(counted_free_for(true, 64 * MIB, Some([2048 * MIB, 1536 * MIB])), Some(64 * MIB));
+        assert_eq!(counted_free_for(true, 0, None), Some(0));
+        // Under target: holes count alongside in-flight drops to avoid needless thrashing.
+        assert_eq!(counted_free_for(false, 64 * MIB, Some([2048 * MIB, 1536 * MIB])), Some(576 * MIB));
+        assert_eq!(counted_free_for(false, 64 * MIB, None), None);
     }
 }

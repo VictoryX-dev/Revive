@@ -396,6 +396,7 @@ pub(crate) extern "system" fn wait(
         vx_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::finer_textures::tick();
+        crate::resource::reap_evicted_held_tick();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

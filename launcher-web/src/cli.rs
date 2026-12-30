@@ -307,14 +307,28 @@ pub fn launch(o: &Overrides) -> ExitCode {
     if !running.discarded.is_empty() {
         println!("Discarded inherited values for {}.", running.discarded.join(", "));
     }
+    finish_launch(&running.rx)
+}
+
+fn finish_launch(rx: &std::sync::mpsc::Receiver<process::Event>) -> ExitCode {
+    let mut code = None;
     loop {
-        match running.rx.recv() {
+        match rx.recv() {
             Ok(process::Event::Line(l)) => println!("{l}"),
-            Ok(process::Event::Exit(code)) => {
+            Ok(process::Event::Exit(c)) => code = Some(c),
+            Ok(process::Event::OutputDone) => {
+                let code = code.flatten();
                 println!("exit code: {code:?}");
                 return ExitCode::from(code.map_or(1, |c| (c & 0xFF) as u8));
             }
-            Err(_) => return ExitCode::FAILURE,
+            Err(_) => {
+                if code.is_some() {
+                    let code = code.flatten();
+                    println!("exit code: {code:?}");
+                    return ExitCode::from(code.map_or(1, |c| (c & 0xFF) as u8));
+                }
+                return ExitCode::FAILURE;
+            }
         }
     }
 }
@@ -365,5 +379,27 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown argument")
         );
+    }
+
+    #[test]
+    fn finish_launch_preserves_exit_code_on_output_done_or_early_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(process::Event::Exit(Some(7))).unwrap();
+        tx.send(process::Event::OutputDone).unwrap();
+        assert_eq!(finish_launch(&rx), ExitCode::from(7));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(process::Event::Exit(Some(0))).unwrap();
+        drop(tx);
+        assert_eq!(finish_launch(&rx), ExitCode::from(0));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(process::Event::Exit(Some(9))).unwrap();
+        drop(tx);
+        assert_eq!(finish_launch(&rx), ExitCode::from(9));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        assert_eq!(finish_launch(&rx), ExitCode::FAILURE);
     }
 }

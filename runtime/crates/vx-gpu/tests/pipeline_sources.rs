@@ -84,6 +84,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("rr", "DLSS Ray Reconstruction guide capture at draws and dispatches, not shader/PSO naming"),
     ("safecopy", "safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
+    ("sharded_map", "64-way cache-line-aligned sharded placed-texture address tables"),
     ("sharpen", "post-process sharpening pass"),
     ("shows", "diagnostics-only descriptor inspection formatting"),
     ("skinstat", "diagnostics-only skinned mesh draw counters"),

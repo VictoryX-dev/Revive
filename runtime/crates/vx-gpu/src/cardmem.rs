@@ -258,15 +258,19 @@ impl Pressure {
     /// Steps by one frame's figures; returns the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(BOUNCE_FRAMES) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower < BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
+                self.since_lower = u32::MAX;
                 self.level += 1;
                 return Some(self.level);
             }
@@ -282,9 +286,6 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
             return Some(self.level);
         }
         None
@@ -555,6 +556,33 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// Select the requested mip drop for this band using measured VRAM pressure.
+/// The title handles actual streaming and resource lifetime; this is a hint,
+/// not a hard memory cap. Disable for comparison with `VICTORYX_VRAM_ADAPTIVE=0`.
+pub fn band_drop(band: u32) -> u32 {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("VICTORYX_VRAM_ADAPTIVE")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    band_drop_for(band, texture_drop(), pressure_level(), enabled)
+}
+
+fn band_drop_for(band: u32, requested: u32, pressure: u32, enabled: bool) -> u32 {
+    let adaptive = if !enabled {
+        0
+    } else {
+        match pressure {
+            0 => 0,
+            1 => u32::from(band <= 1),
+            2 => u32::from(band <= 2),
+            3 => 1 + u32::from(band <= 1),
+            _ => MOST_TEXTURE_DROP,
+        }
+    };
+    requested.min(MOST_TEXTURE_DROP).max(adaptive)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -1030,6 +1058,16 @@ fn share_under(wine: bool) -> u64 {
     if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
 }
 
+/// Whether the card's live budget is under [`SHARE_UNDER`], used to size
+/// streamed-geometry tile chunks and heaps.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
 /// The budget under which small host copies pack into shared 256 KiB heaps on
 /// AMD cards (`crate::copyheaps`, [`pack_copies`]): covers 8–16 GB AMD GPUs
 /// (whose DXGI budget sits under 17 GiB) to eliminate AMD's 256 KiB minimum
@@ -1344,6 +1382,58 @@ mod tests {
             assert_eq!(p.step(calm), None);
         }
         assert_eq!(p.step(calm), Some(3));
+    }
+
+    #[test]
+    fn pressure_bounce_backoff_decays_after_calm_even_above_zero() {
+        let over_budget = Sample { refused: 0, pool_milli: 0, card_floor: MOST_PRESSURE };
+        let calm = Sample { refused: 0, pool_milli: 0, card_floor: 0 };
+        let mut p = Pressure::default();
+        // Raise to 1, lower to 0, re-raise quickly to bump bounces to 1.
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        for _ in 0..LOWER_FRAMES {
+            let _ = p.step(calm);
+        }
+        assert_eq!(p.level, 0);
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        assert_eq!(p.level, 1);
+        assert_eq!(p.bounces, 1);
+        // Raise again to 2 (since_lower is u32::MAX so bounces stays 1).
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step(over_budget);
+        }
+        assert_eq!(p.level, 2);
+        // Lower to 1: takes LOWER_FRAMES << 1 calm frames.
+        for _ in 0..(LOWER_FRAMES << 1) - 1 {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(1));
+        // Staying calm for BOUNCE_FRAMES decays bounces back to 0 even at level 1.
+        for _ in 0..super::BOUNCE_FRAMES {
+            let _ = p.step(calm);
+        }
+        assert_eq!(p.bounces, 0);
+        // Remaining calm frames to lower from 1 to 0 is LOWER_FRAMES - BOUNCE_FRAMES.
+        for _ in 0..(LOWER_FRAMES - super::BOUNCE_FRAMES - 1) {
+            assert_eq!(p.step(calm), None);
+        }
+        assert_eq!(p.step(calm), Some(0));
+    }
+
+    #[test]
+    fn adaptive_streaming_keeps_near_detail_until_high_pressure_and_respects_user_choice() {
+        use super::band_drop_for;
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 0, true)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 1, true)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 2, true)).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 3, true)).collect::<Vec<_>>(), [2, 2, 1, 1]);
+        assert_eq!((0..=3).map(|band| band_drop_for(band, 0, 4, true)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+        assert_eq!(band_drop_for(3, 2, 1, true), 2);
+        assert_eq!(band_drop_for(0, 1, 4, false), 1);
     }
 
     #[test]

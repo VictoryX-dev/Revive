@@ -223,16 +223,15 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
+/// Freed slots held until their in-flight submissions finish.
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether the slot at `slot` (its record's address) waits here for its push.
+#[allow(dead_code)]
 pub(crate) fn waits(slot: u64) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    WAITING_COUNT.load(Acquire) != 0
+        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -253,6 +252,13 @@ pub(crate) fn active() -> bool {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Publish the hold before the title's slot record is cleared.
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.get_or_insert_with(Default::default).insert(slot) {
+            WAITING_COUNT.fetch_add(1, Release);
+        }
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -263,8 +269,6 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -343,10 +347,10 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
+        let removed = ready.iter().filter(|&&slot| w.remove(&slot)).count();
+        if removed != 0 {
+            WAITING_COUNT.fetch_sub(removed, Release);
         }
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
@@ -371,9 +375,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
+    if PUSH.load(Relaxed) != 0 && waits(handle) {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
             let what = what();
@@ -647,6 +649,29 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    fn defer_publishes_waiting_before_and_after_record_clear() {
+        let mut word = 0xDEAD_BEEFu32;
+        let slot = std::ptr::from_mut(&mut word) as u64;
+        assert!(!waits(slot));
+        defer(slot);
+        assert_eq!(word, 0);
+        assert!(waits(slot));
+        // Clean up global test entry so other tests see clean state.
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && w.remove(&slot)
+        {
+            WAITING_COUNT.fetch_sub(1, Release);
+        }
+        {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.entries.retain(|e| e.slot != slot);
+            q.stamped = q.stamped.min(q.entries.len());
+            HAS_WAITING.store(!q.entries.is_empty(), Release);
+        }
+        assert!(!waits(slot));
     }
 
     #[test]

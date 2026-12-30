@@ -468,7 +468,11 @@ impl Pending {
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
         self.computes()
-            || self.shaders.iter().any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || self.shaders.iter().any(|s| {
+                s.cull
+                    || (s.is_shadow() && crate::cullfirst::shadow_wait())
+                    || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+            })
     }
 
     /// Its shaders with the title's names for them, from their containers

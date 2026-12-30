@@ -114,6 +114,16 @@ impl Class {
             Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
         }
     }
+
+    /// Segregated card tile heap pool backing chunks of this class (`crate::heaps::Kind`):
+    /// fixed-size RT chunks (`Positions` / `Structures`) live in segregated 4 MiB heaps that
+    /// release immediately when empty, while `Geometry` chunks live in their own tile pool.
+    fn tile_kind(self) -> crate::heaps::Kind {
+        match self {
+            Class::Positions | Class::Structures => crate::heaps::Kind::CardTilesFixed,
+            Class::Geometry => crate::heaps::Kind::CardGeometryTiles,
+        }
+    }
 }
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
@@ -604,7 +614,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, self.class.tile_kind(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -1169,5 +1179,14 @@ mod geom_sync_tests {
         for off in ["0", "off", "OFF", " false ", "no", "No"] {
             assert!(!parse_sparse_geom_sync(Some(OsStr::new(off))), "expected off for {off:?}");
         }
+    }
+
+    #[test]
+    fn sparse_classes_route_to_segregated_tile_heap_kinds() {
+        use super::Class;
+        use crate::heaps::Kind;
+        assert_eq!(Class::Positions.tile_kind(), Kind::CardTilesFixed);
+        assert_eq!(Class::Structures.tile_kind(), Kind::CardTilesFixed);
+        assert_eq!(Class::Geometry.tile_kind(), Kind::CardGeometryTiles);
     }
 }

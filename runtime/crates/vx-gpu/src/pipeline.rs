@@ -86,6 +86,12 @@ impl std::fmt::Debug for Shader {
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<FxHashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Full hashes of shader containers that draw the title's shadows
+/// (`crate::cullfirst::shadow_container`), kept in a side set so `struct Shader`
+/// keeps its exact field layout across submodules.
+static ANY_SHADOW_SHADER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHADOW_SHADERS: parking_lot::RwLock<Option<rustc_hash::FxHashSet<[u8; 32]>>> =
+    parking_lot::RwLock::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -119,11 +125,21 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            let cull = crate::cullfirst::on()
+                && (crate::cullfirst::of_container(stage, bytes) || crate::cullfirst::window_draw(&hash));
+            if crate::cullfirst::shadow_container(bytes) {
+                SHADOW_SHADERS
+                    .write()
+                    .get_or_insert_with(rustc_hash::FxHashSet::default)
+                    .insert(full_bytes);
+                ANY_SHADOW_SHADER.store(true, std::sync::atomic::Ordering::Release);
+            }
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 full_hash: full_bytes,
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                cull,
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -182,6 +198,22 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Whether this shader draws the title's shadows (`crate::cullfirst::shadow_container`).
+    pub(crate) fn is_shadow(&self) -> bool {
+        if self.full_hash != [0; 32]
+            && ANY_SHADOW_SHADER.load(std::sync::atomic::Ordering::Acquire)
+            && SHADOW_SHADERS
+                .read()
+                .as_ref()
+                .is_some_and(|set| set.contains(&self.full_hash))
+        {
+            return true;
+        }
+        self.full_hash == [0; 32]
+            && !self.container.is_empty()
+            && crate::cullfirst::shadow_container(&self.container)
+    }
+
     /// A copy of a program that is not translated yet, whose translation goes
     /// when the copy does, for a pipeline made only for its blob
     /// (`make::Passing`). `None`: translated already, or its code is a
@@ -499,7 +531,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        full_hash: [0; 32],
+        full_hash: if first.is_shadow() { first.full_hash } else { [0; 32] },
         cull: false,
         container: Arc::from([]),
         translated,
@@ -873,7 +905,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("VICTORYX_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull || shader.is_shadow()) {
         return None;
     }
     shaders
@@ -1466,5 +1498,13 @@ mod ask_ahead_tests {
             assert!(p.ahead.load(Relaxed));
             assert_eq!(Arc::strong_count(&p.host), 1);
         }
+    }
+
+    #[test]
+    fn shadow_shaders_are_tracked_without_altering_shader_layout() {
+        let shadow_vs = shader("vertex", b"g:VS_LocalShadow_deadbeef_Wrapped");
+        let group_only = shader("pixel", b"ShadowReceiver:PS_DeferredTextured_0123abcd_Wrapped");
+        assert!(shadow_vs.is_shadow());
+        assert!(!group_only.is_shadow());
     }
 }
