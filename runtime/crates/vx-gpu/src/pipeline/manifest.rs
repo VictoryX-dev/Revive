@@ -509,6 +509,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "REVIVE_BATCH_LIST_FILL",
     "REVIVE_AGS_PATH",
     "REVIVE_AMD_AGS",
+    // Native ML ray denoising & engine reflection denoiser bypass (Wave 5):
+    // AMD FidelityFX Ray Regeneration (`ffx::denoiser`, `native_denoiser::ffx_pass`),
+    // NVIDIA DLSS 4 Transformer Ray Reconstruction preset selection (`rr::preset`),
+    // and render-graph reflection spatial/temporal denoiser bypass (`draw::denoise_hook`).
+    // None alters title shader translation or D3D12 PSO descriptions.
+    "REVIVE_FSR_RR",
+    "REVIVE_FSR_RR_VERSION",
+    "REVIVE_RR_BYPASS_DENOISER",
+    "REVIVE_RR_PRESET",
+    "REVIVE_TEST_FSR_RR_ENV",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
@@ -837,6 +847,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
     ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
     ("draw.rs", include_str!("../draw.rs")),
+    ("draw/denoise_hook.rs", include_str!("../draw/denoise_hook.rs")),
     ("draw/water.rs", include_str!("../draw/water.rs")),
     ("formatviews.rs", include_str!("../formatviews.rs")),
     ("halves.rs", include_str!("../halves.rs")),

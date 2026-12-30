@@ -60,7 +60,7 @@ export function kbd(text) {
  * recommended for this PC with "Use it". marks: { changed, unsaved, restart }.
  * rec: { label, act, data } or null.
  */
-export function row({ key, title, help, tip, marks = {}, control = '', rec }) {
+export function row({ key, title, help, tip, marks = {}, control = '', rec, sub = '' }) {
   const m = [
     marks.changed ? '<span class="mark changed" role="img"' + attrs({ 'aria-label': t('Changed from the default'), title: t('Changed from the default') }) + '></span>' : '',
     marks.unsaved ? `<span class="mark unsaved">${esc(t('Unsaved'))}</span>` : '',
@@ -70,7 +70,7 @@ export function row({ key, title, help, tip, marks = {}, control = '', rec }) {
     ? `<div class="row-rec">${esc(t('Recommended:'))} <b>${esc(rec.label)}</b>${link(t('Use it'), { act: rec.act, red: true, data: rec.data })}</div>`
     : '';
   return `<div class="row" data-key="row-${esc(key)}" data-row="${esc(key)}" role="group" aria-label="${esc(title)}"${tip ? ` title="${esc(tip)}"` : ''}>
-    <div><div class="row-title">${esc(title)}${m}</div>${help ? `<div class="row-help">${esc(help)}</div>` : ''}</div>
+    <div><div class="row-title">${esc(title)}${m}</div>${help ? `<div class="row-help">${esc(help)}</div>` : ''}${sub}</div>
     <div class="row-ctl">${control}</div>${r}</div>`;
 }
 
@@ -162,7 +162,10 @@ function highlight(i) {
   items.forEach((b, n) => b.classList.toggle('hi', n === menu.hi));
   const on = items[menu.hi];
   if (!on) return;
-  on.scrollIntoView({ block: 'nearest' });
+  const top = on.offsetTop - 5;
+  const bot = on.offsetTop + on.offsetHeight + 5 - menu.el.clientHeight;
+  if (menu.el.scrollTop > top) menu.el.scrollTop = Math.max(0, top);
+  else if (menu.el.scrollTop < bot) menu.el.scrollTop = bot;
   menu.owner.querySelector('button').setAttribute('aria-activedescendant', on.id);
 }
 
@@ -187,7 +190,7 @@ function openMenu(sel) {
   const b = sel.querySelector('button');
   b.setAttribute('aria-expanded', 'true');
   b.setAttribute('aria-controls', el.id);
-  menu = { el, owner: sel, hi: 0, typed: '', typedAt: 0 };
+  menu = { el, owner: sel, top: r.top, hi: 0, typed: '', typedAt: 0 };
   highlight(Math.max(0, options.findIndex((o) => String(o.v) === sel.dataset.value)));
   el.addEventListener('click', (e) => {
     const b = e.target.closest('button');
@@ -263,7 +266,9 @@ export function installComponents() {
   }, true);
   window.addEventListener('resize', () => { closeMenu(); syncSegs(); });
   // The page scrolling moves the drop-down away from its menu; the menu's own scrolling does not.
-  document.addEventListener('scroll', (e) => { if (menu && !menu.el.contains(e.target)) closeMenu(); }, true);
+  document.addEventListener('scroll', (e) => {
+    if (menu && !menu.el.contains(e.target) && Math.abs(menu.owner.getBoundingClientRect().top - menu.top) > 1) closeMenu();
+  }, true);
 }
 
 // ---- Toasts -------------------------------------------------------------------------------

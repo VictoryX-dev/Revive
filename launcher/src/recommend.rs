@@ -49,6 +49,7 @@ pub fn settings(hw: &HardwareInfo, series_s: bool) -> Vec<(&'static str, &'stati
         out.push(("reflex", "on"));
     }
     if amd {
+        out.push(("ray_regeneration", "off"));
         out.push(("antilag2", ANTI_LAG_2));
     }
     // The Series S profile's "low" global illumination flickers.
@@ -168,6 +169,7 @@ pub fn vendor_seed_settings(
         ("frame_generation", "off"),
         ("frame_generator", frame_generator),
         ("ray_reconstruction", "off"),
+        ("ray_regeneration", "off"),
         ("reflex", reflex),
         ("antilag2", antilag2),
         ("texture_detail", texture_detail_for_vram(vram)),
@@ -217,6 +219,7 @@ pub fn best(hw: &HardwareInfo) -> Vec<(&'static str, &'static str)> {
         out.push(("reflex", "on"));
     }
     if amd {
+        out.push(("ray_regeneration", "off"));
         out.push(("antilag2", ANTI_LAG_2));
     }
     out
@@ -578,7 +581,7 @@ pub fn auto_tune(hw: &HardwareInfo, facts: &crate::profile::Facts) -> AutoTune {
     }
     match vendor(hw) {
         VENDOR_NVIDIA => settings.extend([("ray_reconstruction", "off"), ("reflex", "on")]),
-        VENDOR_AMD => settings.push(("antilag2", ANTI_LAG_2)),
+        VENDOR_AMD => settings.extend([("ray_regeneration", "off"), ("antilag2", ANTI_LAG_2)]),
         _ => {}
     }
 
@@ -638,6 +641,7 @@ mod tests {
         let hw = owner_pc();
         for s in [settings(&hw, false), best(&hw)] {
             assert!(s.contains(&("upscaler", "fsr")));
+            assert!(s.contains(&("ray_regeneration", "off")));
             assert!(s.contains(&("antilag2", "off")));
             assert!(!s.iter().any(|(k, _)| *k == "reflex"));
         }
@@ -722,6 +726,7 @@ mod tests {
                 ("frame_generation", "off"),
                 ("texture_detail", "full"),
                 ("global_illumination_quality", "default"),
+                ("ray_regeneration", "off"),
                 ("antilag2", "off"),
             ]
         );
@@ -1087,6 +1092,7 @@ mod tests {
                 let v = vendor(hw);
                 assert_eq!(get(&t, "reflex").is_some(), v == VENDOR_NVIDIA);
                 assert_eq!(get(&t, "ray_reconstruction").is_some(), v == VENDOR_NVIDIA);
+                assert_eq!(get(&t, "ray_regeneration").is_some(), v == VENDOR_AMD);
                 assert_eq!(get(&t, "antilag2").is_some(), v == VENDOR_AMD);
             }
         }
@@ -1107,6 +1113,7 @@ mod tests {
         assert!(s_dlss.contains(&("frame_generation", "off")));
         assert!(s_dlss.contains(&("frame_generator", "dlss")));
         assert!(s_dlss.contains(&("ray_reconstruction", "off")));
+        assert!(s_dlss.contains(&("ray_regeneration", "off")));
         assert!(s_dlss.contains(&("reflex", "on")));
         assert!(s_dlss.contains(&("antilag2", "off")));
         assert!(s_dlss.contains(&("texture_detail", "full")));
@@ -1127,6 +1134,7 @@ mod tests {
         assert!(s_amd.contains(&("frame_generation", "off")));
         assert!(s_amd.contains(&("frame_generator", "fsr")));
         assert!(s_amd.contains(&("ray_reconstruction", "off")));
+        assert!(s_amd.contains(&("ray_regeneration", "off")));
         assert!(s_amd.contains(&("antilag2", "off")));
         assert!(s_amd.contains(&("reflex", "off")));
         assert!(s_amd.contains(&("texture_detail", "full")));

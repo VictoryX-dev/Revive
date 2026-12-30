@@ -81,6 +81,7 @@ pub struct Facts {
     pub fsr_loader: bool,
     pub fsr_upscaler: bool,
     pub fsr_framegen: bool,
+    pub fsr_denoiser: bool,
     pub dlss: bool,
     pub xess: bool,
     pub xess_fg: bool,
@@ -97,6 +98,7 @@ impl Facts {
             fsr_loader: fsr.loader,
             fsr_upscaler: fsr.upscaler,
             fsr_framegen: fsr.framegen,
+            fsr_denoiser: fsr.denoiser,
             dlss: check_dlss(paths.dlss_dir.as_deref()).1,
             xess: xess.upscaler,
             xess_fg: xess.framegen,
@@ -261,10 +263,15 @@ pub fn decide(hw: &HardwareInfo, user: &UserSettings, facts: &Facts) -> Decision
             crate::settings::FSR_UPSCALER_DLL
         )),
         Some(_) => notes.push(format!(
-            "FSR: {}{}",
+            "FSR: {}{}{}",
             gpu.map_or("FSR", |g| g.family.fsr_label()),
             if facts.fsr_framegen {
                 ", with frame generation"
+            } else {
+                ""
+            },
+            if facts.fsr_denoiser {
+                " and Ray Regeneration denoiser"
             } else {
                 ""
             }
@@ -607,6 +614,7 @@ mod tests {
             fsr_loader: fsr,
             fsr_upscaler: fsr,
             fsr_framegen: fsr,
+            fsr_denoiser: fsr,
             dlss: false,
             xess: false,
             xess_fg: false,

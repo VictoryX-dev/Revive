@@ -68,6 +68,7 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "upscaler_mode" => Some("Upscaling quality"),
         "upscaler_sharpening" => Some("Sharpening"),
         "ray_reconstruction" => Some("DLSS Ray Reconstruction"),
+        "ray_regeneration" => Some("FSR Ray Regeneration"),
         "mip_bias" => Some("Texture sharpness (LOD mip-bias)"),
         "fsr_version" => Some("FSR upscaler version"),
         "frame_generator" => Some("Frame generation by"),
@@ -104,7 +105,12 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
         "upscaler" => Some("Draws smaller, then scales up sharply: more FPS, slightly softer."),
         "upscaler_mode" => Some("Quality is sharper; Balanced and Performance give more FPS."),
         "upscaler_sharpening" => Some("Crispness after upscaling. Too much looks grainy."),
-        "ray_reconstruction" => Some("Uses DLSS Ray Reconstruction instead of DLSS SR (needs dlss\\nvngx_dlssd.dll). NVIDIA RTX only."),
+        "ray_reconstruction" => Some(
+            "Uses DLSS 4 Transformer Ray Reconstruction on ray-traced reflections instead of DLSS SR (needs dlss\\nvngx_dlssd.dll). NVIDIA RTX only.",
+        ),
+        "ray_regeneration" => Some(
+            "Uses AMD FidelityFX Ray Regeneration on ray-traced reflections before FSR upscaling (needs fidelityfx\\amd_fidelityfx_denoiser_dx12.dll). AMD Radeon RX 9000 (RDNA 4) only.",
+        ),
         "mip_bias" => Some("Improves texture sharpness under DLSS, FSR or XeSS."),
         "fsr_version" => Some("Choose FSR 4 or FSR 3.1 when pinning a specific FSR upscaler version."),
         "frame_generation" => Some("Adds frames between real ones: smoother, a little more input delay."),
@@ -233,6 +239,7 @@ const ONE_MAKER: &[(&str, &str, u32)] = &[
     ("ray_reconstruction", "", crate::hw::VENDOR_NVIDIA),
     ("upscaler", "dlss", crate::hw::VENDOR_NVIDIA),
     ("frame_generator", "dlss", crate::hw::VENDOR_NVIDIA),
+    ("ray_regeneration", "", crate::hw::VENDOR_AMD),
     ("antilag2", "", crate::hw::VENDOR_AMD),
 ];
 
@@ -896,9 +903,15 @@ mod save_provenance_tests {
         assert_eq!(saved.get("motion_blur"), Some("on"));
 
         // Seeded off values for other vendors stay hidden unless turned on.
+        assert!(gp.game_visible("ray_reconstruction"));
+        assert!(!gp.game_visible("ray_regeneration"));
         gp.vendor = crate::hw::VENDOR_AMD;
         gp.refresh(&dir);
         assert!(!gp.game_visible("ray_reconstruction"));
+        assert!(gp.game_visible("ray_regeneration"));
+        gp.vendor = crate::hw::VENDOR_INTEL;
+        assert!(!gp.game_visible("ray_reconstruction"));
+        assert!(!gp.game_visible("ray_regeneration"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -91,6 +91,7 @@ static CATEGORIES: [Category; 8] = [
             G("upscaler_mode"),
             G("upscaler_sharpening"),
             G("ray_reconstruction"),
+            G("ray_regeneration"),
             S("mip_bias"),
             G("frame_generation"),
             G("frame_generator"),
@@ -319,6 +320,41 @@ fn opt(v: impl Into<String>, label: impl Into<String>) -> Value {
     json!({"v": v.into(), "label": label.into()})
 }
 
+/// Links vendor ML ray-denoising rows to their 1-click SDK bundle readiness check.
+fn row_sdk_readiness(c: &Core, key: &str) -> Value {
+    let env = &c.d.plan.env;
+    let path = |var: &str| {
+        env.get(var)
+            .or_else(|| var.strip_prefix("REVIVE_").and_then(|r| env.get(&format!("VICTORYX_{r}"))))
+            .map(std::path::Path::new)
+    };
+    match key {
+        "ray_regeneration" => {
+            let ready = path("REVIVE_FSR_PATH")
+                .or(c.d.facts.paths.fidelityfx_dir.as_deref())
+                .is_some_and(|p| p.join(crate::settings::FSR_DENOISER_DLL).is_file());
+            json!({
+                "kind": "fidelityfx",
+                "name": "FidelityFX 2.4.0",
+                "dll": crate::settings::FSR_DENOISER_DLL,
+                "ready": ready,
+            })
+        }
+        "ray_reconstruction" => {
+            let ready = path("REVIVE_DLSS_PATH")
+                .or(c.d.facts.paths.dlss_dir.as_deref())
+                .is_some_and(|p| p.join(crate::settings::DLSS_RR_DLL).is_file());
+            json!({
+                "kind": "dlss",
+                "name": "DLSS 4",
+                "dll": crate::settings::DLSS_RR_DLL,
+                "ready": ready,
+            })
+        }
+        _ => Value::Null,
+    }
+}
+
 /// A game setting's row, as `GamePage::game_row` decides it.
 fn game_row(c: &Core, k: &str, rec: Option<&str>) -> Option<Value> {
     let s = setting(k)?;
@@ -370,6 +406,7 @@ fn game_row(c: &Core, k: &str, rec: Option<&str>) -> Option<Value> {
         "marks": {"changed": pick != Some(None), "unsaved": gp.pending.contains_key(s.key), "restart": matches!(s.when, When::Start(_))},
         "control": control,
         "rec": rec,
+        "sdk": row_sdk_readiness(c, s.key),
     }))
 }
 
@@ -1232,13 +1269,74 @@ mod tests {
         // On AMD (owner_pc), FidelityFX & XeSS are relevant; FidelityFX is recommended; DLSS is hidden until all_cards.
         assert_eq!(by_kind("dlss")["relevant"], false);
         assert_eq!(by_kind("dlss")["install_label"], "Install DLSS 4");
+        assert!(
+            by_kind("dlss")["features"]
+                .as_str()
+                .is_some_and(|f| f.contains("Transformer Ray Reconstruction"))
+        );
         assert_eq!(by_kind("xess")["relevant"], true);
         assert_eq!(by_kind("xess")["install_label"], "Install XeSS 3");
         assert_eq!(by_kind("fidelityfx")["relevant"], true);
         assert_eq!(by_kind("fidelityfx")["recommended"], true);
         assert_eq!(by_kind("fidelityfx")["install_label"], "Install FidelityFX");
+        assert_eq!(
+            by_kind("fidelityfx")["features"],
+            "FSR 4 / 3.1 + Frame Generation + Ray Regeneration"
+        );
         assert_eq!(by_kind("agility")["upscaler"], false);
         assert_eq!(by_kind("sdl3")["upscaler"], false);
+
+        // On AMD (owner_pc), Upscaling & frames shows FSR Ray Regeneration linked to FidelityFX 2.4.0
+        // and hides DLSS Ray Reconstruction until `o:all_cards` is enabled.
+        let upscaling_rows = v["categories"][1]["main"].as_array().unwrap();
+        let ffx_rr_row = upscaling_rows
+            .iter()
+            .find(|r| r["key"] == "g:ray_regeneration")
+            .expect("g:ray_regeneration shown on AMD");
+        assert_eq!(ffx_rr_row["title"], "FSR Ray Regeneration");
+        assert_eq!(ffx_rr_row["sdk"]["kind"], "fidelityfx");
+        assert_eq!(ffx_rr_row["sdk"]["dll"], "amd_fidelityfx_denoiser_dx12.dll");
+        assert!(
+            !upscaling_rows.iter().any(|r| r["key"] == "g:ray_reconstruction"),
+            "g:ray_reconstruction hidden on AMD by default"
+        );
+
+        // On NVIDIA RTX, Upscaling & frames shows DLSS Ray Reconstruction (with DLSS 4 Transformer description)
+        // linked to DLSS 4 and hides FSR Ray Regeneration.
+        let mut nv_hw = crate::hw::tests::owner_pc();
+        nv_hw.gpus = vec![crate::hw::tests::gpu(
+            0,
+            "NVIDIA GeForce RTX 4080",
+            crate::hw::VENDOR_NVIDIA,
+            0x2704,
+            16.0,
+            Some(0),
+        )];
+        nv_hw.selected_gpu = crate::hw::select_gpu(&nv_hw.gpus);
+        let nv_user = UserSettings {
+            game_data_dir: Some(root.join("nv-data")),
+            game_cache_dir: Some(root.join("nv-cache")),
+            ..Default::default()
+        };
+        let mut nv_c = Core::for_test(nv_hw, nv_user, &appdata);
+        let nv_v = view(&mut nv_c);
+        let nv_rows = nv_v["categories"][1]["main"].as_array().unwrap();
+        let dlss_rr_row = nv_rows
+            .iter()
+            .find(|r| r["key"] == "g:ray_reconstruction")
+            .expect("g:ray_reconstruction shown on NVIDIA");
+        assert_eq!(dlss_rr_row["title"], "DLSS Ray Reconstruction");
+        assert!(
+            dlss_rr_row["help"]
+                .as_str()
+                .is_some_and(|h| h.contains("DLSS 4 Transformer Ray Reconstruction"))
+        );
+        assert_eq!(dlss_rr_row["sdk"]["kind"], "dlss");
+        assert_eq!(dlss_rr_row["sdk"]["dll"], "nvngx_dlssd.dll");
+        assert!(
+            !nv_rows.iter().any(|r| r["key"] == "g:ray_regeneration"),
+            "g:ray_regeneration hidden on NVIDIA by default"
+        );
 
         // Enabling `o:all_cards` makes DLSS relevant in `settings_view`.
         set(&mut c, "o:all_cards", "true").unwrap();

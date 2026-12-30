@@ -433,6 +433,71 @@ const tests = {
       ['prepare_pipelines', 'cancel_preparation']);
     ok(!calls.some(([cmd]) => cmd === 'warmup_rebuild'), 'never clears the cache');
   },
+  async 'Upscaling & frames links FSR Ray Regeneration to FidelityFX 2.4.0 and DLSS 4 Transformer RR to DLSS 4 SDK readiness'() {
+    const { api } = await import('../../frontend/js/main.js');
+    api.go('settings');
+    await until(title, 'Settings');
+    await openCat('Upscaling & frames');
+
+    // Default AMD view: FSR Ray Regeneration shown with FidelityFX 2.4.0 ready badge & SDK description.
+    const ffxCard = $('[data-key="sdk-item-fidelityfx"]');
+    ok(ffxCard && ffxCard.textContent.includes('FSR 4 / 3.1 + Frame Generation + Ray Regeneration'), 'FidelityFX 2.4.0 features include Ray Regeneration');
+    const ffxRow = $('[data-row="g:ray_regeneration"]');
+    ok(ffxRow && ffxRow.textContent.includes('FSR Ray Regeneration'), 'FSR Ray Regeneration row rendered on AMD');
+    ok(ffxRow.textContent.includes('FidelityFX 2.4.0 ready') && ffxRow.textContent.includes('amd_fidelityfx_denoiser_dx12.dll'), 'row shows denoiser DLL readiness');
+    ok(!$('[data-row="g:ray_reconstruction"]'), 'DLSS Ray Reconstruction hidden on AMD by default');
+
+    // Missing denoiser DLL exposes 1-click Install FidelityFX directly on the row.
+    editView = (v) => {
+      const ffx = v.sdk_downloads.bundles.find((b) => b.kind === 'fidelityfx');
+      ffx.installed = false;
+      ffx.partial = true;
+      ffx.missing_dlls = ['amd_fidelityfx_denoiser_dx12.dll'];
+      const row = v.categories[1].main.find((r) => r.key === 'g:ray_regeneration');
+      row.sdk.ready = false;
+      return v;
+    };
+    await openCat('Display');
+    await openCat('Upscaling & frames');
+    calls.length = 0;
+    const installFfxLink = $('[data-key="row-sdk-g:ray_regeneration"] [data-act="sdk-install"][data-kind="fidelityfx"]');
+    ok(installFfxLink && installFfxLink.textContent === 'Install FidelityFX', 'row links directly to 1-click Install FidelityFX');
+    installFfxLink.click();
+    await until(() => sets().some(([k, val]) => k === 'sdk:install' && val === 'fidelityfx'), 'clicking row link triggers FidelityFX 2.4.0 install');
+
+    // NVIDIA RTX view: DLSS 4 Transformer Ray Reconstruction shown with nvngx_dlssd.dll readiness link.
+    editView = (v) => {
+      v.sdk_downloads.gpu_vendor = 'nvidia';
+      const dlss = v.sdk_downloads.bundles.find((b) => b.kind === 'dlss');
+      dlss.relevant = true;
+      dlss.recommended = true;
+      dlss.installed = false;
+      v.categories[1].main = v.categories[1].main
+        .filter((r) => r.key !== 'g:ray_regeneration')
+        .concat([{
+          key: 'g:ray_reconstruction',
+          title: 'DLSS Ray Reconstruction',
+          help: 'Uses DLSS 4 Transformer Ray Reconstruction on ray-traced reflections instead of DLSS SR (needs dlss\\nvngx_dlssd.dll). NVIDIA RTX only.',
+          tip: 'DLSS 4 Transformer Ray Reconstruction',
+          marks: { changed: false, unsaved: false, restart: false },
+          control: { type: 'seg', value: 'default', options: [{ v: 'default', label: 'Auto' }, { v: 'off', label: 'Off' }, { v: 'on', label: 'On' }] },
+          rec: null,
+          sdk: { kind: 'dlss', name: 'DLSS 4', dll: 'nvngx_dlssd.dll', ready: false },
+        }]);
+      return v;
+    };
+    await openCat('Display');
+    await openCat('Upscaling & frames');
+    const dlssRow = $('[data-row="g:ray_reconstruction"]');
+    ok(dlssRow && dlssRow.textContent.includes('DLSS 4 Transformer Ray Reconstruction'), 'NVIDIA row shows DLSS 4 Transformer Ray Reconstruction');
+    ok(!$('[data-row="g:ray_regeneration"]'), 'FSR Ray Regeneration hidden on NVIDIA');
+    calls.length = 0;
+    const installDlssLink = $('[data-key="row-sdk-g:ray_reconstruction"] [data-act="sdk-install"][data-kind="dlss"]');
+    ok(installDlssLink && installDlssLink.textContent === 'Install DLSS 4', 'NVIDIA row links to 1-click Install DLSS 4');
+    installDlssLink.click();
+    await until(() => sets().some(([k, val]) => k === 'sdk:install' && val === 'dlss'), 'clicking row link triggers DLSS 4 install');
+    editView = null;
+  },
 };
 
 async function run() {

@@ -47,6 +47,8 @@ pub struct SanitizeResult {
     pub invalid_values_reset: usize,
     /// Whether `ray_reconstruction = on` in an unstamped foreign file was reset to `off`.
     pub ray_reconstruction_reset: bool,
+    /// Whether `ray_regeneration = on` in an unstamped foreign file was reset to `off`.
+    pub ray_regeneration_reset: bool,
     /// GPU vendor compatibility adjustments applied.
     pub vendor_adjustments: usize,
 }
@@ -352,10 +354,18 @@ pub fn sanitize_settings_text(
     let mut untested_reset = 0usize;
     let mut invalid_values_reset = 0usize;
     let mut ray_reconstruction_reset = false;
+    let mut ray_regeneration_reset = false;
     let mut vendor_adjustments = 0usize;
 
+    let unstamped_ray_denoiser_on = !had_revive_stamp
+        && (current_choice(&lines, "ray_reconstruction") == Some("on")
+            || current_choice(&lines, "ray_regeneration") == Some("on"));
     let do_foreign_repair = !had_revive_stamp
-        && (unknown_keys > 0 || non_default_untested > 0 || invalid_values > 0 || strays > 0);
+        && (unknown_keys > 0
+            || non_default_untested > 0
+            || invalid_values > 0
+            || strays > 0
+            || unstamped_ray_denoiser_on);
 
     if do_foreign_repair {
         // 1. Strip unknown/foreign key lines and stray malformed lines.
@@ -438,10 +448,14 @@ pub fn sanitize_settings_text(
             set_in_section(&mut lines, "global_illumination_quality", "medium", "untested");
         }
 
-        // 4. Reset `ray_reconstruction = on` in unstamped foreign files to `off`.
+        // 4. Reset `ray_reconstruction = on` and `ray_regeneration = on` in unstamped foreign files to `off`.
         if current_choice(&lines, "ray_reconstruction") == Some("on") {
             set_in_section(&mut lines, "ray_reconstruction", "off", "picture");
             ray_reconstruction_reset = true;
+        }
+        if current_choice(&lines, "ray_regeneration") == Some("on") {
+            set_in_section(&mut lines, "ray_regeneration", "off", "picture");
+            ray_regeneration_reset = true;
         }
 
         lines = collapse_blank_runs(lines);
@@ -479,6 +493,10 @@ pub fn sanitize_settings_text(
                 set_in_section(&mut lines, "antilag2", "off", "picture");
                 vendor_adjustments += 1;
             }
+            if current_choice(&lines, "ray_regeneration") == Some("on") {
+                set_in_section(&mut lines, "ray_regeneration", "off", "picture");
+                vendor_adjustments += 1;
+            }
             if matches!(file_vendor, Some("amd" | "intel"))
                 && matches!(current_choice(&lines, "upscaler"), Some("fsr" | "xess"))
             {
@@ -509,6 +527,10 @@ pub fn sanitize_settings_text(
                 set_in_section(&mut lines, "ray_reconstruction", "off", "picture");
                 vendor_adjustments += 1;
             }
+            if current_choice(&lines, "ray_regeneration") == Some("on") {
+                set_in_section(&mut lines, "ray_regeneration", "off", "picture");
+                vendor_adjustments += 1;
+            }
             if matches!(current_choice(&lines, "reflex"), Some("on" | "boost"))
                 || last_raw_value(&lines, "reflex")
                     .is_some_and(|r| r.eq_ignore_ascii_case("on + boost"))
@@ -529,6 +551,7 @@ pub fn sanitize_settings_text(
         || untested_reset > 0
         || invalid_values_reset > 0
         || ray_reconstruction_reset
+        || ray_regeneration_reset
         || vendor_adjustments > 0;
 
     let vendor_to_write = match host_vendor {
@@ -559,6 +582,7 @@ pub fn sanitize_settings_text(
             untested_reset,
             invalid_values_reset,
             ray_reconstruction_reset,
+            ray_regeneration_reset,
             vendor_adjustments,
         };
     }
@@ -583,6 +607,7 @@ pub fn sanitize_settings_text(
         untested_reset,
         invalid_values_reset,
         ray_reconstruction_reset,
+        ray_regeneration_reset,
         vendor_adjustments,
     }
 }
@@ -665,13 +690,14 @@ pub(super) fn sanitize_loaded_file(
             }
         }
         let msg = format!(
-            "settings: repaired {} (foreign keys removed: {}, untested overrides reset to console parity: {}, invalid values reset: {}, strays removed: {}, ray_reconstruction reset: {}, GPU vendor adjustments: {}; backup: {})",
+            "settings: repaired {} (foreign keys removed: {}, untested overrides reset to console parity: {}, invalid values reset: {}, strays removed: {}, ray_reconstruction reset: {}, ray_regeneration reset: {}, GPU vendor adjustments: {}; backup: {})",
             path.display(),
             result.foreign_keys_removed,
             result.untested_reset,
             result.invalid_values_reset,
             result.strays_removed,
             if result.ray_reconstruction_reset { "yes" } else { "no" },
+            if result.ray_regeneration_reset { "yes" } else { "no" },
             result.vendor_adjustments,
             bak_name
         );
@@ -947,6 +973,7 @@ revive_vendor = nvidia
 [picture]
 upscaler = fsr
 frame_generator = fsr
+ray_regeneration = on
 antilag2 = on
 reflex = off
 [layer]
@@ -956,6 +983,7 @@ revive_vendor = amd
         assert!(on_nvidia.repaired);
         let nv_map = entries_map(&on_nvidia.text);
         assert_eq!(nv_map.get("antilag2").map(String::as_str), Some("off"));
+        assert_eq!(nv_map.get("ray_regeneration").map(String::as_str), Some("off"));
         assert_eq!(nv_map.get("upscaler").map(String::as_str), Some("default"));
         assert_eq!(nv_map.get("frame_generator").map(String::as_str), Some("default"));
         assert_eq!(nv_map.get("reflex").map(String::as_str), Some("on"));
@@ -967,6 +995,7 @@ revive_vendor = amd
 upscaler = dlss
 frame_generator = dlss
 ray_reconstruction = on
+ray_regeneration = on
 reflex = boost
 antilag2 = on
 [layer]
@@ -978,9 +1007,62 @@ revive_vendor = nvidia
         assert_eq!(intel_map.get("upscaler").map(String::as_str), Some("default"));
         assert_eq!(intel_map.get("frame_generator").map(String::as_str), Some("default"));
         assert_eq!(intel_map.get("ray_reconstruction").map(String::as_str), Some("off"));
+        assert_eq!(intel_map.get("ray_regeneration").map(String::as_str), Some("off"));
         assert_eq!(intel_map.get("reflex").map(String::as_str), Some("off"));
         assert_eq!(intel_map.get("antilag2").map(String::as_str), Some("off"));
         assert_eq!(intel_map.get("revive_vendor").map(String::as_str), Some("intel"));
+    }
+
+    #[test]
+    fn fresh_vendor_defaults_and_cross_vendor_ray_regeneration_adaptation() {
+        for v in ["nvidia", "amd", "intel"] {
+            let fresh = default_text_for_vendor(Some(v));
+            let map = entries_map(&fresh);
+            assert_eq!(map.get("revive_vendor").map(String::as_str), Some(v));
+            // Both ray_reconstruction and ray_regeneration default to opt-in off (`default` -> `Some("off")`).
+            assert_eq!(map.get("ray_reconstruction").map(String::as_str), Some("default"));
+            assert_eq!(map.get("ray_regeneration").map(String::as_str), Some("default"));
+        }
+
+        // Stamped AMD file with ray_regeneration = on stays on AMD, resets on NVIDIA and Intel.
+        let amd_stamped = "\
+; Project ReVIve settings (schema = 1)
+[picture]
+upscaler = fsr
+ray_regeneration = on
+[layer]
+revive_vendor = amd
+";
+        let stay_amd = sanitize_settings_text(amd_stamped, Some("amd"), false);
+        assert!(!stay_amd.repaired);
+        assert_eq!(
+            entries_map(&stay_amd.text).get("ray_regeneration").map(String::as_str),
+            Some("on")
+        );
+
+        let moved_nv = sanitize_settings_text(amd_stamped, Some("nvidia"), false);
+        assert!(moved_nv.repaired);
+        assert_eq!(
+            entries_map(&moved_nv.text).get("ray_regeneration").map(String::as_str),
+            Some("off")
+        );
+
+        let moved_intel = sanitize_settings_text(amd_stamped, Some("intel"), false);
+        assert!(moved_intel.repaired);
+        assert_eq!(
+            entries_map(&moved_intel.text).get("ray_regeneration").map(String::as_str),
+            Some("off")
+        );
+
+        // Unstamped foreign file with ray_regeneration = on resets to off even on AMD.
+        let foreign_amd = "[picture]\nupscaler = fsr\nray_regeneration = on\n";
+        let cleaned_amd = sanitize_settings_text(foreign_amd, Some("amd"), false);
+        assert!(cleaned_amd.repaired);
+        assert!(cleaned_amd.ray_regeneration_reset);
+        assert_eq!(
+            entries_map(&cleaned_amd.text).get("ray_regeneration").map(String::as_str),
+            Some("off")
+        );
     }
 
     #[test]

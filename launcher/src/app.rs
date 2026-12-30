@@ -1500,7 +1500,7 @@ impl LauncherApp {
                 egui::Label::new(
                     RichText::new(
                         "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for \
-                         Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's.",
+                         DLSS 4 Transformer Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's.",
                     )
                     .small()
                     .color(FAINT),

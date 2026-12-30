@@ -18,9 +18,12 @@ pub const RUNTIME_EXE_OLD: &str = "victory.exe";
 pub const FSR_LOADER_DLL: &str = "amd_fidelityfx_loader_dx12.dll";
 pub const FSR_UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 pub const FSR_FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
+pub const FSR_DENOISER_DLL: &str = "amd_fidelityfx_denoiser_dx12.dll";
 /// NVIDIA's DLSS (`REVIVE_DLSS_PATH`'s folder). The package carries nothing of
 /// NVIDIA's: DLSS's DLLs are under NVIDIA's licence.
 pub const DLSS_DLL: &str = "nvngx_dlss.dll";
+#[allow(dead_code)]
+pub const DLSS_RR_DLL: &str = "nvngx_dlssd.dll";
 /// Intel's XeSS (`REVIVE_XESS_PATH`'s folder). ReVIve ships nothing of Intel's.
 pub const XESS_DLL: &str = "libxess.dll";
 pub const XESS_FG_DLL: &str = "libxess_fg.dll";
@@ -711,12 +714,13 @@ pub fn is_vx_runtime_version(v: &str) -> bool {
 }
 
 /// The FidelityFX folder: what the runtime loads (the loader), and the
-/// upscaler and frame-generation DLLs it loads in turn.
+/// upscaler, frame-generation and Ray Regeneration denoiser DLLs it loads in turn.
 pub struct FsrCheck {
     pub check: Check,
     pub loader: bool,
     pub upscaler: bool,
     pub framegen: bool,
+    pub denoiser: bool,
 }
 
 pub fn check_fidelityfx(p: Option<&Path>) -> FsrCheck {
@@ -725,6 +729,7 @@ pub fn check_fidelityfx(p: Option<&Path>) -> FsrCheck {
         loader: false,
         upscaler: false,
         framegen: false,
+        denoiser: false,
     };
     let Some(p) = p else {
         return none(Check::Warn(
@@ -734,22 +739,27 @@ pub fn check_fidelityfx(p: Option<&Path>) -> FsrCheck {
     if !p.is_dir() {
         return none(Check::Bad(format!("{} is not a folder", p.display())));
     }
-    let (loader, upscaler, framegen) = (
+    let (loader, upscaler, framegen, denoiser) = (
         p.join(FSR_LOADER_DLL).is_file(),
         p.join(FSR_UPSCALER_DLL).is_file(),
         p.join(FSR_FRAMEGEN_DLL).is_file(),
+        p.join(FSR_DENOISER_DLL).is_file(),
     );
-    let check = match (loader, upscaler, framegen) {
-        (false, _, _) => Check::Bad(format!("no {FSR_LOADER_DLL} here: FSR does not load")),
-        (true, false, _) => Check::Bad(format!("no {FSR_UPSCALER_DLL} here: no FSR upscaling")),
-        (true, true, false) => Check::Warn(format!("no {FSR_FRAMEGEN_DLL}: no FSR frame generation")),
-        (true, true, true) => Check::Ok("loader, upscaler and frame generation found".into()),
+    let check = match (loader, upscaler, framegen, denoiser) {
+        (false, _, _, _) => Check::Bad(format!("no {FSR_LOADER_DLL} here: FSR does not load")),
+        (true, false, _, _) => Check::Bad(format!("no {FSR_UPSCALER_DLL} here: no FSR upscaling")),
+        (true, true, false, _) => Check::Warn(format!("no {FSR_FRAMEGEN_DLL}: no FSR frame generation")),
+        (true, true, true, false) => Check::Ok("loader, upscaler and frame generation found".into()),
+        (true, true, true, true) => {
+            Check::Ok("loader, upscaler, frame generation and Ray Regeneration denoiser found".into())
+        }
     };
     FsrCheck {
         check,
         loader,
         upscaler,
         framegen,
+        denoiser,
     }
 }
 
@@ -1147,7 +1157,11 @@ REVIVE_CUSTOM_PATH = 'D:\VictoryX_old\keep_me'
         assert!(matches!(c.check, Check::Bad(_)) && !c.loader && c.upscaler);
         std::fs::write(dir.join(FSR_LOADER_DLL), b"x").unwrap();
         let c = check_fidelityfx(Some(&dir));
-        assert!(matches!(c.check, Check::Warn(_)) && c.loader && !c.framegen);
+        assert!(matches!(c.check, Check::Warn(_)) && c.loader && !c.framegen && !c.denoiser);
+        std::fs::write(dir.join(FSR_FRAMEGEN_DLL), b"x").unwrap();
+        std::fs::write(dir.join(FSR_DENOISER_DLL), b"x").unwrap();
+        let c = check_fidelityfx(Some(&dir));
+        assert!(matches!(c.check, Check::Ok(_)) && c.framegen && c.denoiser);
         // fidelityfx\ first, fsr\ when only that is there.
         let pkg = dir.join("pkg");
         std::fs::create_dir_all(pkg.join("fsr")).unwrap();

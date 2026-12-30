@@ -84,8 +84,23 @@ export function mount(el, api, opts = {}) {
     }
   };
 
+  const rowSdkNote = (r) => {
+    if (!r.sdk || !r.sdk.kind || !r.sdk.dll) return '';
+    const sdks = v?.sdk_downloads;
+    const job = sdks?.job || {};
+    const b = (sdks?.bundles || []).find((x) => x.kind === r.sdk.kind);
+    if (r.sdk.ready) {
+      return `<div class="row-sdk ok" data-key="row-sdk-${esc(r.key)}">${ui.badge(t('{sdk} ready', { sdk: r.sdk.name || b?.name || r.sdk.kind }), 'green')}<span class="mono faint">${esc(r.sdk.dll)}</span></div>`;
+    }
+    const cta = b && !job.active
+      ? ui.link(t(b.install_label), { act: 'sdk-install', red: true, disabled: !b.can_install || v.running, data: { kind: b.kind }, aria: t(b.install_label) })
+      : '';
+    return `<div class="row-sdk warn" data-key="row-sdk-${esc(r.key)}">${ui.badge(t('Missing {dll}', { dll: r.sdk.dll }), 'yellow')}${cta}</div>`;
+  };
+
   const settingRow = (r) => ui.row({
     key: r.key, title: r.title, help: r.help, tip: r.tip, marks: r.marks,
+    sub: rowSdkNote(r),
     control: control(r.key, r.control, r.title),
     rec: r.rec ? { label: r.rec.label, act: 'rec', data: { key: r.key, value: r.rec.value } } : null,
   });
@@ -247,7 +262,7 @@ export function mount(el, api, opts = {}) {
             <div class="hstack sdk-title-line">
               <span class="sdk-name">${esc(b.name)}</span>
               <span class="mono sdk-ver">${esc(b.version)}</span>
-              <span class="muted sdk-feat">(${esc(b.features)})</span>
+              <span class="muted sdk-feat">(${esc(tb(b.features))})</span>
               ${b.recommended && !b.installed ? ui.badge(t('For this GPU'), 'rec') : ''}
             </div>
             ${note}

@@ -84,9 +84,9 @@ impl SdkKind {
 
     pub fn features(self) -> &'static str {
         match self {
-            Self::Dlss => "SR + FG + Ray Reconstruction",
+            Self::Dlss => "SR + FG + Transformer Ray Reconstruction",
             Self::Xess => "XeSS + XeFG + XeLL",
-            Self::FidelityFx => "FSR 4 / 3.1 + FG",
+            Self::FidelityFx => "FSR 4 / 3.1 + Frame Generation + Ray Regeneration",
             Self::Agility => "D3D12Core.dll runtime",
             Self::Sdl3 => "Gamepad, audio & windowing",
         }

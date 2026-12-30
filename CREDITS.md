@@ -631,6 +631,12 @@ retains its attribution comment):
   MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc.), and two lossless DXIL bitcode
   passes in `vx-shader` (`REVIVE_HOIST_BRANCH_READS` single-predecessor diamond pure read-only
   load hoisting and `REVIVE_ONE_LANE_ATOMICS` wave-coalesced 1-increment UAV counter atomics).
+- **AMD FidelityFX SDK v2.4.0 (`ffx_denoiser.h` v1.2.1)**
+  (`https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`, MIT License, Copyright (c)
+  2024–2025 Advanced Micro Devices, Inc.): C ABI descriptor layouts, surface format codes, and
+  octahedral normal encoding (`EncodeOctahedronUNorm`) for FSR Ray Regeneration
+  (`runtime/crates/vx-gpu/src/ffx/denoiser.rs` and
+  `runtime/crates/vx-gpu/src/native_denoiser/ffx_pass.rs`).
 
 This combined runtime is distributed under GPL version 3, including the
 GPL-3.0-only contributions listed above. ReVIve’s own contributions remain

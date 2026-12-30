@@ -40,6 +40,8 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`vx_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// AMD FSR Ray Regeneration (`vx_gpu::native_denoiser`): 0 off, 1 on.
+    RayRegeneration,
     /// The upscaled picture's sharpening (`vx_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -80,6 +82,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::RayReconstruction => Some("off"),
+            Target::RayRegeneration => Some("off"),
             Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -106,6 +109,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -117,6 +121,12 @@ impl Target {
             | Target::FirstPerson
             | Target::Language => false,
         }
+    }
+
+    /// Whether it is one of the layer's own options rather than a field of the
+    /// title's settings block.
+    pub const fn is_layer(self) -> bool {
+        !self.in_block()
     }
 }
 
@@ -352,11 +362,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_reconstruction",
         page: Page::Picture,
         label: "DLSS Ray Reconstruction",
-        about: "Uses NVIDIA DLSS Ray Reconstruction in place of DLSS Super Resolution (needs dlss\\nvngx_dlssd.dll). Falls back to DLSS SR on frames without G-buffer inputs. NVIDIA RTX cards.",
+        about: "Uses NVIDIA DLSS 4 Transformer Ray Reconstruction (dlss\\nvngx_dlssd.dll, Preset E on v310+) in place of DLSS Super Resolution, bypassing the title's spatial/temporal reflection denoiser for sharper ray-traced reflections and lower GPU overhead. Falls back to DLSS SR on frames without G-buffer inputs. NVIDIA RTX cards.",
         target: Target::RayReconstruction,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("REVIVE_RR"),
+    },
+    Setting {
+        key: "ray_regeneration",
+        page: Page::Picture,
+        label: "FSR Ray Regeneration",
+        about: "Uses AMD FidelityFX Ray Regeneration (fidelityfx\\amd_fidelityfx_denoiser_dx12.dll) on raw ray-traced reflections in place of the title's spatial/temporal reflection denoiser before FSR upscaling. AMD Radeon RX 9000 (RDNA 4) cards; falls back automatically on unsupported GPUs.",
+        target: Target::RayRegeneration,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("REVIVE_FSR_RR"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -729,5 +749,38 @@ mod renamed_tests {
                 .unwrap_or_else(|| panic!("missing resolution choice {}", expected.0));
             assert_eq!(size_of(choice.value), expected.1);
         }
+    }
+
+    #[test]
+    fn ray_regeneration_and_ray_reconstruction_are_opt_in_layer_options() {
+        use super::{Page, Target, When};
+        let rr = SETTINGS
+            .iter()
+            .find(|s| s.key == "ray_reconstruction")
+            .expect("ray_reconstruction setting");
+        assert_eq!(rr.target, Target::RayReconstruction);
+        assert_eq!(rr.target.layer_default(), Some("off"));
+        assert!(rr.target.is_layer());
+        assert!(!rr.target.in_block());
+        assert!(rr.about.contains("DLSS 4 Transformer Ray Reconstruction"));
+        assert!(rr.about.contains("nvngx_dlssd.dll"));
+
+        let ffx_rr = SETTINGS
+            .iter()
+            .find(|s| s.key == "ray_regeneration")
+            .expect("ray_regeneration setting");
+        assert_eq!(ffx_rr.page, Page::Picture);
+        assert_eq!(ffx_rr.label, "FSR Ray Regeneration");
+        assert_eq!(ffx_rr.target, Target::RayRegeneration);
+        assert_eq!(ffx_rr.target.layer_default(), Some("off"));
+        assert!(ffx_rr.target.is_layer());
+        assert!(!ffx_rr.target.in_block());
+        assert_eq!(ffx_rr.when, When::Now);
+        assert_eq!(ffx_rr.env, Some("REVIVE_FSR_RR"));
+        assert_eq!(ffx_rr.choices.len(), 2);
+        assert_eq!(ffx_rr.choices[0].text, "off");
+        assert_eq!(ffx_rr.choices[0].value, 0.0);
+        assert_eq!(ffx_rr.choices[1].text, "on");
+        assert_eq!(ffx_rr.choices[1].value, 1.0);
     }
 }

@@ -1015,6 +1015,7 @@ pub(crate) struct Ngx {
     preset_override: Option<u32>,
     negate_jitter: bool,
     rr_available: bool,
+    dlssd_major: u16,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -1032,6 +1033,15 @@ pub(crate) fn ngx() -> Option<&'static Ngx> {
 /// Whether NGX reported `SuperSamplingDenoising.Available == 1` (`nvngx_dlssd.dll`).
 pub(crate) fn rr_available() -> bool {
     NGX.get().is_some_and(|n| n.rr_available)
+}
+
+/// Major file version of `nvngx_dlssd.dll` (e.g. `310` for DLSS 4 `310.9.16.0`),
+/// or `0` when no versioned `nvngx_dlssd.dll` was found.
+pub(crate) fn dlssd_major() -> u16 {
+    if let Some(ngx) = NGX.get() {
+        return ngx.dlssd_major;
+    }
+    probe_dlssd_version(model_folder().as_deref()).map_or(0, |v| v[0])
 }
 
 /// NGX's calls are not thread-safe: every one goes under this.
@@ -1114,22 +1124,178 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// The model folder (`REVIVE_DLSS_PATH`), or `dlss\` beside `revive-runtime.exe` if present:
-/// NGX looks for its models there after the program's own folder.
+/// The model folder (`REVIVE_DLSS_PATH`), `dlss\` beside `revive-runtime.exe`, or
+/// `%LOCALAPPDATA%\ReVIve\sdk\dlss` (installed by `launcher-web`'s 1-click DLSS 4
+/// SDK installer): NGX looks for its models there after the program's own folder.
 pub(crate) fn model_folder() -> Option<String> {
-    folder_of(std::env::var("REVIVE_DLSS_PATH").ok()).or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("dlss")))
-            .filter(|d| d.is_dir())
-            .map(|d| d.display().to_string())
-    })
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+    resolve_model_folder(
+        std::env::var("REVIVE_DLSS_PATH").ok(),
+        exe_dir.as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    )
+}
+
+fn resolve_model_folder(
+    env_path: Option<String>,
+    exe_dir: Option<&std::path::Path>,
+    local_appdata: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    folder_of(env_path)
+        .or_else(|| {
+            exe_dir
+                .map(|d| d.join("dlss"))
+                .filter(|d| d.is_dir())
+                .map(|d| d.display().to_string())
+        })
+        .or_else(|| {
+            local_appdata
+                .filter(|v| !v.to_string_lossy().trim().is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("ReVIve").join("sdk").join("dlss"))
+                .filter(|d| d.is_dir())
+                .map(|d| d.display().to_string())
+        })
 }
 
 /// The folder a variable of the value `value` names: none where it is not
 /// set, empty or blank.
 fn folder_of(value: Option<String>) -> Option<String> {
     value.filter(|folder| !folder.trim().is_empty())
+}
+
+/// Locates the file range of the PE `.rsrc` data directory (`IMAGE_DIRECTORY_ENTRY_RESOURCE = 2`)
+/// within `header` (the leading bytes of a PE32 or PE32+ image).
+fn pe_resource_file_range(header: &[u8]) -> Option<(u64, usize)> {
+    let u16_at = |off: usize| Some(u16::from_le_bytes(header.get(off..off + 2)?.try_into().ok()?));
+    let u32_at = |off: usize| Some(u32::from_le_bytes(header.get(off..off + 4)?.try_into().ok()?));
+    if u16_at(0)? != 0x5A4D {
+        return None;
+    }
+    let pe = u32_at(0x3C)? as usize;
+    if header.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe.checked_add(4)?;
+    let num_sections = usize::from(u16_at(coff + 2)?);
+    let opt_size = usize::from(u16_at(coff + 16)?);
+    let opt = coff.checked_add(20)?;
+    if opt_size < 24 {
+        return None;
+    }
+    let (num_rva_off, dd_off) = match u16_at(opt)? {
+        0x010B => (opt.checked_add(92)?, opt.checked_add(96)?),
+        0x020B => (opt.checked_add(108)?, opt.checked_add(112)?),
+        _ => return None,
+    };
+    if dd_off.checked_add(24)? > opt.checked_add(opt_size)? || u32_at(num_rva_off)? <= 2 {
+        return None;
+    }
+    let rsrc_rva = u32_at(dd_off + 16)?;
+    let rsrc_size = u32_at(dd_off + 20)?;
+    if rsrc_rva == 0 || rsrc_size == 0 {
+        return None;
+    }
+    let sections = opt.checked_add(opt_size)?;
+    for i in 0..num_sections {
+        let s = sections.checked_add(i.checked_mul(40)?)?;
+        let virt_size = u32_at(s + 8)?;
+        let virt_addr = u32_at(s + 12)?;
+        let raw_size = u32_at(s + 16)?;
+        let raw_ptr = u32_at(s + 20)?;
+        let span = virt_size.max(raw_size);
+        if rsrc_rva >= virt_addr && rsrc_rva < virt_addr.saturating_add(span) {
+            let delta = rsrc_rva - virt_addr;
+            if delta >= raw_size {
+                return None;
+            }
+            let avail = (raw_size - delta).min(rsrc_size) as usize;
+            return Some((u64::from(raw_ptr) + u64::from(delta), avail));
+        }
+    }
+    None
+}
+
+/// Scans `slice` for a `VS_FIXEDFILEINFO` block (`dwSignature == 0xFEEF04BD` and
+/// `dwStrucVersion == 0x00010000`) and returns `[major, minor, build, revision]`.
+fn scan_vs_fixed_file_info(slice: &[u8]) -> Option<[u16; 4]> {
+    const MARKER: [u8; 8] = [0xBD, 0x04, 0xEF, 0xFE, 0x00, 0x00, 0x01, 0x00];
+    let at = slice.windows(MARKER.len()).position(|w| w == MARKER)?;
+    let ms = u32::from_le_bytes(slice.get(at + 8..at + 12)?.try_into().ok()?);
+    let ls = u32::from_le_bytes(slice.get(at + 12..at + 16)?.try_into().ok()?);
+    Some([(ms >> 16) as u16, ms as u16, (ls >> 16) as u16, ls as u16])
+}
+
+/// Extracts `VS_FIXEDFILEINFO` file version `[major, minor, build, revision]` from a PE
+/// byte buffer (or synthetic resource slice), scoping to `.rsrc` when valid PE headers exist.
+fn pe_file_version_bytes(bytes: &[u8]) -> Option<[u16; 4]> {
+    if let Some((offset, size)) = pe_resource_file_range(bytes)
+        && let Ok(start) = usize::try_from(offset)
+        && let Some(rsrc) = start.checked_add(size).and_then(|end| bytes.get(start..end))
+        && let Some(ver) = scan_vs_fixed_file_info(rsrc)
+    {
+        return Some(ver);
+    }
+    scan_vs_fixed_file_info(bytes)
+}
+
+/// Reads `VS_FIXEDFILEINFO` file version from a DLL on disk without mapping the entire
+/// multi-megabyte NGX model binary when its `.rsrc` directory is reachable via PE headers.
+fn pe_file_version_path(path: &std::path::Path) -> Option<[u16; 4]> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_RSRC_READ: usize = 8 * 1024 * 1024;
+    const MAX_FALLBACK_READ: u64 = 128 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 4096];
+    let n = file.read(&mut header).ok()?;
+    if let Some((offset, size)) = pe_resource_file_range(&header[..n])
+        && size <= MAX_RSRC_READ
+        && file.seek(SeekFrom::Start(offset)).is_ok()
+    {
+        let mut rsrc = vec![0u8; size];
+        if file.read_exact(&mut rsrc).is_ok()
+            && let Some(ver) = scan_vs_fixed_file_info(&rsrc)
+        {
+            return Some(ver);
+        }
+    }
+    let len = file.metadata().ok()?.len();
+    if len > MAX_FALLBACK_READ {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut all = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut all).ok()?;
+    pe_file_version_bytes(&all)
+}
+
+/// Probes `nvngx_dlssd.dll`'s `VS_FIXEDFILEINFO` version: first from any loaded
+/// `nvngx_dlssd.dll` module in this process, else from `model` or the executable's folder.
+fn probe_dlssd_version(model: Option<&str>) -> Option<[u16; 4]> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    const DLL: &str = "nvngx_dlssd.dll";
+    let name = wide(DLL);
+    // SAFETY: terminated UTF-16 module name.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if !module.is_null() {
+        let mut buf = [0u16; 1024];
+        // SAFETY: valid module handle and writable UTF-16 buffer of `buf.len()` code units.
+        let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if let Some(slice) = buf.get(..len).filter(|s| !s.is_empty() && s.len() < buf.len()) {
+            let loaded_path = std::path::PathBuf::from(std::ffi::OsString::from_wide(slice));
+            if let Some(v) = pe_file_version_path(&loaded_path) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(folder) = model {
+        let candidate = std::path::Path::new(folder).join(DLL);
+        if let Some(v) = pe_file_version_path(&candidate) {
+            return Some(v);
+        }
+    }
+    let exe_candidate = std::env::current_exe().ok()?.parent()?.join(DLL);
+    pe_file_version_path(&exe_candidate)
 }
 
 #[cfg(test)]
@@ -1421,6 +1587,8 @@ pub fn prepare() -> Result<String, String> {
         "presets K/M/L (DLAA-Balanced K, Perf M, UltraPerf L)".to_owned()
     };
     let negate_jitter = parse_negate_jitter(std::env::var("REVIVE_DLSS_JITTER").ok().as_deref());
+    let dlssd_version = probe_dlssd_version(model.as_deref());
+    let dlssd_major = dlssd_version.map_or(0, |v| v[0]);
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1433,16 +1601,20 @@ pub fn prepare() -> Result<String, String> {
         preset_override,
         negate_jitter,
         rr_available,
+        dlssd_major,
     });
+    let rr_note = match (rr_available, dlssd_version) {
+        (true, _) if crate::rt::explicitly_off() => ", Ray Reconstruction idle (RT off)".to_owned(),
+        (true, Some([maj, min, bld, rev])) => {
+            format!(", Ray Reconstruction ready (nvngx_dlssd v{maj}.{min}.{bld}.{rev})")
+        }
+        (true, None) => ", Ray Reconstruction ready".to_owned(),
+        (false, _) => String::new(),
+    };
     Ok(format!(
-        "NGX core {core}, model folder {}, {preset_desc}, parameter maps with {}{}{}",
+        "NGX core {core}, model folder {}, {preset_desc}, parameter maps with {}{rr_note}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         layout.name,
-        match rr_available {
-            true if crate::rt::explicitly_off() => ", Ray Reconstruction idle (RT off)",
-            true => ", Ray Reconstruction ready",
-            false => "",
-        },
         if negate_jitter { ", jitter negated (REVIVE_DLSS_JITTER=negate)" } else { "" }
     ))
 }
@@ -2028,13 +2200,13 @@ fn prewarm_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
 }
 
-fn effective_frustum_aspect(camera_aspect: Option<f32>, render: [u32; 2]) -> f32 {
+pub(crate) fn effective_frustum_aspect(camera_aspect: Option<f32>, render: [u32; 2]) -> f32 {
     camera_aspect
         .filter(|a| a.is_finite() && (0.1..=10.0).contains(a))
         .unwrap_or_else(|| render[0] as f32 / render[1].max(1) as f32)
 }
 
-fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
+pub(crate) fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
     if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect.is_finite() && (0.1..=10.0).contains(&aspect)) {
@@ -2129,6 +2301,27 @@ pub(crate) fn resolved_input<'a>(
 /// unordered access layout.
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
     output_resource(list, resource).map(ID3D12Resource::as_raw)
+}
+
+/// Current host layout of flattened subresource 0 of `resource` on `list` when it is
+/// safe for an in-list SRV compute pass to read (either already holding
+/// `ACCESS_SHADER_RESOURCE` with zero barriers, or transitioned in `list` so it can be
+/// bracketed without guessing `LayoutBefore`).
+fn srv_input_layout(list: &crate::host::HostList, resource: This) -> Option<u32> {
+    let copy = crate::resource::host_copy_made(resource)?;
+    if copy.rest().is_some() {
+        return Some(crate::barriers::LAYOUT_SHADER_RESOURCE);
+    }
+    list.flush_pending_barriers();
+    match list.layout_of_now_sourced(&copy, 0) {
+        Some((layout, sourced))
+            if layout != crate::barriers::LAYOUT_UNDEFINED
+                && (sourced || crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE)) =>
+        {
+            Some(layout)
+        }
+        _ => None,
+    }
 }
 
 /// As [`output`], the host copy itself (for [`crate::fsr`] and [`crate::xess`]).
@@ -2403,13 +2596,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let color_res = input_resource(list, title_color).cloned();
+        let depth_res = input_resource(list, depth).cloned();
+        let vectors_res = input_resource(list, vectors).cloned();
         let found = (
             color_res.as_ref().map(Interface::as_raw),
-            input(list, depth),
-            input(list, vectors),
+            depth_res.as_ref().map(Interface::as_raw),
+            vectors_res.as_ref().map(Interface::as_raw),
             output(list, out),
         );
-        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+        let ((Some(color), Some(depth), Some(vectors), Some(out)), (Some(depth_tex), Some(vectors_tex))) =
+            (found, (depth_res.as_ref(), vectors_res.as_ref()))
+        else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -2451,7 +2648,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             packed: None,
         };
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        let rr_reset = reset || crate::rr::switching(true);
+        let depth_layout = srv_input_layout(list, title_depth);
+        let mv_layout = srv_input_layout(list, title_vectors);
+        if let Some(guides) = crate::rr::prepare_guides(
+            list,
+            render,
+            ctx.flags,
+            color_res.as_ref(),
+            depth_tex,
+            depth_layout,
+            vectors_tex,
+            mv_layout,
+            jitter,
+            scale,
+            depth_inverted,
+            rr_reset,
+            planes,
+            fov,
+        ) {
             let rr_request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, rr_request);
             if let Some(feature) = feature {
@@ -2460,7 +2675,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let frustum_aspect = effective_frustum_aspect(camera.as_ref().map(|c| c.aspect), render);
                 let vtc = view_to_clip(planes, fov, frustum_aspect, depth_inverted);
-                let rr_reset = reset || crate::rr::switching(true);
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
                 let (result, effective_reset) = {
                     let _held = lock();
@@ -2961,6 +3175,70 @@ mod tests {
         assert!((vtc_exact[0][0] - vtc_skewed[0][0]).abs() > 1e-3, "16-pixel grid skew eliminated");
         assert!(super::view_to_clip([0.1, 1000.0], fov, 0.1, true).is_some());
         assert!(super::view_to_clip([0.1, 1000.0], fov, 10.0, true).is_some());
+    }
+
+    fn vs_fixed_file_info(structure: u32, version: [u16; 4]) -> Vec<u8> {
+        let [major, minor, build, revision] = version.map(u32::from);
+        [0xFEEF_04BD, structure, (major << 16) | minor, (build << 16) | revision]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn pe_version_reader_extracts_dlssd_310_and_system_dll_versions() {
+        // Synthetic PE/resource stream with a false signature in code before `.rsrc`.
+        let mut fake = vec![0x4D, 0x5A, 0x90, 0x00];
+        fake.extend(vs_fixed_file_info(0x00D8_850F, [999, 1, 2, 3]));
+        fake.extend(vs_fixed_file_info(0x0001_0000, [310, 9, 16, 0]));
+        assert_eq!(super::pe_file_version_bytes(&fake), Some([310, 9, 16, 0]));
+        assert_eq!(super::pe_file_version_bytes(b"not a versioned binary"), None);
+
+        // Real PE32+ `.rsrc` directory walk on `System32\d3d12.dll`.
+        let sys_dll = std::path::Path::new(r"C:\Windows\System32\d3d12.dll");
+        if sys_dll.is_file() {
+            let ver = super::pe_file_version_path(sys_dll).expect("System32\\d3d12.dll version");
+            assert!(ver[0] >= 10, "expected Windows 10+ major version, got {ver:?}");
+        }
+    }
+
+    #[test]
+    fn model_folder_falls_back_to_local_appdata_revive_sdk_dlss() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("revive_dlss_folder_test_{stamp}"));
+        let exe_dir = root.join("bin");
+        let appdata = root.join("appdata");
+        let sdk_dlss = appdata.join("ReVIve").join("sdk").join("dlss");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        // Neither `<exe>\dlss` nor `%LOCALAPPDATA%\ReVIve\sdk\dlss` exists yet.
+        assert_eq!(super::resolve_model_folder(None, Some(&exe_dir), Some(appdata.as_os_str())), None);
+
+        // Create `%LOCALAPPDATA%\ReVIve\sdk\dlss`: picked when `REVIVE_DLSS_PATH` and `<exe>\dlss` are absent.
+        std::fs::create_dir_all(&sdk_dlss).unwrap();
+        assert_eq!(
+            super::resolve_model_folder(None, Some(&exe_dir), Some(appdata.as_os_str())),
+            Some(sdk_dlss.display().to_string())
+        );
+
+        // `<exe>\dlss` takes priority over `%LOCALAPPDATA%\ReVIve\sdk\dlss`.
+        let beside_dlss = exe_dir.join("dlss");
+        std::fs::create_dir_all(&beside_dlss).unwrap();
+        assert_eq!(
+            super::resolve_model_folder(None, Some(&exe_dir), Some(appdata.as_os_str())),
+            Some(beside_dlss.display().to_string())
+        );
+
+        // Explicit `REVIVE_DLSS_PATH` takes highest priority.
+        assert_eq!(
+            super::resolve_model_folder(Some(r"D:\Custom\DLSS".to_owned()), Some(&exe_dir), Some(appdata.as_os_str())),
+            Some(r"D:\Custom\DLSS".to_owned())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -239,6 +239,71 @@ impl Upscaler {
     }
 }
 
+/// Snapshot of the latest FSR upscaler dispatch parameters, published for
+/// companion temporal passes (such as FSR Ray Regeneration) so they share
+/// exact render/motion resolution, subpixel jitter, MV scale, depth convention,
+/// and camera-cut reset epochs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct FsrFrameParams {
+    pub render: [u32; 2],
+    pub motion_size: [u32; 2],
+    pub jitter: [f32; 2],
+    pub mv_scale: [f32; 2],
+    pub depth_inverted: bool,
+    pub reset_epoch: u64,
+}
+
+struct FrameParamsState {
+    latest: Option<FsrFrameParams>,
+    reset_epoch: u64,
+}
+
+static FRAME_PARAMS: parking_lot::Mutex<FrameParamsState> =
+    parking_lot::Mutex::new(FrameParamsState {
+        latest: None,
+        reset_epoch: 0,
+    });
+
+fn publish_frame_params(
+    render: [u32; 2],
+    motion_size: [u32; 2],
+    jitter: [f32; 2],
+    mv_scale: [f32; 2],
+    depth_inverted: bool,
+    effective_reset: bool,
+) -> FsrFrameParams {
+    let mut state = FRAME_PARAMS.lock();
+    if effective_reset {
+        state.reset_epoch = state.reset_epoch.wrapping_add(1);
+    }
+    let params = FsrFrameParams {
+        render,
+        motion_size,
+        jitter,
+        mv_scale,
+        depth_inverted,
+        reset_epoch: state.reset_epoch,
+    };
+    state.latest = Some(params);
+    params
+}
+
+/// Returns the most recently published [`FsrFrameParams`], or `None` before
+/// the first FSR upscaler dispatch.
+#[allow(dead_code)]
+pub(crate) fn latest_frame_params() -> Option<FsrFrameParams> {
+    FRAME_PARAMS.lock().latest
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_frame_params_for_test(params: Option<FsrFrameParams>) {
+    let mut state = FRAME_PARAMS.lock();
+    state.reset_epoch = params.map_or(0, |p| p.reset_epoch);
+    state.latest = params;
+}
+
 /// The runtime's context. Destroyed when the last share goes: the title's
 /// context's, and each host list's that recorded a dispatch of it
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
@@ -253,6 +318,10 @@ struct Runtime {
 impl Runtime {
     fn missed(&self) {
         self.context.lock().unwrap_or_else(|e| e.into_inner()).gap = true;
+    }
+
+    fn has_gap(&self) -> bool {
+        self.context.lock().unwrap_or_else(|e| e.into_inner()).gap
     }
 }
 
@@ -939,8 +1008,6 @@ pub(crate) fn dispatch(
                 );
             }
         }
-        crate::native_denoiser::on_dispatch(runtime.library.name(), d.render);
-        crate::cardzones::own(list, card_name(runtime.library));
         let sharpness = crate::sharpen::strength();
         d.sharpen = u8::from(sharpness > 0.0);
         d.sharpness = sharpness;
@@ -952,6 +1019,25 @@ pub(crate) fn dispatch(
             sanitize_pre_exposure(d.pre_exposure)
         };
         let requested_reset = effective_dispatch_reset(title.reset, force_reset);
+        let motion_desc = d.resources[2].description;
+        let motion_size = if motion_desc.width > 0 && motion_desc.height > 0 {
+            [motion_desc.width, motion_desc.height]
+        } else if ctx_flags & DISPLAY_RESOLUTION_MV != 0 {
+            d.upscale
+        } else {
+            d.render
+        };
+        let effective_reset_pre = requested_reset || runtime.has_gap();
+        publish_frame_params(
+            d.render,
+            motion_size,
+            d.jitter,
+            d.vectors_scale,
+            ctx_flags & DEPTH_INVERTED != 0,
+            effective_reset_pre,
+        );
+        crate::native_denoiser::on_dispatch(runtime.library.name(), d.render);
+        crate::cardzones::own(list, card_name(runtime.library));
         let (result, reset) = {
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             context.record(requested_reset, |handle, reset| {
@@ -1324,6 +1410,58 @@ mod tests {
             resolve_version_override(ffx::Library::Amd, Some("9"), &offered),
             VersionOverride::Unmatched { requested: "9" }
         );
+    }
+
+    #[test]
+    fn frame_params_publish_updates_fields_and_increments_reset_epoch_on_resets() {
+        set_frame_params_for_test(None);
+        assert_eq!(latest_frame_params(), None);
+
+        // Initial dispatch after context creation has `effective_reset = true` -> epoch 1.
+        let p1 = publish_frame_params([1706, 960], [2560, 1440], [0.25, -0.125], [-1706.0, -960.0], true, true);
+        assert_eq!(
+            p1,
+            FsrFrameParams {
+                render: [1706, 960],
+                motion_size: [2560, 1440],
+                jitter: [0.25, -0.125],
+                mv_scale: [-1706.0, -960.0],
+                depth_inverted: true,
+                reset_epoch: 1,
+            }
+        );
+        assert_eq!(latest_frame_params(), Some(p1));
+
+        // Steady-state frame (`effective_reset = false`) updates jitter/sizes without bumping `reset_epoch`.
+        let p2 = publish_frame_params([1706, 960], [2560, 1440], [-0.25, 0.375], [-1706.0, -960.0], true, false);
+        assert_eq!(p2.reset_epoch, 1);
+        assert_eq!(p2.jitter, [-0.25, 0.375]);
+        assert_eq!(latest_frame_params(), Some(p2));
+
+        // Camera cut / history reset (`effective_reset = true`) increments `reset_epoch` to 2.
+        let p3 = publish_frame_params([1920, 1080], [1920, 1080], [0.0, 0.0], [1.0, 1.0], false, true);
+        assert_eq!(p3.reset_epoch, 2);
+        assert_eq!(p3.render, [1920, 1080]);
+        assert_eq!(p3.motion_size, [1920, 1080]);
+        assert!(!p3.depth_inverted);
+        assert_eq!(latest_frame_params(), Some(p3));
+
+        // Test override helper syncs both `latest` and `reset_epoch`.
+        let injected = FsrFrameParams {
+            render: [1280, 720],
+            motion_size: [1280, 720],
+            jitter: [0.1, -0.1],
+            mv_scale: [-1280.0, -720.0],
+            depth_inverted: true,
+            reset_epoch: 41,
+        };
+        set_frame_params_for_test(Some(injected));
+        assert_eq!(latest_frame_params(), Some(injected));
+        let p4 = publish_frame_params([1280, 720], [1280, 720], [0.2, -0.2], [-1280.0, -720.0], true, true);
+        assert_eq!(p4.reset_epoch, 42);
+
+        set_frame_params_for_test(None);
+        assert_eq!(latest_frame_params(), None);
     }
 
     #[test]

@@ -204,7 +204,9 @@ fn paths_in(c: &Core, local_appdata: &std::path::Path) -> Vec<Value> {
         json!({"id": "fidelityfx_dir", "label": "FidelityFX folder (REVIVE_FSR_PATH)",
             "value": show(u.fidelityfx_dir.as_ref()),
             "auto": show(settings::discover_fidelityfx(beside.as_deref()).as_ref()), "folder": true,
-            "check": check(&check_fidelityfx(p.fidelityfx_dir.as_deref()).check)}),
+            "check": check(&check_fidelityfx(p.fidelityfx_dir.as_deref()).check),
+            "note": "AMD FidelityFX SDK 2.4.0 DLLs (FSR 3.1 / 4 upscaling, frame generation and amd_fidelityfx_denoiser_dx12.dll \
+                     for FSR Ray Regeneration) in a fidelityfx folder beside revive-runtime.exe."}),
     ];
     if c.hw.gpu().is_some_and(|g| g.vendor_id == hw::VENDOR_NVIDIA) {
         out.push(json!({"id": "dlss_dir", "label": "DLSS folder (REVIVE_DLSS_PATH)",
@@ -212,7 +214,7 @@ fn paths_in(c: &Core, local_appdata: &std::path::Path) -> Vec<Value> {
             "auto": show(settings::discover_dlss(beside.as_deref()).as_ref()), "folder": true,
             "check": check(&check_dlss(p.dlss_dir.as_deref()).0),
             "note": "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for \
-                     Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's."}));
+                     DLSS 4 Transformer Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's."}));
     }
     out.push(json!({"id": "xess_dir", "label": "XeSS folder (REVIVE_XESS_PATH)",
         "value": show(u.xess_dir.as_ref()),

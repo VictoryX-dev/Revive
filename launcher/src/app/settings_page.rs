@@ -83,6 +83,7 @@ static CATEGORIES: [Category; 8] = [
             G("upscaler_mode"),
             G("upscaler_sharpening"),
             G("ray_reconstruction"),
+            G("ray_regeneration"),
             S("mip_bias"),
             G("frame_generation"),
             G("frame_generator"),

@@ -522,6 +522,15 @@ fn ensure_clean_vendor_settings_inner(
                 fixed_keys += 1;
             }
         }
+        if ini
+            .get("ray_regeneration")
+            .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+        {
+            ini.set("ray_regeneration", "off", Some("picture"));
+            if changed_set.insert("ray_regeneration") {
+                fixed_keys += 1;
+            }
+        }
 
         if hw.gpu().is_some() {
             let seeds = crate::recommend::vendor_seed_settings(hw, facts, series_s);
@@ -532,6 +541,7 @@ fn ensure_clean_vendor_settings_inner(
                 "reflex",
                 "antilag2",
                 "ray_reconstruction",
+                "ray_regeneration",
             ] {
                 if let Some(seed_val) = seed_of(k) {
                     let differs = ini.get(k).map(|v| !v.eq_ignore_ascii_case(seed_val)).unwrap_or(true);
@@ -594,6 +604,7 @@ fn ensure_clean_vendor_settings_inner(
         let up = ini.get("upscaler").unwrap_or("default").to_ascii_lowercase();
         let fg = ini.get("frame_generator").unwrap_or("default").to_ascii_lowercase();
         let rr = ini.get("ray_reconstruction").unwrap_or("default").to_ascii_lowercase();
+        let rregen = ini.get("ray_regeneration").unwrap_or("default").to_ascii_lowercase();
         let reflex = ini.get("reflex").unwrap_or("default").to_ascii_lowercase();
         let antilag2 = ini.get("antilag2").unwrap_or("default").to_ascii_lowercase();
         let fsr_ok = facts.fsr_loader && facts.fsr_upscaler;
@@ -614,16 +625,25 @@ fn ensure_clean_vendor_settings_inner(
                 if rr == "on" {
                     set_pic(&mut ini, "ray_reconstruction", "off");
                 }
+                if rregen == "on" {
+                    set_pic(&mut ini, "ray_regeneration", "off");
+                }
                 if reflex != "off" && reflex != "default" {
                     set_pic(&mut ini, "reflex", "off");
                 }
                 if was_pending && antilag2 == "on" {
                     set_pic(&mut ini, "antilag2", "off");
                 }
+                if was_pending && rregen == "on" {
+                    set_pic(&mut ini, "ray_regeneration", "off");
+                }
             }
             crate::hw::VENDOR_NVIDIA => {
                 if antilag2 == "on" {
                     set_pic(&mut ini, "antilag2", "off");
+                }
+                if rregen == "on" {
+                    set_pic(&mut ini, "ray_regeneration", "off");
                 }
                 if matches!(prev_vendor.as_deref(), Some("amd" | "intel" | "pending")) {
                     let target_up = if can_dlss { "dlss" } else { "fsr" };
@@ -670,6 +690,9 @@ fn ensure_clean_vendor_settings_inner(
                 }
                 if rr == "on" {
                     set_pic(&mut ini, "ray_reconstruction", "off");
+                }
+                if rregen == "on" {
+                    set_pic(&mut ini, "ray_regeneration", "off");
                 }
                 if reflex != "off" && reflex != "default" {
                     set_pic(&mut ini, "reflex", "off");
@@ -1288,6 +1311,7 @@ mod tests {
         assert_eq!(ini.get("frame_generation"), Some("off"));
         assert_eq!(ini.get("frame_generator"), Some("dlss"));
         assert_eq!(ini.get("ray_reconstruction"), Some("off"));
+        assert_eq!(ini.get("ray_regeneration"), Some("off"));
         assert_eq!(ini.get("reflex"), Some("on"));
         assert_eq!(ini.get("antilag2"), Some("off"));
         assert_eq!(ini.get("texture_detail"), Some("full"));
@@ -1318,6 +1342,7 @@ mod tests {
         assert_eq!(ini.get("frame_generation"), Some("off"));
         assert_eq!(ini.get("frame_generator"), Some("fsr"));
         assert_eq!(ini.get("ray_reconstruction"), Some("off"));
+        assert_eq!(ini.get("ray_regeneration"), Some("off"));
         assert_eq!(ini.get("antilag2"), Some("off"));
         assert_eq!(ini.get("reflex"), Some("off"));
         assert_eq!(ini.get("texture_detail"), Some("full"));
@@ -1504,9 +1529,10 @@ mod tests {
         // Stamped ReVIve [untested] choice stays intact across vendor move!
         assert_eq!(ini_amd.get("water_quality"), Some("high"));
 
-        // Now set antilag2 = on on AMD and move back to NVIDIA PC (with DLSS) -> AMD -> NVIDIA adaptation!
+        // Now set antilag2 = on and ray_regeneration = on on AMD and move back to NVIDIA PC (with DLSS) -> AMD -> NVIDIA adaptation!
         let mut ini_amd_edit = Ini::load(&p);
         ini_amd_edit.set("antilag2", "on", Some("picture"));
+        ini_amd_edit.set("ray_regeneration", "on", Some("picture"));
         ini_amd_edit.save(&p).unwrap();
 
         let to_nv = ensure_clean_vendor_settings(&d, &hw_nv, &all_facts, false).unwrap();
@@ -1517,6 +1543,7 @@ mod tests {
         assert_eq!(ini_nv.get("frame_generator"), Some("dlss"));
         assert_eq!(ini_nv.get("reflex"), Some("on"));
         assert_eq!(ini_nv.get("antilag2"), Some("off"));
+        assert_eq!(ini_nv.get("ray_regeneration"), Some("off"));
         assert_eq!(ini_nv.get("water_quality"), Some("high"));
 
         // And if nvngx_dlss.dll is later removed on NVIDIA while FSR is present, upscaler switches to fsr.

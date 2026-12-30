@@ -1,11 +1,15 @@
-//! The pure parts of `REVIVE_NATIVE_DENOISER` ([`super`]): the switch's
-//! words, the FidelityFX denoiser's description types, DXGI format names for
-//! the guide report, where the two vendors' denoiser libraries are looked
-//! for, and the report's lines. No D3D12 and no I/O: what the glue in
-//! [`super`] gathers comes here as plain values (`rustc --test plan.rs`).
+//! The pure parts of `REVIVE_NATIVE_DENOISER` and `REVIVE_FSR_RR` ([`super`]):
+//! the switch words, precedence resolution, FidelityFX denoiser description
+//! types, DXGI format names for the guide report, where the two vendors'
+//! denoiser libraries are looked for, and the report's lines. No D3D12 and
+//! no I/O: what the glue in [`super`] gathers comes here as plain values
+//! (`rustc --test plan.rs`).
 
-/// The switch's name.
+/// The bridge switch's name.
 pub const SWITCH: &str = "REVIVE_NATIVE_DENOISER";
+/// Direct override switch for AMD FSR Ray Regeneration (`1`/`on`/`true` forces
+/// on; `0`/`off`/`false` forces off; wins ahead of [`SWITCH`] and F10 settings).
+pub const FSR_RR_SWITCH: &str = "REVIVE_FSR_RR";
 
 /// NVIDIA's Ray Reconstruction library (`NVSDK_NGX_Feature_RayReconstruction`,
 /// `SuperSamplingDenoising` in the parameter names): NGX loads it from the
@@ -26,8 +30,10 @@ pub const fn ffx_effect_sub_id(effect: u32, sub: u32) -> u32 {
     (effect & FFX_EFFECT_MASK) | (sub & !FFX_EFFECT_MASK)
 }
 
-/// `FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER` (`ffx_denoiser.h`): the type
-/// `ffxQueryDescGetVersions` is asked about.
+/// `FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER` (`ffx_denoiser.h`): the exact
+/// creation descriptor type `ffxQueryDescGetVersions` (`amd_fidelityfx_loader_dx12.dll`
+/// and `amd_fidelityfx_denoiser_dx12.dll`) expects (`0x0005_0001`, matching how
+/// `CREATE_FRAMEGENERATION` is `0x0002_0001`).
 pub const FFX_CREATE_DENOISER: u64 = ffx_effect_sub_id(FFX_EFFECT_DENOISER, 0x01) as u64;
 /// `FFX_API_DISPATCH_DESC_TYPE_DENOISER`.
 pub const FFX_DISPATCH_DENOISER: u64 = ffx_effect_sub_id(FFX_EFFECT_DENOISER, 0x41) as u64;
@@ -37,15 +43,15 @@ pub const FFX_QUERY_DENOISER_GPU_MEMORY: u64 = ffx_effect_sub_id(FFX_EFFECT_DENO
 /// What `REVIVE_NATIVE_DENOISER` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// The default: nothing is read, reported or changed.
+    /// The default: nothing is read, reported or changed by [`SWITCH`].
     Off,
     /// Report only: library presence, NGX's answer, the G-buffer guides.
     Probe,
     /// The report, and DLSS Ray Reconstruction on where `REVIVE_RR` names
     /// nothing (an explicit `REVIVE_RR` or the settings still win).
     DlssRr,
-    /// The report with the FidelityFX denoiser's versions on this device. No
-    /// denoiser context is made and the title's own passes stay.
+    /// The report with the FidelityFX denoiser's versions on this device, and
+    /// AMD FSR Ray Regeneration enabled where `REVIVE_FSR_RR` is not forced off.
     Ffx,
 }
 
@@ -68,6 +74,47 @@ impl Mode {
     /// (the earlier answer stands) otherwise.
     pub fn rr_request(self) -> Option<bool> {
         (self == Mode::DlssRr).then_some(true)
+    }
+}
+
+/// Parses an explicit boolean override (`REVIVE_FSR_RR`):
+/// `1` / `on` / `true` -> `Some(true)`, `0` / `off` / `false` -> `Some(false)`,
+/// unset or unrecognized -> `None`.
+pub fn parse_bool_switch(value: Option<&str>) -> Option<bool> {
+    let word = value?.trim();
+    if word.eq_ignore_ascii_case("1")
+        || word.eq_ignore_ascii_case("on")
+        || word.eq_ignore_ascii_case("true")
+    {
+        Some(true)
+    } else if word.eq_ignore_ascii_case("0")
+        || word.eq_ignore_ascii_case("off")
+        || word.eq_ignore_ascii_case("false")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolves whether AMD FSR Ray Regeneration is requested according to precedence:
+/// 1. `fsr_rr_env` (`REVIVE_FSR_RR`) wins first when explicitly `Some(true)` or `Some(false)`.
+/// 2. Else `mode == Mode::Ffx` (`REVIVE_NATIVE_DENOISER=ffx`) enables it.
+/// 3. Else `asked` (`ask_ffx` from `settings.ini` / F10 `ray_regeneration`, default `false`).
+pub const fn resolve_ffx_requested(
+    fsr_rr_env: Option<bool>,
+    mode: Mode,
+    asked: Option<bool>,
+) -> bool {
+    if let Some(forced) = fsr_rr_env {
+        return forced;
+    }
+    if matches!(mode, Mode::Ffx) {
+        return true;
+    }
+    match asked {
+        Some(on) => on,
+        None => false,
     }
 }
 
@@ -219,6 +266,7 @@ pub struct Facts {
     pub ffx_dll_searched: Vec<String>,
     pub ffx_dll_found: Option<String>,
     pub ffx_versions: Vec<String>,
+    pub ffx_status: String,
     pub gbuffer: Result<GBufferFacts, String>,
     pub hit_captured: bool,
     pub view_captured: bool,
@@ -252,7 +300,7 @@ pub fn report(f: &Facts) -> Vec<String> {
     ));
     let ffx_found: Vec<String> = f.ffx_dll_found.iter().cloned().collect();
     lines.push(format!(
-        "FidelityFX loader {}; {FFX_DENOISER_DLL} {}; denoiser versions (create {FFX_CREATE_DENOISER:#x}): {}",
+        "FidelityFX loader {}; {FFX_DENOISER_DLL} {}; denoiser versions (create {FFX_CREATE_DENOISER:#x}): {}; FSR Ray Regeneration: {}",
         if f.ffx_loader { "loaded" } else { "not loaded" },
         found_or_searched(&ffx_found, &f.ffx_dll_searched),
         if !f.ffx_loader {
@@ -261,7 +309,8 @@ pub fn report(f: &Facts) -> Vec<String> {
             "none offered on this device".to_owned()
         } else {
             f.ffx_versions.join(", ")
-        }
+        },
+        f.ffx_status
     ));
     match &f.gbuffer {
         Err(why) => lines.push(format!("G-buffer guides: {why}")),
@@ -303,7 +352,7 @@ pub fn report(f: &Facts) -> Vec<String> {
     ));
     lines.push(
         "GPU time per pass: REVIVE_CARD_TIMES=1 sums the zones \"layer: DLSS Ray Reconstruction\" and \"layer: upscaler (DLSS)\" \
-         (FSR: its own upscaler zone) in the card-time lines"
+         (FSR: \"layer: FSR Ray Regeneration\" and \"layer: upscaler (FSR)\") in the card-time lines"
             .to_owned(),
     );
     lines.push(verdict(f));
@@ -324,7 +373,13 @@ fn verdict(f: &Facts) -> String {
         Mode::Ffx if f.ffx_dll_found.is_none() => {
             format!("ffx: no {FFX_DENOISER_DLL} beside the FidelityFX loader; nothing to bridge")
         }
-        Mode::Ffx => "ffx: provider probed only; no denoiser context is made and the title's own denoising stays".to_owned(),
+        Mode::Ffx if f.upscaler != "FSR" => {
+            format!("ffx: the upscaler is {}, not FSR; FSR Ray Regeneration runs only with FSR upscaling", f.upscaler)
+        }
+        Mode::Ffx if f.ffx_loader && f.ffx_versions.is_empty() => format!(
+            "ffx: the FidelityFX runtime offers no denoiser here; {FFX_DENOISER_DLL} requires RDNA 4 (RX 9000+)"
+        ),
+        Mode::Ffx => format!("ffx: FSR Ray Regeneration asked (as {FSR_RR_SWITCH}=1)"),
     }
 }
 
@@ -349,6 +404,37 @@ mod tests {
         assert_eq!(parse_mode(Some("amdnr")), Ok(Mode::Ffx));
         let err = parse_mode(Some("nrd")).unwrap_err();
         assert!(err.contains(SWITCH) && err.contains("nrd"), "{err}");
+    }
+
+    #[test]
+    fn fsr_rr_switch_precedence_honors_env_then_mode_then_settings() {
+        assert_eq!(parse_bool_switch(None), None);
+        assert_eq!(parse_bool_switch(Some("")), None);
+        assert_eq!(parse_bool_switch(Some("auto")), None);
+        for on in ["1", " on ", "TRUE", "True"] {
+            assert_eq!(parse_bool_switch(Some(on)), Some(true), "{on}");
+        }
+        for off in ["0", " off ", "FALSE", "False"] {
+            assert_eq!(parse_bool_switch(Some(off)), Some(false), "{off}");
+        }
+
+        // 1. REVIVE_FSR_RR wins first over both Mode::Ffx and ask_ffx.
+        for mode in [Mode::Off, Mode::Probe, Mode::DlssRr, Mode::Ffx] {
+            for asked in [None, Some(false), Some(true)] {
+                assert!(resolve_ffx_requested(Some(true), mode, asked));
+                assert!(!resolve_ffx_requested(Some(false), mode, asked));
+            }
+        }
+        // 2. Without REVIVE_FSR_RR, Mode::Ffx enables FSR Ray Regeneration.
+        for asked in [None, Some(false), Some(true)] {
+            assert!(resolve_ffx_requested(None, Mode::Ffx, asked));
+        }
+        // 3. Otherwise, ask_ffx controls it (default false).
+        for mode in [Mode::Off, Mode::Probe, Mode::DlssRr] {
+            assert!(!resolve_ffx_requested(None, mode, None));
+            assert!(!resolve_ffx_requested(None, mode, Some(false)));
+            assert!(resolve_ffx_requested(None, mode, Some(true)));
+        }
     }
 
     #[test]
@@ -413,6 +499,7 @@ mod tests {
             ffx_dll_searched: vec![r"E:\g\fidelityfx\amd_fidelityfx_denoiser_dx12.dll".to_owned()],
             ffx_dll_found: Some(r"E:\g\fidelityfx\amd_fidelityfx_denoiser_dx12.dll".to_owned()),
             ffx_versions: vec!["1.2.1 (0x1)".to_owned()],
+            ffx_status: "Off".to_owned(),
             gbuffer: Ok(GBufferFacts {
                 pass_key: "pass:29/28/28/28/34/28".to_owned(),
                 size: [1920, 1080],
@@ -435,7 +522,7 @@ mod tests {
         assert!(text.contains("mode probe, upscaler DLSS, render 1920x1080"), "{text}");
         assert!(text.contains("SuperSamplingDenoising (feature 13) unavailable"), "{text}");
         assert!(text.contains(r"nvngx_dlssd.dll not found in E:\g\dlss\nvngx_dlssd.dll"), "{text}");
-        assert!(text.contains("denoiser versions (create 0x50001): 1.2.1 (0x1)"), "{text}");
+        assert!(text.contains("denoiser versions (create 0x50001): 1.2.1 (0x1); FSR Ray Regeneration: Off"), "{text}");
         assert!(text.contains("G-buffer pass:29/28/28/28/34/28 at 1920x1080 (the render size), last bound 1 frame(s) ago"), "{text}");
         assert!(text.contains("slot 0: view RGBA8_UNORM_SRGB(29), target 1920x1080 RGBA8_TYPELESS(27), albedo -> DLSS.Input.DiffuseAlbedo"));
         assert!(text.contains("slot 1: view RGBA8_UNORM(28)") && text.contains("roughness -> GBuffer.Roughness"));
@@ -456,7 +543,11 @@ mod tests {
         ready.upscaler = "DLSS";
         assert!(report(&ready).last().unwrap().contains("as REVIVE_RR=1"));
         let mut ffx = facts(Mode::Ffx);
-        assert!(report(&ffx).last().unwrap().contains("provider probed only"));
+        assert!(report(&ffx).last().unwrap().contains("the upscaler is DLSS, not FSR"));
+        ffx.upscaler = "FSR";
+        assert!(report(&ffx).last().unwrap().contains("as REVIVE_FSR_RR=1"));
+        ffx.ffx_versions.clear();
+        assert!(report(&ffx).last().unwrap().contains("requires RDNA 4"));
         ffx.ffx_dll_found = None;
         ffx.ffx_loader = false;
         let lines = report(&ffx);

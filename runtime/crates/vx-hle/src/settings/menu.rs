@@ -1045,11 +1045,17 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 pub(super) fn setting_label(def: &vx_game::settings::Setting) -> &str {
+    if vx_core::i18n::language() == "en" {
+        return def.label;
+    }
     let key = format!("setting.{}.label", def.key);
     vx_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
 pub(super) fn setting_about(def: &vx_game::settings::Setting) -> &str {
+    if vx_core::i18n::language() == "en" {
+        return def.about;
+    }
     let key = format!("setting.{}.about", def.key);
     vx_core::i18n::lookup(&key).unwrap_or(def.about)
 }

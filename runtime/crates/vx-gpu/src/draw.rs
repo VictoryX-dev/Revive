@@ -25,6 +25,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod denoise_hook;
 mod water;
 
 /// A root argument as the title set it.
@@ -824,6 +825,9 @@ pub(crate) struct State {
     /// Pre-clamped scratch slots queued for upcoming `EXECUTE_INDIRECT` commands
     /// in the active deferred stream chunk (`list::thin`), keyed by stream index.
     preclamped_indirect: std::collections::VecDeque<(usize, crate::indirect::BoundedSlot)>,
+    /// Deduplication stamp for back-to-back tile-split `CS_SpatialFilter*` dispatches
+    /// sharing identical inputs and outputs on the same command list.
+    last_spatial_scatter: Option<denoise_hook::SpatialScatterKey>,
 }
 
 #[derive(Clone, Default)]
@@ -4349,6 +4353,7 @@ impl State {
             bundle_scratch,
             promoted_stage_cache,
             preclamped_indirect,
+            last_spatial_scatter,
         } = self;
         if *local_drawn != 0 {
             DRAWN.0.fetch_add(*local_drawn, Ordering::Relaxed);
@@ -4458,6 +4463,7 @@ impl State {
         bundle_scratch.clear();
         promoted_stage_cache.invalidate();
         preclamped_indirect.clear();
+        *last_spatial_scatter = None;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -6979,6 +6985,9 @@ impl State {
         }
         if crate::rr::wants_hit() {
             self.note_rr_hit(p);
+        }
+        if self.try_denoise_intercept(list, p) {
+            return;
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -11555,6 +11564,14 @@ impl State {
             why("prepare failed");
             return false;
         }
+        if kind == DISPATCH {
+            if crate::rr::wants_hit() {
+                self.note_rr_hit(p);
+            }
+            if self.try_denoise_intercept(list, p) {
+                return true;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -11616,9 +11633,6 @@ impl State {
         if kind == DISPATCH {
             order_compute_output(list, p);
             self.local_dispatched += 1;
-            if crate::rr::wants_hit() {
-                self.note_rr_hit(p);
-            }
         } else {
             self.local_drawn += 1;
         }

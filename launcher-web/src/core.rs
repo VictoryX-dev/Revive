@@ -215,6 +215,7 @@ pub fn build_seeded_settings_ini(hw: &HardwareInfo, d: &Derived) -> crate::games
     ini.set("upscaler_mode", upscaler_mode, Some("picture"));
     ini.set("frame_generation", "off", Some("picture"));
     ini.set("ray_reconstruction", "off", Some("picture"));
+    ini.set("ray_regeneration", "off", Some("picture"));
     if vendor_id == hw::VENDOR_NVIDIA {
         ini.set("reflex", "on", Some("picture"));
     } else if vendor_id == hw::VENDOR_AMD {
@@ -240,6 +241,7 @@ fn has_vendor_or_sdk_conflict(
     let up = get("upscaler");
     let fg_gen = get("frame_generator");
     let rr = get("ray_reconstruction");
+    let rregen = get("ray_regeneration");
     let reflex = get("reflex");
     let antilag2 = get("antilag2");
     let cvv = get("nvapi_cvv");
@@ -258,6 +260,7 @@ fn has_vendor_or_sdk_conflict(
             up == "dlss"
                 || fg_gen == "dlss"
                 || rr == "on"
+                || rregen == "on"
                 || antilag2 == "on"
                 || matches!(reflex.as_str(), "on" | "boost")
                 || cvv == "on"
@@ -266,6 +269,7 @@ fn has_vendor_or_sdk_conflict(
         }
         hw::VENDOR_NVIDIA => {
             antilag2 == "on"
+                || rregen == "on"
                 || (up == "dlss" && !facts.dlss && (facts.fsr_upscaler || facts.xess))
                 || (fg_gen == "dlss" && !facts.dlss && facts.fsr_upscaler)
                 || (rr == "on" && !facts.dlss)
@@ -288,6 +292,7 @@ fn adapt_vendor_keys(
     let up = get(ini, "upscaler");
     let fg_gen = get(ini, "frame_generator");
     let rr = get(ini, "ray_reconstruction");
+    let rregen = get(ini, "ray_regeneration");
     let reflex = get(ini, "reflex");
     let antilag2 = get(ini, "antilag2");
     let cvv = get(ini, "nvapi_cvv");
@@ -296,6 +301,9 @@ fn adapt_vendor_keys(
         hw::VENDOR_NVIDIA => {
             if antilag2 == "on" {
                 ini.set("antilag2", "off", Some("picture"));
+            }
+            if rregen == "on" {
+                ini.set("ray_regeneration", "off", Some("picture"));
             }
             if switching_vendor {
                 if facts.dlss && matches!(up.as_str(), "default" | "fsr" | "xess" | "dlss") {
@@ -375,6 +383,9 @@ fn adapt_vendor_keys(
             }
             if rr == "on" {
                 ini.set("ray_reconstruction", "off", Some("picture"));
+            }
+            if rregen == "on" {
+                ini.set("ray_regeneration", "off", Some("picture"));
             }
             if antilag2 == "on" {
                 ini.set("antilag2", "off", Some("picture"));
@@ -483,9 +494,18 @@ pub fn reconcile_game_settings_in(
         let unstamped_rr_on = parsed
             .get("ray_reconstruction")
             .is_some_and(|v| v.eq_ignore_ascii_case("on") || v == "1");
+        let unstamped_rregen_on = parsed
+            .get("ray_regeneration")
+            .is_some_and(|v| v.eq_ignore_ascii_case("on") || v == "1");
         let vendor_conflict = has_vendor_or_sdk_conflict(&parsed, vendor_id, &d.facts);
 
-        if has_unknown_keys || has_untested_overrides || has_invalid_values || unstamped_rr_on || vendor_conflict {
+        if has_unknown_keys
+            || has_untested_overrides
+            || has_invalid_values
+            || unstamped_rr_on
+            || unstamped_rregen_on
+            || vendor_conflict
+        {
             let bak = path.with_file_name(SETTINGS_BACKUP_NAME);
             if !bak.exists() {
                 let _ = std::fs::copy(&path, &bak);
@@ -499,6 +519,9 @@ pub fn reconcile_game_settings_in(
             }
             if unstamped_rr_on || clean.get("ray_reconstruction") == Some("on") {
                 clean.set("ray_reconstruction", "off", Some(section(Page::Picture)));
+            }
+            if unstamped_rregen_on || clean.get("ray_regeneration") == Some("on") {
+                clean.set("ray_regeneration", "off", Some(section(Page::Picture)));
             }
             for (lk, lv) in valid_layer {
                 clean.set(lk, &lv, Some("layer"));
@@ -840,7 +863,15 @@ impl Core {
                         self.game_page.pending.clear();
                         self.say(COPIED_SETTINGS_CLEANED_TOAST, "info");
                     } else if outcome == SettingsGuardOutcome::AdaptedVendor {
-                        for k in ["upscaler", "frame_generator", "reflex", "antilag2", "ray_reconstruction", "nvapi_cvv"] {
+                        for k in [
+                            "upscaler",
+                            "frame_generator",
+                            "reflex",
+                            "antilag2",
+                            "ray_reconstruction",
+                            "ray_regeneration",
+                            "nvapi_cvv",
+                        ] {
                             self.game_page.pending.remove(k);
                         }
                     }
@@ -1677,6 +1708,7 @@ impl Core {
         };
         let chosen_up = self.game_page.value("upscaler");
         let chosen_fg = self.game_page.value("frame_generator");
+        let chosen_rr = self.game_page.value("ray_reconstruction");
         let job = self.sdk_installer.snapshot();
         let global_blocked = if self.running() {
             Some("Close the game before installing SDK files.")
@@ -1727,6 +1759,7 @@ impl Core {
                             || self.game_page.all_cards
                             || chosen_up == "dlss"
                             || chosen_fg == "dlss"
+                            || chosen_rr == "on"
                     }
                     SdkKind::Xess | SdkKind::FidelityFx | SdkKind::Agility | SdkKind::Sdl3 => true,
                 };
@@ -2027,6 +2060,7 @@ fn copied_data_guard_seeds_vendor_defaults_sanitizes_foreign_ini_and_adapts_cros
     assert_eq!(seeded_ini.get("upscaler_mode"), Some("quality"));
     assert_eq!(seeded_ini.get("frame_generation"), Some("off"));
     assert_eq!(seeded_ini.get("ray_reconstruction"), Some("off"));
+    assert_eq!(seeded_ini.get("ray_regeneration"), Some("off"));
     assert_eq!(seeded_ini.get("revive_vendor"), Some("nvidia"));
     assert_eq!(nv_core.reconcile_game_settings(), SettingsGuardOutcome::Unchanged);
 
@@ -2041,6 +2075,7 @@ resolution = 3440x1440
 upscaler = dlss
 upscaler_mode = balanced
 ray_reconstruction = on
+ray_regeneration = on
 frame_generator = dlss
 reflex = boost
 neural_rendering = ultra
@@ -2078,6 +2113,7 @@ bvh_quality = ultra
     assert_eq!(cleaned.get("upscaler"), Some("fsr"), "adapted from dlss to fsr on AMD");
     assert_eq!(cleaned.get("frame_generator"), Some("fsr"), "adapted from dlss to fsr on AMD");
     assert_eq!(cleaned.get("ray_reconstruction"), Some("off"), "unstamped RR reset to off");
+    assert_eq!(cleaned.get("ray_regeneration"), Some("off"), "unstamped FSR RR reset to off");
     assert_eq!(cleaned.get("reflex"), Some("off"), "NVIDIA reflex disabled on AMD");
     assert_eq!(cleaned.get("antilag2"), Some("off"));
     assert_eq!(cleaned.get("global_illumination_quality"), Some("default"));
@@ -2086,7 +2122,10 @@ bvh_quality = ultra
     assert_eq!(cleaned.get("revive_vendor"), Some("amd"));
     assert_eq!(amd_core.game_page.value("upscaler"), "fsr");
 
-    // 3. Stamped AMD settings.ini opened on Intel Arc adapts vendor keys to XeSS + Intel vendor stamp without overwriting .bak.
+    // 3. Stamped AMD settings.ini (even with ray_regeneration = on) opened on Intel Arc adapts vendor keys to XeSS + Intel vendor stamp and resets ray_regeneration = off without overwriting .bak.
+    let mut amd_with_rregen = Ini::load(&path);
+    amd_with_rregen.set("ray_regeneration", "on", Some("picture"));
+    amd_with_rregen.save(&path).unwrap();
     let mut intel_hw = crate::hw::tests::owner_pc();
     intel_hw.gpus = vec![crate::hw::tests::gpu(
         0,
@@ -2103,6 +2142,7 @@ bvh_quality = ultra
     let intel_ini = Ini::load(&path);
     assert_eq!(intel_ini.get("upscaler"), Some("xess"));
     assert_eq!(intel_ini.get("frame_generator"), Some(intel_fg_choice()));
+    assert_eq!(intel_ini.get("ray_regeneration"), Some("off"));
     assert_eq!(intel_ini.get("revive_vendor"), Some("intel"));
     assert_eq!(intel_ini.get("resolution"), Some("3440x1440"));
     assert_eq!(intel_core.game_page.value("upscaler"), "xess");
