@@ -4,8 +4,8 @@
 //! Synthesizes `larpcity/larp#2422` + `#4487` (compute-queue XeFG 2x: 3.7 ms ->
 //! 2.0 ms/frame, `Completion` fence state machine, `UI_MODE_AUTO` dynamic
 //! HUD-less composition, reverse-Z `dispatch_matrices` fallback) and
-//! `skuza-oss/vodka` `xefg.rs` / `MrEikka/jaxe` (GPL-3.0-or-later: `VICTORYX_XESS_FG=<2..4>`,
-//! `VICTORYX_XESS_PATH`, `xefgSwapChainGetProperties` multi-multiplier support up
+//! `skuza-oss/vodka` `xefg.rs` / `MrEikka/jaxe` (GPL-3.0-or-later: `REVIVE_XESS_FG=<2..4>`,
+//! `REVIVE_XESS_PATH`, `xefgSwapChainGetProperties` multi-multiplier support up
 //! to 4x on Intel Arc and 2x on AMD/NVIDIA, and `xellSleep` latency reduction).
 //!
 //! Hosted directly inside [`crate::fsrfg::Proxy::XeFg`] and driven by
@@ -189,13 +189,13 @@ fn parse_env_multiplier(raw: Option<&str>) -> u32 {
     .unwrap_or(0)
 }
 
-/// Multiplier requested via `VICTORYX_XESS_FG=<2..4>` (0 if unset/off).
+/// Multiplier requested via `REVIVE_XESS_FG=<2..4>` (0 if unset/off).
 pub(crate) fn env_multiplier() -> u32 {
     static ENV: OnceLock<u32> = OnceLock::new();
-    *ENV.get_or_init(|| parse_env_multiplier(std::env::var("VICTORYX_XESS_FG").ok().as_deref()))
+    *ENV.get_or_init(|| parse_env_multiplier(std::env::var("REVIVE_XESS_FG").ok().as_deref()))
 }
 
-/// Whether Intel XeFG is requested for this run (via `VICTORYX_XESS_FG=<2..4>`
+/// Whether Intel XeFG is requested for this run (via `REVIVE_XESS_FG=<2..4>`
 /// or `dlssfg::xefg_requested()`).
 pub(crate) fn requested() -> bool {
     env_multiplier() > 0 || crate::dlssfg::xefg_requested()
@@ -252,7 +252,7 @@ pub(crate) fn status() -> String {
 }
 
 fn resolve_xess_dir() -> Result<PathBuf, String> {
-    if let Ok(p) = std::env::var("VICTORYX_XESS_PATH") {
+    if let Ok(p) = std::env::var("REVIVE_XESS_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
@@ -268,7 +268,7 @@ fn resolve_xess_dir() -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "VICTORYX_XESS_PATH unset (and {FG_DLL}/{XELL_DLL} not found beside revive-runtime.exe or in xess\\)"
+        "REVIVE_XESS_PATH unset (and {FG_DLL}/{XELL_DLL} not found beside revive-runtime.exe or in xess\\)"
     ))
 }
 
@@ -534,7 +534,7 @@ fn wait_for_fence(value: u64, deadline: Instant, completed: impl Fn() -> u64) ->
 }
 
 fn on_compute_queue() -> bool {
-    !std::env::var("VICTORYX_XEFG_QUEUE")
+    !std::env::var("REVIVE_XEFG_QUEUE")
         .is_ok_and(|v| v.trim().eq_ignore_ascii_case("graphics"))
 }
 
@@ -625,7 +625,7 @@ impl Presentation {
                 return None;
             };
             made.after_graphics = Some((queue.clone(), fence, 0));
-            tracing::info!("XeFG: interpolation running on dedicated high-priority compute queue (VICTORYX_XEFG_QUEUE=graphics to disable)");
+            tracing::info!("XeFG: interpolation running on dedicated high-priority compute queue (REVIVE_XEFG_QUEUE=graphics to disable)");
             Some((chain, made))
         });
         let proxy = proxy.or_else(|| Self::create_proxy(factory, device, queue, hwnd, desc));

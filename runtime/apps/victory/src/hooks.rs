@@ -1074,14 +1074,14 @@ struct QueueRoom {
     pushed: usize,
     /// Spare command-buffer chunk tokens (0: unknown for this build).
     spare: usize,
-    /// `VICTORYX_LIGHTING_FIRST` (auto-on on CPUs with `>= 12` physical cores;
+    /// `REVIVE_LIGHTING_FIRST` (auto-on on CPUs with `>= 12` physical cores;
     /// `=1` forces on, `=0` forces off).
     lighting_first: bool,
 }
 
 /// Phase number of the frame's lighting job (`slot + 8`).
 const LIGHTING_PHASE: u32 = 1;
-/// Minimum physical cores required for `VICTORYX_LIGHTING_FIRST` auto-enable.
+/// Minimum physical cores required for `REVIVE_LIGHTING_FIRST` auto-enable.
 /// Below this (e.g. 6-8 core CPUs with 8 recording threads), earlier phase
 /// rounds drain slower and reordering showed device removals on world load.
 const LIGHTING_FIRST_MIN_CORES: usize = 12;
@@ -1100,7 +1100,7 @@ static QUEUE_FULL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Ring capacity (`cmp eax, 80h`).
 const QUEUE_SLOTS: i32 = 128;
 
-/// When `VICTORYX_LIGHTING_FIRST` is active, at each push onto the render-phase
+/// When `REVIVE_LIGHTING_FIRST` is active, at each push onto the render-phase
 /// ring (under the ring's lock, before pushing): swaps a previously pushed
 /// lighting job (phase 1) with the ring's head entry if it is still live inside
 /// `[head + 1 .. head + queued)`, no barrier null (`0`) lies between `head` and
@@ -1151,7 +1151,7 @@ fn lighting_first(r: &QueueRoom, slot: usize) {
                     few_tokens = LIGHTING_MOVES[1].load(Ordering::Relaxed),
                     taken = LIGHTING_MOVES[2].load(Ordering::Relaxed),
                     at_head = LIGHTING_MOVES[3].load(Ordering::Relaxed),
-                    "render phases: lighting taken first (VICTORYX_LIGHTING_FIRST)"
+                    "render phases: lighting taken first (REVIVE_LIGHTING_FIRST)"
                 );
             }
         }
@@ -1244,7 +1244,7 @@ fn queue_room_stub(lock_in_rdi: bool, slot_in_r14: bool) -> Vec<u8> {
     s
 }
 
-/// Resolves whether the legacy `VICTORYX_LIGHTING_FIRST` ring-head swapper
+/// Resolves whether the legacy `REVIVE_LIGHTING_FIRST` ring-head swapper
 /// should run in [`queue_room`]:
 /// - `1`/`on`/`true`/`yes` forces it on;
 /// - `0`/`off`/`false`/`no` forces it off;
@@ -1266,14 +1266,14 @@ fn resolve_lighting_first(
 }
 
 /// Hooks the title's parallel render-phase ring full checks so a full ring
-/// waits for room (`VICTORYX_PHASE_QUEUE_WAIT=0` disables) and, when `subrender`
+/// waits for room (`REVIVE_PHASE_QUEUE_WAIT=0` disables) and, when `subrender`
 /// Dynamic LPT / splits are not active, promotes lighting to the ring head on
-/// CPUs with `>= 12` physical cores (`VICTORYX_LIGHTING_FIRST=1` forces on,
+/// CPUs with `>= 12` physical cores (`REVIVE_LIGHTING_FIRST=1` forces on,
 /// `=0` forces off). Call before the title runs.
 pub fn phase_queue_room(blake3_hex: &str, base: usize) {
-    if std::env::var("VICTORYX_PHASE_QUEUE_WAIT").is_ok_and(|v| v.trim() == "0") {
+    if std::env::var("REVIVE_PHASE_QUEUE_WAIT").is_ok_and(|v| v.trim() == "0") {
         tracing::info!(
-            "render phases: a full job queue drops the entry, as the title does (VICTORYX_PHASE_QUEUE_WAIT=0)"
+            "render phases: a full job queue drops the entry, as the title does (REVIVE_PHASE_QUEUE_WAIT=0)"
         );
         return;
     }
@@ -1293,7 +1293,7 @@ pub fn phase_queue_room(blake3_hex: &str, base: usize) {
     let cores = vx_hle::modules::placement::physical_core_count();
     let subrender_lpt = crate::subrender::lpt_or_splits_active();
     let lighting_first = resolve_lighting_first(
-        std::env::var("VICTORYX_LIGHTING_FIRST").ok().as_deref(),
+        std::env::var("REVIVE_LIGHTING_FIRST").ok().as_deref(),
         cores,
         subrender_lpt,
     );
@@ -1302,7 +1302,7 @@ pub fn phase_queue_room(blake3_hex: &str, base: usize) {
         subrender_lpt,
         physical_cores = cores,
         min_cores = LIGHTING_FIRST_MIN_CORES,
-        "render phases: legacy lighting-first ring swap (auto off when subrender LPT/splits active, else >= {LIGHTING_FIRST_MIN_CORES} cores; VICTORYX_LIGHTING_FIRST=0|1 overrides)"
+        "render phases: legacy lighting-first ring swap (auto off when subrender LPT/splits active, else >= {LIGHTING_FIRST_MIN_CORES} cores; REVIVE_LIGHTING_FIRST=0|1 overrides)"
     );
     let _ = QUEUE_ROOM.set(QueueRoom {
         queued: base + j.queued,
@@ -1335,7 +1335,7 @@ pub fn phase_queue_room(blake3_hex: &str, base: usize) {
         placed,
         of = j.full_checks.len(),
         "render phases: a push onto the title's full job queue ({QUEUE_SLOTS} entries) waits for room instead of \
-         dropping the entry (VICTORYX_PHASE_QUEUE_WAIT=0: as the title does)"
+         dropping the entry (REVIVE_PHASE_QUEUE_WAIT=0: as the title does)"
     );
 }
 
@@ -1463,7 +1463,7 @@ static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 // lock, found the table written by the thread they waited for.
 
 /// Whether a bind that waited for the lock looks at the block's byte again
-/// before it drains and rewrites (`VICTORYX_GLOBAL_TABLE_RECHECK`, on
+/// before it drains and rewrites (`REVIVE_GLOBAL_TABLE_RECHECK`, on
 /// unless `0`). The thread it waited for set the byte before it let the
 /// lock go, and with the byte set the title's function only binds the
 /// table's address: it writes no entry, so there is nothing for the drain
@@ -1472,7 +1472,7 @@ static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 /// lock stripes.
 fn global_table_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_GLOBAL_TABLE_RECHECK").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("REVIVE_GLOBAL_TABLE_RECHECK").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether block `index`'s table is written this frame: the title's byte
@@ -1537,7 +1537,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         return original(context, block);
     }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    // Lists written down (`VICTORYX_DEFER_LISTS`): keep rewritten persistent
+    // Lists written down (`REVIVE_DEFER_LISTS`): keep rewritten persistent
     // tables from draws being translated until this rewrite finishes.
     let drained = vx_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
@@ -2160,7 +2160,7 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
 
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
 /// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
-/// when no PC upscaler is active (`VICTORYX_UPSCALER=off` or none ready).
+/// when no PC upscaler is active (`REVIVE_UPSCALER=off` or none ready).
 pub fn upscaler_mode_pick_only(base: usize, mode: &vx_game::hooks::UpscalerMode) -> bool {
     if PICK_MODE.load(Ordering::Acquire) != 0 {
         return true;
@@ -2186,7 +2186,7 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &vx_game::hooks::UpscalerMode)
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
-/// FidelityFX path is taken (`VICTORYX_UPSCALER`), and that path's render size;
+/// FidelityFX path is taken (`REVIVE_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &vx_game::hooks::UpscalerMode) -> bool {
@@ -2198,7 +2198,7 @@ pub fn upscaler_mode(base: usize, mode: &vx_game::hooks::UpscalerMode) -> bool {
     // `base`, and no title code runs yet.
     match unsafe { vx_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
         Ok(()) => tracing::debug!(
-            "hook: frame_upscaler_fsr_render_size at title+{:#x} (VICTORYX_UPSCALER): the settings' part of the output size",
+            "hook: frame_upscaler_fsr_render_size at title+{:#x} (REVIVE_UPSCALER): the settings' part of the output size",
             f.rva
         ),
         Err(e) => {
@@ -2214,7 +2214,7 @@ pub fn upscaler_mode(base: usize, mode: &vx_game::hooks::UpscalerMode) -> bool {
     match unsafe { vx_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
         Ok(()) => {
             tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x} (VICTORYX_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
+                "hook: frame_upscaler_pick_mode at title+{:#x} (REVIVE_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
                 f.rva
             );
             // The frame reset last: a change of the settings while the
@@ -2226,7 +2226,7 @@ pub fn upscaler_mode(base: usize, mode: &vx_game::hooks::UpscalerMode) -> bool {
                 Ok(()) => {
                     vx_hle::dlss::reset_hooked(base + mode.reset_request);
                     tracing::debug!(
-                        "hook: frame_reset_cb_output_render_size at title+{:#x} (VICTORYX_UPSCALER): the settings' \
+                        "hook: frame_reset_cb_output_render_size at title+{:#x} (REVIVE_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",
                         f.rva
                     );
@@ -2527,7 +2527,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `vx_hle::settings`,
-/// among them the frame-rate cap of `VICTORYX_FRAME_RATE`) reach the title
+/// among them the frame-rate cap of `REVIVE_FRAME_RATE`) reach the title
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
 pub fn settings(blake3_hex: &str, base: usize) {
@@ -3060,7 +3060,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Whether `VICTORYX_TURN_LIMIT` keeps the console's ~330 deg/s camera-turn clamp.
+/// Whether `REVIVE_TURN_LIMIT` keeps the console's ~330 deg/s camera-turn clamp.
 fn turn_limit_kept(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -3070,7 +3070,7 @@ fn turn_limit_kept(value: Option<&str>) -> bool {
 
 /// Removes the title's camera-turn clamp (~330 deg/s) that truncated fast-turn
 /// motion vectors for FSR/DLSS/XeSS and frame generation (`larpcity/larp` `#3362`,
-/// GPL-3.0-or-later; `VICTORYX_TURN_LIMIT=1` keeps the console limit).
+/// GPL-3.0-or-later; `REVIVE_TURN_LIMIT=1` keeps the console limit).
 /// Byte-checked on the retail build before patching. Call before title threads run.
 pub fn turn_limit(blake3_hex: &str, base: usize) {
     const TURN_LIMIT_RVA: usize = 0x87_52D4;
@@ -3079,8 +3079,8 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         return;
     }
-    if turn_limit_kept(std::env::var("VICTORYX_TURN_LIMIT").ok().as_deref()) {
-        tracing::info!("hook: camera turn-rate clamp kept (VICTORYX_TURN_LIMIT=1)");
+    if turn_limit_kept(std::env::var("REVIVE_TURN_LIMIT").ok().as_deref()) {
+        tracing::info!("hook: camera turn-rate clamp kept (REVIVE_TURN_LIMIT=1)");
         return;
     }
     // SAFETY: retail image verified by BLAKE3 hash, mapped at `base`, no title
@@ -3111,7 +3111,7 @@ fn job_futex_asked(value: Option<&str>) -> bool {
 
 fn job_futex_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| job_futex_asked(std::env::var("VICTORYX_JOB_FUTEX").ok().as_deref()))
+    *ON.get_or_init(|| job_futex_asked(std::env::var("REVIVE_JOB_FUTEX").ok().as_deref()))
 }
 
 /// Replaces `title+0x4DA_4240` (`SysDependency::WakeWorkers(pool, count)`) with
@@ -3199,7 +3199,7 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
     }
 }
 
-/// Opt-in (`VICTORYX_JOB_FUTEX=1`, off by default; adapted from `skuza-oss/vodka`
+/// Opt-in (`REVIVE_JOB_FUTEX=1`, off by default; adapted from `skuza-oss/vodka`
 /// `#513` / LarpCeption, GPL-3.0-or-later): replaces the title's `SysDependency`
 /// worker wake/sleep events with user-space `WakeByAddressSingle` / `WaitOnAddress`.
 /// Must be installed after `vx_hle::joinwake::install` so `joinwake` checks stock
@@ -3247,7 +3247,7 @@ pub fn job_futex(blake3_hex: &str, base: usize) {
         }
     }
     SYSDEP_WAIT_PLACED.store(true, Ordering::Release);
-    tracing::info!("hook: installed SysDependency WaitOnAddress futex (VICTORYX_JOB_FUTEX=1)");
+    tracing::info!("hook: installed SysDependency WaitOnAddress futex (REVIVE_JOB_FUTEX=1)");
 }
 
 #[cfg(test)]

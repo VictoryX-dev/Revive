@@ -1,5 +1,5 @@
 //! More recording threads than the title's build has: six to eight, or what
-//! `VICTORYX_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is), plus
+//! `REVIVE_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is), plus
 //! a Dynamic LPT render-phase scheduler, 4-way Lighting phase split, phase 11
 //! split, and critical-path thread priority boost (Lighting & RT phase 78) on
 //! byte-verified retail `1.0.2.1`.
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
 
-        // Explicit VICTORYX_SUBRENDER_WORKERS always overrides the default scaling.
+        // Explicit REVIVE_SUBRENDER_WORKERS always overrides the default scaling.
         assert_eq!(resolve_workers(Some("8"), 8, 12), Some(8));
         assert_eq!(resolve_workers(Some("7"), 8, 12), Some(7));
         assert_eq!(resolve_workers(Some("5"), 8, 16), None);
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
         assert_eq!(resolve_workers(None, 8, 12), Some(6));
 
-        // VICTORYX_ASYNC_COMPUTE=1 keeps native 5 workers unless VICTORYX_SUBRENDER_WORKERS is explicitly set.
+        // REVIVE_ASYNC_COMPUTE=1 keeps native 5 workers unless REVIVE_SUBRENDER_WORKERS is explicitly set.
         assert_eq!(resolve_workers_with_async_compute(None, Some("1"), 8, 16), None);
         assert_eq!(resolve_workers_with_async_compute(None, Some(" true "), 8, 32), None);
         assert_eq!(resolve_workers_with_async_compute(None, Some("0"), 8, 16), Some(8));
@@ -746,7 +746,7 @@ mod tests {
         }
         assert_eq!(segment_prefix_bound(bound, 43, 1), None);
 
-        // Four ways with VICTORYX_SUBRENDER_A2_FIRST=1: B trades places with A2.
+        // Four ways with REVIVE_SUBRENDER_A2_FIRST=1: B trades places with A2.
         let (a2, b) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr());
         let order = LightingOrder::new(true, true, 0, true, false).unwrap();
         let mut tasks = [13, 22, 17, 12, 93];
@@ -820,7 +820,7 @@ mod tests {
         for (a2_first, has_order) in [(false, false), (false, true), (true, false), (true, true)] {
             assert!(wave_needs_reorder(dynamic, 1, a2_first, has_order));
         }
-        // No room: a C-only rule (VICTORYX_SPLIT_FIXES) leaves the lock alone,
+        // No room: a C-only rule (REVIVE_SPLIT_FIXES) leaves the lock alone,
         // as before the fixes; only A2_FIRST keeps the old reorder.
         assert!(!wave_needs_reorder(dynamic, 0, false, true));
         assert!(!wave_needs_reorder(dynamic, 0, false, false));
@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn lighting_order_needs_a_producer_and_a_consumer_to_keep_behind_it() {
         let source = 0x5000;
-        // VICTORYX_SPLIT_FIXES=0 (C does not count) and no A2_FIRST: no rule,
+        // REVIVE_SPLIT_FIXES=0 (C does not count) and no A2_FIRST: no rule,
         // as before the fixes.
         assert_eq!(LightingOrder::new(true, false, source, false, false), None);
         assert_eq!(LightingOrder::new(true, true, source, false, false), None);
@@ -2129,12 +2129,12 @@ const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 2] = [
 ];
 
 /// Every lighting part's prologue sets the phase's one viewport,
-/// `this + 0x780`, with this call to 0x5003ee0 (`VICTORYX_SPLIT_FIXES`).
+/// `this + 0x780`, with this call to 0x5003ee0 (`REVIVE_SPLIT_FIXES`).
 const SITE_LIGHT_VP: CallSitePatch = CallSitePatch { name: "light_vp", rva: 0x015B_4B3A, expected: [0xE8, 0xA1, 0xF3, 0xA4, 0x03] };
 const LIGHT_SET_VP: usize = 0x0500_3EE0;
 
 /// What the lighting split's fixes rely on besides their call sites
-/// (`VICTORYX_SPLIT_FIXES`), checked with `LIGHT_2WAY_TARGET_CHECKS`: a
+/// (`REVIVE_SPLIT_FIXES`), checked with `LIGHT_2WAY_TARGET_CHECKS`: a
 /// mismatch leaves lighting unsplit.
 const LIGHT_FIX_TARGET_CHECKS: [ByteCheck; 5] = [
     // lea rcx, [rbx + 0x780] / mov [rsp + 0x98], rcx, right before
@@ -2167,7 +2167,7 @@ const LIGHT_FIX_TARGET_CHECKS: [ByteCheck; 5] = [
 ];
 
 /// The title's upload of the mirror temporal filter weights, 48 bytes from
-/// its stack, to the context doing the mirror setup (`VICTORYX_SPLIT_FIXES`).
+/// its stack, to the context doing the mirror setup (`REVIVE_SPLIT_FIXES`).
 const SITE_MIRROR_WEIGHTS: CallSitePatch =
     CallSitePatch { name: "mirror_weights", rva: 0x025E_852E, expected: [0xE8, 0x2D, 0x4F, 0x85, 0x02] };
 /// Both helpers are short wrappers, checked whole up to their final `jmp`:
@@ -2319,7 +2319,7 @@ const LIGHT_3WAY_TARGET_CHECKS: [ByteCheck; 1] = [
 /// The cell holding the object Part A1's `dil` predicate is read from.
 const LIGHT_DIL_CELL: usize = 0x08FD_C570;
 /// The code Part A2 skips and `on_light_at_3f` stands in for
-/// (`VICTORYX_SPLIT_FIXES`): A1 computes `dil` at 0x15b4dd8..0x15b4e0c, and
+/// (`REVIVE_SPLIT_FIXES`): A1 computes `dil` at 0x15b4dd8..0x15b4e0c, and
 /// A2 tests it three times before 0x15b59ed sets `rdi` to `this` again.
 /// Checked before the 4-way tier goes in, so the predicate it rebuilds is
 /// the one the title computes.
@@ -2350,7 +2350,7 @@ const P11_TARGET_CHECKS: [ByteCheck; 3] = [
     ByteCheck { name: "p11 epilog", rva: 0x0125_9375, expected: &[0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F] },
 ];
 
-/// Where P11 Part A resumes with `VICTORYX_SPLIT_FIXES`: the call to
+/// Where P11 Part A resumes with `REVIVE_SPLIT_FIXES`: the call to
 /// 0x200f610 right before the epilog (0x1259375), which flushes the worker's
 /// batch and clears its viewport and TLS state (0x12b8, 0x972).
 const P11_CLEANUP: usize = 0x0125_9370;
@@ -2359,7 +2359,7 @@ const P11_TRACK_REQUEST: usize = 0x04DB_CE00;
 /// The texture id limit the title compares against before tracking.
 const P11_TEXTURE_LIMIT: usize = 0x0A94_3AB8;
 const P11_END_RT: usize = 0x004A_DDF0;
-/// What the phase 11 fixes copy or call (`VICTORYX_SPLIT_FIXES`), checked
+/// What the phase 11 fixes copy or call (`REVIVE_SPLIT_FIXES`), checked
 /// with `P11_TARGET_CHECKS` before the split goes in.
 const P11_FIX_TARGET_CHECKS: [ByteCheck; 5] = [
     // call 0x200f610, then the epilog `P11_TARGET_CHECKS` checks at +5.
@@ -2402,7 +2402,7 @@ const P11_FIX_TARGET_CHECKS: [ByteCheck; 5] = [
     },
 ];
 
-/// Subrender worker-queue scheduling mode (`VICTORYX_SUBRENDER_LPT`):
+/// Subrender worker-queue scheduling mode (`REVIVE_SUBRENDER_LPT`):
 /// - `Off`: passthrough FIFO (baseline).
 /// - `TopN(n)`: hoist the `n` heaviest ready phases to the front of the
 ///   parallel batch while keeping remaining tasks in original FIFO order.
@@ -2440,10 +2440,10 @@ fn parse_lpt_mode(val: Option<&str>) -> LptMode {
 
 fn lpt_mode() -> LptMode {
     static MODE: OnceLock<LptMode> = OnceLock::new();
-    *MODE.get_or_init(|| parse_lpt_mode(std::env::var("VICTORYX_SUBRENDER_LPT").ok().as_deref()))
+    *MODE.get_or_init(|| parse_lpt_mode(std::env::var("REVIVE_SUBRENDER_LPT").ok().as_deref()))
 }
 
-/// Parses `VICTORYX_LPT_HOIST_DEP`:
+/// Parses `REVIVE_LPT_HOIST_DEP`:
 /// - `"0"` / `"off"` -> never hoist `dep_sem != 0` phases
 /// - `"cap5"` / `"cap6"` (default) / `"cap7"` -> hoist ready `dep_sem != 0`
 ///   phases up to the hoist cap (further bounded by `workers - 2` so at least
@@ -2461,11 +2461,11 @@ fn parse_hoist_dep_mode(val: Option<&str>) -> (bool, usize, &'static str) {
     }
 }
 
-/// `VICTORYX_LPT_HOIST_DEP` as parsed once, shared by the wave reorder
+/// `REVIVE_LPT_HOIST_DEP` as parsed once, shared by the wave reorder
 /// (`lpt_lock_and_wake`) and the dynamic worker pop (`lpt_worker_lock_and_pick`).
 fn hoist_dep_cfg() -> (bool, usize, &'static str) {
     static DEP_CFG: OnceLock<(bool, usize, &'static str)> = OnceLock::new();
-    *DEP_CFG.get_or_init(|| parse_hoist_dep_mode(std::env::var("VICTORYX_LPT_HOIST_DEP").ok().as_deref()))
+    *DEP_CFG.get_or_init(|| parse_hoist_dep_mode(std::env::var("REVIVE_LPT_HOIST_DEP").ok().as_deref()))
 }
 
 /// Whether a ready phase may be moved ahead of FIFO order: a phase with a
@@ -2480,7 +2480,7 @@ static LPT_PENDING_LEN: AtomicUsize = AtomicUsize::new(0);
 static LPT_PENDING_EVENTS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 /// Lock-free EMA duration table (microseconds) for dynamic full-wave LPT.
-/// Slots `0..499` = mixed `(pid, fn_rva)` (or `pid & 0x7F` when `VICTORYX_LPT_DYNAMIC_POP=0`);
+/// Slots `0..499` = mixed `(pid, fn_rva)` (or `pid & 0x7F` when `REVIVE_LPT_DYNAMIC_POP=0`);
 /// `500..506` = split sub-phases.
 const EMA_LIGHT_A: usize = 500;
 const EMA_LIGHT_A2: usize = 501;
@@ -2505,7 +2505,7 @@ static WEIGHT_REVISION: AtomicU64 = AtomicU64::new(0);
 static SEGMENT_BOUND: AtomicU64 = AtomicU64::new(0);
 const EMA_WRITE_DONE: u64 = 1 << 16;
 
-/// `VICTORYX_SUBRENDER_FAST_POP` (default on; `=0` disables): the worker pop keeps
+/// `REVIVE_SUBRENDER_FAST_POP` (default on; `=0` disables): the worker pop keeps
 /// the weight bound of the queue behind the head and skips its scan while
 /// the bound says nothing there would be hoisted; a wave with no hoist
 /// room skips its reorder. Only with the dynamic pop it serves.
@@ -2513,13 +2513,13 @@ fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
         && *ENABLED.get_or_init(|| {
-            vx_core::switch::on_unless_off("VICTORYX_SUBRENDER_FAST_POP") && lpt_dynamic_pop_enabled()
+            vx_core::switch::on_unless_off("REVIVE_SUBRENDER_FAST_POP") && lpt_dynamic_pop_enabled()
         })
 }
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("VICTORYX_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("REVIVE_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
 }
 
 /// Which lighting part a worker must start before which while the split
@@ -2527,9 +2527,9 @@ fn a2_first_enabled() -> bool {
 /// on the condvar; with few free workers the producer then queues behind it
 /// and the frame's lighting stretches. The producer is Part A's exact
 /// instance in three ways (until a worker takes it) and Part A2 in four.
-/// Part C waits for it (`VICTORYX_LIGHTING_3WAY_SYNC`, `past46` and later)
-/// whenever `VICTORYX_SPLIT_FIXES` is on; Part B only with
-/// `VICTORYX_SUBRENDER_A2_FIRST=1`, the one rule there was before.
+/// Part C waits for it (`REVIVE_LIGHTING_3WAY_SYNC`, `past46` and later)
+/// whenever `REVIVE_SPLIT_FIXES` is on; Part B only with
+/// `REVIVE_SUBRENDER_A2_FIRST=1`, the one rule there was before.
 ///
 /// Ported from skuza-oss/vodka 6fe66ca and f202b48 (GPL-3.0-or-later;
 /// 6fe66ca is VODKA's port of #2784, co-authored by lixonik).
@@ -2645,8 +2645,8 @@ fn begin_wave_credits(
 /// (Part A, then A2) ahead of its consumers (B, then C): ordering for
 /// Part C alone would read every queued semaphore and weight under the
 /// lock only to write the same ring back. Only the opt-in
-/// `VICTORYX_SUBRENDER_A2_FIRST=1` keeps the reorder at room 0, as it did
-/// before `VICTORYX_SPLIT_FIXES` (VODKA returns early at room 0 for the
+/// `REVIVE_SUBRENDER_A2_FIRST=1` keeps the reorder at room 0, as it did
+/// before `REVIVE_SPLIT_FIXES` (VODKA returns early at room 0 for the
 /// same cost, skuza-oss/vodka f202b48, GPL-3.0-or-later).
 fn wave_needs_reorder(mode: LptMode, room: usize, a2_first: bool, has_order: bool) -> bool {
     mode != LptMode::Off && (room > 0 || (a2_first && has_order))
@@ -2694,7 +2694,7 @@ fn pop_credit(pop_idx: u32, initial: u32, workers: u32, active: u32, count: usiz
     }
 }
 
-/// The stamp a segment bound is kept under (`VICTORYX_SUBRENDER_FAST_POP`):
+/// The stamp a segment bound is kept under (`REVIVE_SUBRENDER_FAST_POP`):
 /// the count of finished weight writes, then the queue's 7-bit write index;
 /// `None` while a write is under way (the low 16 bits of `revision` count
 /// writers in progress). The packed bound has 34 bits for it, so the count
@@ -2801,8 +2801,8 @@ thread_local! {
 /// which is not its work. Its weight (the EMA the scheduler hoists by) left
 /// with the wait in would make a waiting B or C look heavier than its
 /// producer, hoist it ahead, and so make it wait longer: a convoy that feeds
-/// itself. Before `VICTORYX_SPLIT_FIXES`, only B's wait in four ways with
-/// `VICTORYX_SUBRENDER_A2_FIRST=1` was left out.
+/// itself. Before `REVIVE_SPLIT_FIXES`, only B's wait in four ways with
+/// `REVIVE_SUBRENDER_A2_FIRST=1` was left out.
 ///
 /// After skuza-oss/vodka 6fe66ca (GPL-3.0-or-later; VODKA's port of #2784,
 /// co-authored by lixonik).
@@ -2818,10 +2818,10 @@ fn lpt_dynamic_pop_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = !matches!(
-            std::env::var("VICTORYX_LPT_DYNAMIC_POP").ok().as_deref().map(str::trim),
+            std::env::var("REVIVE_LPT_DYNAMIC_POP").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
         );
-        tracing::info!("perf: dynamic ready-aware subrender pop + collision-free EMA (VICTORYX_LPT_DYNAMIC_POP) on={on}");
+        tracing::info!("perf: dynamic ready-aware subrender pop + collision-free EMA (REVIVE_LPT_DYNAMIC_POP) on={on}");
         on
     })
 }
@@ -3180,7 +3180,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     res
 }
 
-/// Computes the ready status, whether it may be hoisted (`VICTORYX_LPT_HOIST_DEP`
+/// Computes the ready status, whether it may be hoisted (`REVIVE_LPT_HOIST_DEP`
 /// honored: with `off` a phase with a dependency semaphore is never hoisted),
 /// and the EMA/seed weight (microseconds) for a queued phase object.
 ///
@@ -3280,7 +3280,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
         );
-        // `VICTORYX_SUBRENDER_FAST_POP`: the bound of the segment behind the
+        // `REVIVE_SUBRENDER_FAST_POP`: the bound of the segment behind the
         // head, if the weights are not being written now. A bound says only
         // that nothing behind the head outweighs it, and a producer may have
         // to go ahead of a consumer even so: no bound then.
@@ -3372,7 +3372,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
 
 /// True once `install_lpt_scheduler` has installed either Dynamic LPT wave
 /// reordering or any parallel phase split (Lighting 2/3/4-way or Phase 11).
-/// Used by `hooks::phase_queue_room` to suppress the legacy `VICTORYX_LIGHTING_FIRST`
+/// Used by `hooks::phase_queue_room` to suppress the legacy `REVIVE_LIGHTING_FIRST`
 /// ring-swapper so it never swaps split/LPT phase slots out of order behind us.
 static LPT_OR_SPLITS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -3390,10 +3390,10 @@ pub fn flush_pending_wakes() {
 }
 
 /// Minimum physical cores for auto-enabling parallel phase splits (4-way
-/// Lighting split & Phase 11 split). `VICTORYX_PHASE_SPLIT=0|1` overrides.
+/// Lighting split & Phase 11 split). `REVIVE_PHASE_SPLIT=0|1` overrides.
 const PHASE_SPLIT_MIN_PHYSICAL_CORES: usize = 8;
 
-/// Resolves the master `VICTORYX_PHASE_SPLIT` gate:
+/// Resolves the master `REVIVE_PHASE_SPLIT` gate:
 /// - `0`/`off`/`false`/`no` disables all phase splits;
 /// - `1`/`on`/`true`/`yes` forces phase splits on regardless of core count;
 /// - unset (or unrecognized) auto-enables on CPUs with `>= 8` physical cores.
@@ -3409,12 +3409,12 @@ fn phase_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let cores = vx_hle::modules::placement::physical_core_count();
-        let on = parse_phase_split(std::env::var("VICTORYX_PHASE_SPLIT").ok().as_deref(), cores);
+        let on = parse_phase_split(std::env::var("REVIVE_PHASE_SPLIT").ok().as_deref(), cores);
         tracing::info!(
             on,
             physical_cores = cores,
             min_cores = PHASE_SPLIT_MIN_PHYSICAL_CORES,
-            "subrender phase splits: master gate (auto on >= {PHASE_SPLIT_MIN_PHYSICAL_CORES} physical cores; VICTORYX_PHASE_SPLIT=0|1 overrides)"
+            "subrender phase splits: master gate (auto on >= {PHASE_SPLIT_MIN_PHYSICAL_CORES} physical cores; REVIVE_PHASE_SPLIT=0|1 overrides)"
         );
         on
     })
@@ -3424,24 +3424,24 @@ fn lighting_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
-            std::env::var("VICTORYX_LIGHTING_BOOST").ok().as_deref().map(str::trim),
+            std::env::var("REVIVE_LIGHTING_BOOST").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
         )
     })
 }
 
-/// `VICTORYX_SPLIT_FIXES`, on unless `0`/`off`/`false`/`no`: the split
+/// `REVIVE_SPLIT_FIXES`, on unless `0`/`off`/`false`/`no`: the split
 /// lighting and phase 11 parts give the title what it has when the phase
 /// runs whole on one thread, as on the console (each fix says what). Off
 /// keeps the split as it was before them, for an A/B; the sync default
-/// (`VICTORYX_LIGHTING_3WAY_SYNC`) is not part of it.
+/// (`REVIVE_LIGHTING_3WAY_SYNC`) is not part of it.
 fn parse_split_fixes(val: Option<&str>) -> bool {
     !val.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
 fn split_fixes_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_split_fixes(std::env::var("VICTORYX_SPLIT_FIXES").ok().as_deref()))
+    *ON.get_or_init(|| parse_split_fixes(std::env::var("REVIVE_SPLIT_FIXES").ok().as_deref()))
 }
 
 fn lighting_split_enabled() -> bool {
@@ -3449,7 +3449,7 @@ fn lighting_split_enabled() -> bool {
     *ON.get_or_init(|| {
         phase_split_enabled()
             && !matches!(
-                std::env::var("VICTORYX_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
+                std::env::var("REVIVE_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
                 Some("0" | "false" | "off" | "no")
             )
     })
@@ -3459,11 +3459,11 @@ fn lighting_split_3way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let sync = lighting_3way_sync();
-        let toggle = std::env::var("VICTORYX_LIGHTING_SPLIT_3WAY").ok();
+        let toggle = std::env::var("REVIVE_LIGHTING_SPLIT_3WAY").ok();
         let on = allow_three_way(sync, toggle.as_deref());
         if !on && sync == ThreeWaySync::None && lighting_split_enabled() {
             tracing::info!(
-                "lighting split: VICTORYX_LIGHTING_3WAY_SYNC=none asks Part C not to wait, which is never safe; 3-way and 4-way are off, 2-way stays"
+                "lighting split: REVIVE_LIGHTING_3WAY_SYNC=none asks Part C not to wait, which is never safe; 3-way and 4-way are off, 2-way stays"
             );
         }
         lighting_split_enabled() && on
@@ -3489,7 +3489,7 @@ fn lighting_split_4way_enabled() -> bool {
     *ON.get_or_init(|| {
         lighting_split_3way_enabled()
             && !matches!(
-                std::env::var("VICTORYX_LIGHTING_SPLIT_4WAY").ok().as_deref().map(str::trim),
+                std::env::var("REVIVE_LIGHTING_SPLIT_4WAY").ok().as_deref().map(str::trim),
                 Some("0" | "false" | "off" | "no")
             )
     })
@@ -3499,10 +3499,10 @@ fn rt_phase_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = !matches!(
-            std::env::var("VICTORYX_RT_PHASE_BOOST").ok().as_deref().map(str::trim),
+            std::env::var("REVIVE_RT_PHASE_BOOST").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
         );
-        tracing::info!("perf: critical-path priority boost for RT phase=78 (VICTORYX_RT_PHASE_BOOST) on={on}");
+        tracing::info!("perf: critical-path priority boost for RT phase=78 (REVIVE_RT_PHASE_BOOST) on={on}");
         on
     })
 }
@@ -3512,7 +3512,7 @@ fn p11_split_enabled() -> bool {
     *ON.get_or_init(|| {
         phase_split_enabled()
             && !matches!(
-                std::env::var("VICTORYX_P11_SPLIT").ok().as_deref().map(str::trim),
+                std::env::var("REVIVE_P11_SPLIT").ok().as_deref().map(str::trim),
                 Some("0" | "false" | "off" | "no")
             )
     })
@@ -3526,7 +3526,7 @@ enum ThreeWaySync {
     Full,
 }
 
-/// `VICTORYX_LIGHTING_3WAY_SYNC`. Unset or unknown is `Past46`: the console
+/// `REVIVE_LIGHTING_3WAY_SYNC`. Unset or unknown is `Past46`: the console
 /// runs Part C's work after the writes before marker 0x47 (see
 /// [`allow_three_way`]), and waiting just for those keeps that order while C
 /// still overlaps the rest of A and B. `none` is accepted only to turn
@@ -3543,14 +3543,14 @@ fn parse_three_way_sync(val: Option<&str>) -> ThreeWaySync {
 
 fn lighting_3way_sync() -> ThreeWaySync {
     static MODE: OnceLock<ThreeWaySync> = OnceLock::new();
-    *MODE.get_or_init(|| parse_three_way_sync(std::env::var("VICTORYX_LIGHTING_3WAY_SYNC").ok().as_deref()))
+    *MODE.get_or_init(|| parse_three_way_sync(std::env::var("REVIVE_LIGHTING_3WAY_SYNC").ok().as_deref()))
 }
 
 fn lighting_prof_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         matches!(
-            std::env::var("VICTORYX_LIGHTING_PROF").ok().as_deref().map(str::trim),
+            std::env::var("REVIVE_LIGHTING_PROF").ok().as_deref().map(str::trim),
             Some("1" | "true" | "on" | "yes")
         )
     })
@@ -3740,7 +3740,7 @@ static P11_58_RESUME: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static P11_6D_RESUME: AtomicUsize = AtomicUsize::new(0);
 
-// Lightweight optional profiler counters (`VICTORYX_LIGHTING_PROF=1`)
+// Lightweight optional profiler counters (`REVIVE_LIGHTING_PROF=1`)
 static LIGHT_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_A2_US: AtomicU64 = AtomicU64::new(0);
@@ -3866,7 +3866,7 @@ fn light_wait_past_46() {
 }
 
 /// Adds the time since `start` (a blocking wait) to this part's blocked
-/// time, and to the profiler's sum with `VICTORYX_LIGHTING_PROF=1`.
+/// time, and to the profiler's sum with `REVIVE_LIGHTING_PROF=1`.
 fn note_blocked(tls: &'static std::thread::LocalKey<Cell<u64>>, prof: &AtomicU64, start: u64) {
     let elapsed = light_prof_now_us().saturating_sub(start);
     tls.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
@@ -4288,7 +4288,7 @@ extern "C" fn on_light_vp(original: usize) -> usize {
     copy as usize
 }
 
-/// Whether Part A2 resumes with the title's own `dil` (`VICTORYX_SPLIT_FIXES`,
+/// Whether Part A2 resumes with the title's own `dil` (`REVIVE_SPLIT_FIXES`,
 /// set once `LIGHT_4WAY_TARGET_CHECKS` passed and the 4-way tier went in).
 static A2_DIL_EXACT: AtomicBool = AtomicBool::new(false);
 
@@ -4462,7 +4462,7 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
     base + 0x0125_90B2
 }
 
-/// Whether the phase 11 split runs with `VICTORYX_SPLIT_FIXES`: set once
+/// Whether the phase 11 split runs with `REVIVE_SPLIT_FIXES`: set once
 /// `P11_FIX_TARGET_CHECKS` passed and the split went in.
 static P11_EXACT: AtomicBool = AtomicBool::new(false);
 
@@ -4526,7 +4526,7 @@ unsafe fn clear_p11_rt_active_flag(gctx: usize) {
 /// For P11 Part A (`role == 1`), returns where A ends. Before the fixes,
 /// that was the epilog (0x1259375), past the title's 0x200f610 cleanup at
 /// 0x1259370 and with A's context left with an open render target. With
-/// `VICTORYX_SPLIT_FIXES`, A ends its render targets as the title would
+/// `REVIVE_SPLIT_FIXES`, A ends its render targets as the title would
 /// at the end of B's range and resumes at the cleanup call: the worker's
 /// batch is flushed and its viewport and TLS state cleared, whichever
 /// worker B runs on.
@@ -4589,7 +4589,7 @@ extern "system" fn light_at_48(ctx: usize, marker_id: u32) -> u64 {
     f(ctx, marker_id)
 }
 
-// The mirror's temporal filter weights (`VICTORYX_SPLIT_FIXES`). The mirror
+// The mirror's temporal filter weights (`REVIVE_SPLIT_FIXES`). The mirror
 // setup at 0x15b5532 uploads them to the context of the thread running it,
 // Part A (A2 in four ways); the mirror resolve at 0x15b621b runs on Part B,
 // on another context, where they were never bound, so the resolve read
@@ -4697,7 +4697,7 @@ fn bind_mirror_weights(weights: MirrorWeights) {
 
 /// Replaces `0x15b6207: call 0x3298510` (`49b`). Part B waits for `PAST_46`
 /// before `0x25eed00` could touch ping-pong history `0x076b9000`, then binds
-/// the mirror weights A / A2 uploaded (`VICTORYX_SPLIT_FIXES`; none are
+/// the mirror weights A / A2 uploaded (`REVIVE_SPLIT_FIXES`; none are
 /// kept without it).
 extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     if TLS_LIGHT_ROLE.with(Cell::get) == 2 {
@@ -4737,7 +4737,7 @@ fn reflection_lighting_in_order<T>(wait: impl FnOnce(), light: impl FnOnce() -> 
 
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
 /// waits for `PART_A_DONE`; in 3/4-way mode, Part C syncs at `0x15b63b4` via
-/// `VICTORYX_LIGHTING_3WAY_SYNC` (default `past46`; `none` turns three ways off).
+/// `REVIVE_LIGHTING_3WAY_SYNC` (default `past46`; `none` turns three ways off).
 extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role == 2 || role == 3 {
@@ -5002,7 +5002,7 @@ vx_p11_at_6d:
     resume_p11_6d = sym P11_6D_RESUME,
 );
 
-/// Parses `VICTORYX_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
+/// Parses `REVIVE_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
 /// (lighting parts, RT `phase=78`) run at. Defaults to `above` (+1) so
 /// critical recording stays ahead of background work while staying strictly
 /// below Opus/DSP audio workers (`HIGHEST`, +2) and XMA/mixer (`TIME_CRITICAL`,
@@ -5021,8 +5021,8 @@ fn parse_boost_priority(val: Option<&str>) -> Option<i32> {
 fn boost_priority() -> Option<i32> {
     static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
-        let priority = parse_boost_priority(std::env::var("VICTORYX_SUBRENDER_BOOST_PRIORITY").ok().as_deref());
-        tracing::info!(?priority, "perf: critical-path subrender priority boost (VICTORYX_SUBRENDER_BOOST_PRIORITY)");
+        let priority = parse_boost_priority(std::env::var("REVIVE_SUBRENDER_BOOST_PRIORITY").ok().as_deref());
+        tracing::info!(?priority, "perf: critical-path subrender priority boost (REVIVE_SUBRENDER_BOOST_PRIORITY)");
         priority
     })
 }
@@ -5417,7 +5417,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         if free_ok && want_light_split {
             // The fixes' sites go in with the 2-way ones, all or none.
             let fixes = split_fixes_enabled();
-            let reflection_order = fixes && parse_split_fixes(std::env::var("VICTORYX_REFLECTION_ORDER").ok().as_deref());
+            let reflection_order = fixes && parse_split_fixes(std::env::var("REVIVE_REFLECTION_ORDER").ok().as_deref());
             let mut sites = vec![
                 (SITE_LIGHT_3F, jump(vx_light_at_3f as *const () as usize)),
                 (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
@@ -5786,7 +5786,7 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// Default recording-thread count when `VICTORYX_SUBRENDER_WORKERS` is unset.
+/// Default recording-thread count when `REVIVE_SUBRENDER_WORKERS` is unset.
 ///
 /// Scales with half the effective title/frame logical processors (`6` on 6C/12T
 /// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
@@ -5801,7 +5801,7 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
 }
 
-/// Parses `VICTORYX_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
+/// Parses `REVIVE_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
 fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
     let Some(text) = asked else {
         return default_workers(most, logical_frame_threads);
@@ -5809,26 +5809,26 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
     match text.trim().parse::<usize>() {
         Ok(n) if n <= BUILT => {
             if n < BUILT {
-                tracing::warn!("recording threads: VICTORYX_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+                tracing::warn!("recording threads: REVIVE_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
             }
             None
         }
         Ok(n) if n > most => {
-            tracing::warn!("recording threads: VICTORYX_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+            tracing::warn!("recording threads: REVIVE_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
             (most > BUILT).then_some(most)
         }
         Ok(n) => Some(n),
         Err(_) => {
             let fallback = default_workers(most, logical_frame_threads);
             let shown = fallback.unwrap_or(BUILT);
-            tracing::warn!("recording threads: VICTORYX_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}");
+            tracing::warn!("recording threads: REVIVE_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}");
             fallback
         }
     }
 }
 
-/// Applies `VICTORYX_ASYNC_COMPUTE=1|on|true|yes` before falling back to
-/// [`resolve_workers`]: an explicit `VICTORYX_SUBRENDER_WORKERS` always wins,
+/// Applies `REVIVE_ASYNC_COMPUTE=1|on|true|yes` before falling back to
+/// [`resolve_workers`]: an explicit `REVIVE_SUBRENDER_WORKERS` always wins,
 /// otherwise requesting async compute keeps the title's native 5 workers.
 fn resolve_workers_with_async_compute(
     asked: Option<&str>,
@@ -5846,14 +5846,14 @@ fn resolve_workers_with_async_compute(
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `VICTORYX_SUBRENDER_WORKERS` asks for, else native 5 when
-/// `VICTORYX_ASYNC_COMPUTE=1`, else [`default_workers`] for the
+/// `REVIVE_SUBRENDER_WORKERS` asks for, else native 5 when
+/// `REVIVE_ASYNC_COMPUTE=1`, else [`default_workers`] for the
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
     let logical = vx_hle::modules::placement::effective_frame_threads();
     resolve_workers_with_async_compute(
-        std::env::var("VICTORYX_SUBRENDER_WORKERS").ok().as_deref(),
-        std::env::var("VICTORYX_ASYNC_COMPUTE").ok().as_deref(),
+        std::env::var("REVIVE_SUBRENDER_WORKERS").ok().as_deref(),
+        std::env::var("REVIVE_ASYNC_COMPUTE").ok().as_deref(),
         most,
         logical,
     )
@@ -5872,7 +5872,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(vx_loader::MAX_ADDED)).min(8)) else {
         tracing::info!(
-            "recording threads: {BUILT} (native, async compute enabled; set VICTORYX_SUBRENDER_WORKERS=6..8 or VICTORYX_ASYNC_COMPUTE=0 to expand workers)"
+            "recording threads: {BUILT} (native, async compute enabled; set REVIVE_SUBRENDER_WORKERS=6..8 or REVIVE_ASYNC_COMPUTE=0 to expand workers)"
         );
         install_lpt_scheduler(blake3_hex, s, base, BUILT);
         return;

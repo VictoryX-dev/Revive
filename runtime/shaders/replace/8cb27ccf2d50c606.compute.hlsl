@@ -1,6 +1,6 @@
 // 8cb27ccf2d50c606, compute: screen probes, 8x8 octahedral probe radiance filter / integrate (one group per probe).
 //
-// Written by hand from the translation's DXIL (`revive-runtime translate --list`, VICTORYX_EMIT_DUMP,
+// Written by hand from the translation's DXIL (`revive-runtime translate --list`, REVIVE_EMIT_DUMP,
 // promotion and direct constants off), operation for operation. Exact against it under `-Gis`:
 // - every v_mul_legacy_f32 is mul_legacy(); the translation's one-sided guards (a select on one factor only,
 //   where the other is a literal, a sign or an rsqrt) are mz(a, b) with the same operand tested;

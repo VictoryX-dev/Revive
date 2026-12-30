@@ -176,7 +176,7 @@ fn is_driver_cache(path: &str) -> bool {
 }
 
 /// Starts the background NVIDIA DXCache working-set trimmer once the host
-/// adapter vendor is known (`VICTORYX_DRIVER_CACHE_TRIM`: `1` default on native
+/// adapter vendor is known (`REVIVE_DRIVER_CACHE_TRIM`: `1` default on native
 /// NVIDIA Windows, `0`/`off` disables, `pressure` accelerates under physical
 /// RAM pressure, `report` logs working-set residency without trimming, or an
 /// integer `>= 2` for custom seconds interval).
@@ -186,7 +186,7 @@ fn is_driver_cache(path: &str) -> bool {
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        let value = std::env::var("VICTORYX_DRIVER_CACHE_TRIM").ok();
+        let value = std::env::var("REVIVE_DRIVER_CACHE_TRIM").ok();
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
         };
@@ -295,7 +295,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             return;
         };
         tracing::info!(
-            "driver shader cache (VICTORYX_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; \
+            "driver shader cache (REVIVE_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; \
              new views {} {}; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
             views.len(),
             mb(mapped),

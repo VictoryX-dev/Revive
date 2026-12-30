@@ -117,8 +117,8 @@ pub fn save_tune(user: &mut UserSettings, data: &Path, console: ConsoleChoice, f
     Ok(next)
 }
 
-/// Isolated default `VICTORYX_CACHE_DIR` for ReVIve (`%LOCALAPPDATA%\VictoryX\game\revive-cache`).
-/// Keeps `VICTORYX_DATA_DIR` (`%LOCALAPPDATA%\VictoryX\game\data`) shared for saves while never
+/// Isolated default `REVIVE_CACHE_DIR` for ReVIve (`%LOCALAPPDATA%\VictoryX\game\revive-cache`).
+/// Keeps `REVIVE_DATA_DIR` (`%LOCALAPPDATA%\VictoryX\game\data`) shared for saves while never
 /// sharing `%LOCALAPPDATA%\VictoryX\game\cache` with LarpMoreBetter, Xiaohu, or older Victory builds.
 /// If `%LOCALAPPDATA%\ReVIve\cache` already holds a populated ReVIve cache before `revive-cache`
 /// has ever been created, that existing ReVIve-only cache continues to work seamlessly (and clearing
@@ -342,23 +342,23 @@ impl Core {
     }
 
     pub fn effective_cache_dir(&self) -> PathBuf {
-        self.env_path("VICTORYX_CACHE_DIR")
+        self.env_path("REVIVE_CACHE_DIR")
             .unwrap_or_else(|| self.d.facts.paths.cache_dir.clone())
     }
 
     pub fn has_effective_shader_catalogue(&self) -> bool {
         let effective = self.effective_cache_dir().join("pipelines");
         crate::preparation::has_shader_catalogue(&effective)
-            || (self.env_path("VICTORYX_PIPELINE_CACHE_DIR").is_some()
+            || (self.env_path("REVIVE_PIPELINE_CACHE_DIR").is_some()
                 && crate::preparation::has_shader_catalogue(&self.pipeline_folder()))
     }
 
     fn runtime_data_dir(&self) -> PathBuf {
-        self.env_path("VICTORYX_DATA_DIR").unwrap_or_else(|| self.data_dir())
+        self.env_path("REVIVE_DATA_DIR").unwrap_or_else(|| self.data_dir())
     }
 
     pub fn pipeline_folder(&self) -> PathBuf {
-        if let Some(folder) = self.env_path("VICTORYX_PIPELINE_CACHE_DIR") {
+        if let Some(folder) = self.env_path("REVIVE_PIPELINE_CACHE_DIR") {
             return folder;
         }
         let data = self.runtime_data_dir();
@@ -628,7 +628,7 @@ impl Core {
             self.rederive();
         }
         if self.user.game_exe.is_none()
-            && std::env::var_os("VICTORYX_GAME_DIR").is_some()
+            && std::env::var_os("REVIVE_GAME_DIR").is_some()
             && let Some(exe) = self.d.facts.paths.game_exe.clone()
         {
             self.user.game_exe = Some(exe);
@@ -1234,17 +1234,17 @@ fn isolated_default_cache_never_shares_legacy_victoryx_game_cache() {
     assert!(default_user.game_cache_dir.is_none(), "original user stays on auto");
     assert_eq!(eff.game_cache_dir.as_deref(), Some(expected_iso.as_path()));
 
-    // Verify VICTORYX_CACHE_DIR in the launch plan gets the isolated path while
-    // VICTORYX_DATA_DIR remains shared for saves (%LOCALAPPDATA%\VictoryX\game\data).
+    // Verify REVIVE_CACHE_DIR in the launch plan gets the isolated path while
+    // REVIVE_DATA_DIR remains shared for saves (%LOCALAPPDATA%\VictoryX\game\data).
     let mut facts = crate::profile::Facts::gather(&eff);
     facts.paths.data_dir = root.join("VictoryX").join("game").join("data");
     let plan = crate::profile::plan(&crate::hw::tests::owner_pc(), &eff, &facts);
     assert_eq!(
-        plan.env.get("VICTORYX_CACHE_DIR").map(String::as_str),
+        plan.env.get("REVIVE_CACHE_DIR").map(String::as_str),
         Some(expected_iso.to_string_lossy().as_ref())
     );
     assert_eq!(
-        plan.env.get("VICTORYX_DATA_DIR").map(String::as_str),
+        plan.env.get("REVIVE_DATA_DIR").map(String::as_str),
         Some(root.join("VictoryX").join("game").join("data").to_string_lossy().as_ref())
     );
 
@@ -1275,7 +1275,7 @@ fn isolated_default_cache_never_shares_legacy_victoryx_game_cache() {
     let extra_cache = root.join("extra-env-cache");
     user_extra
         .extra_env
-        .insert("VICTORYX_CACHE_DIR".into(), extra_cache.display().to_string());
+        .insert("REVIVE_CACHE_DIR".into(), extra_cache.display().to_string());
     let eff_extra = effective_user_with_isolated_cache(&user_extra, &root);
     let plan_extra = crate::profile::plan(
         &crate::hw::tests::owner_pc(),
@@ -1283,7 +1283,7 @@ fn isolated_default_cache_never_shares_legacy_victoryx_game_cache() {
         &crate::profile::Facts::gather(&eff_extra),
     );
     assert_eq!(
-        plan_extra.env.get("VICTORYX_CACHE_DIR").map(String::as_str),
+        plan_extra.env.get("REVIVE_CACHE_DIR").map(String::as_str),
         Some(extra_cache.to_string_lossy().as_ref())
     );
 

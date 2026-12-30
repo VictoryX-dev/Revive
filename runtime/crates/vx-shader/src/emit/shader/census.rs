@@ -7,7 +7,7 @@
 //! - pixel programs whose only discard is the watchdog's exit
 //!   ([`super::Shader::abort`]), which alone keeps their early depth test off;
 //! - wave votes and nested selects [`crate::emit::bitcode`]'s `fold_exec_masks` would fold
-//!   (`VICTORYX_EXEC_CLEANUP`).
+//!   (`REVIVE_EXEC_CLEANUP`).
 //!
 //! Off unless the tool turns it on ([`set_wanted`]), so the layer's translations pay nothing.
 

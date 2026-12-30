@@ -16,7 +16,7 @@
 //! under Wine, or whenever `gdi32.dll` lacks `D3DKMTQueryStatistics` or refuses
 //! queries.
 //!
-//! `VICTORYX_MOVED_OUT` (default on via `vx_core::switch::on_unless_off`).
+//! `REVIVE_MOVED_OUT` (default on via `vx_core::switch::on_unless_off`).
 //!
 //! Ported/adapted from `xiaohu-ref/crates/xiaohu-gpu/src/moved_out.rs` (after
 //! KittenSX, GPL-3.0-or-later).
@@ -77,10 +77,10 @@ pub(crate) struct Snapshot {
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_MOVED_OUT");
+        let on = vx_core::switch::on_unless_off("REVIVE_MOVED_OUT");
         tracing::info!(
             on,
-            "card memory: what Windows moves out of it is told (VICTORYX_MOVED_OUT)"
+            "card memory: what Windows moves out of it is told (REVIVE_MOVED_OUT)"
         );
         on
     })

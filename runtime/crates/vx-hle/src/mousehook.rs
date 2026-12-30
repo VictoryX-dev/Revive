@@ -1,6 +1,6 @@
-//! Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`, default on when MnK is
+//! Direct 1:1 mouse camera (`REVIVE_MOUSE_CAMERA=direct`, default on when MnK is
 //! active), for build 1.0.2.1 (RVAs from the preferred base `0x140000000`). Set
-//! `VICTORYX_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
+//! `REVIVE_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
 //! camera control (`gameinput::mouse`).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
@@ -48,7 +48,7 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
-/// With `VICTORYX_MOUSE_HITCH_KEEP`: a gap in the title's asking up to this
+/// With `REVIVE_MOUSE_HITCH_KEEP`: a gap in the title's asking up to this
 /// long (a long frame, a streaming or pipeline hitch) still keeps the camera
 /// live while the mouse moved within [`LIVE_US`]; longer, the title has let
 /// the camera go (a minigame, a cut scene). From skuza-oss/vodka.
@@ -85,13 +85,13 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 }
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `VICTORYX_MOUSE_CAMERA=stick|0|off|false|emulated`.
+/// unless opted out via `REVIVE_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("VICTORYX_MOUSE_CAMERA").ok().as_deref())
+    mouse::mnk_enabled() && parse_direct_camera(std::env::var("REVIVE_MOUSE_CAMERA").ok().as_deref())
 });
-/// Radians per count at `sensitivity = 1.0` (`VICTORYX_MOUSE_CAMERA_SENS`).
+/// Radians per count at `sensitivity = 1.0` (`REVIVE_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
-    std::env::var("VICTORYX_MOUSE_CAMERA_SENS")
+    std::env::var("REVIVE_MOUSE_CAMERA_SENS")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
@@ -129,7 +129,7 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
 }
 
-/// Whether the direct 1:1 mouse camera hook is installed (`VICTORYX_MOUSE_CAMERA=direct`).
+/// Whether the direct 1:1 mouse camera hook is installed (`REVIVE_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
@@ -164,7 +164,7 @@ pub fn add_motion(dx: i32, dy: i32) {
     }
 }
 
-/// `VICTORYX_MOUSE_HITCH_KEEP` (on unless `0`/`off`/`false`/`no`): the mouse
+/// `REVIVE_MOUSE_HITCH_KEEP` (on unless `0`/`off`/`false`/`no`): the mouse
 /// keeps turning the camera 1:1 through a hitch of up to [`HITCH_KEEP_US`]
 /// while it moves, instead of the turn made during it being dropped (or
 /// given to the emulated right stick) once the title has not asked for the
@@ -172,7 +172,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 /// `LookMotion` in `crates/larp-hle/src/mouselook.rs`).
 static HITCH_KEEP: LazyLock<bool> = LazyLock::new(|| {
     !matches!(
-        std::env::var("VICTORYX_MOUSE_HITCH_KEEP").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        std::env::var("REVIVE_MOUSE_HITCH_KEEP").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("0" | "off" | "false" | "no")
     )
 });
@@ -371,7 +371,7 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
-/// Places the look hook when `VICTORYX_MOUSE_CAMERA=direct` and the image is
+/// Places the look hook when `REVIVE_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
@@ -403,7 +403,7 @@ pub unsafe fn install(base: usize) {
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 radians_per_count = *CAMERA_SENS,
-                "mouse camera: direct 1:1 camera hook installed (VICTORYX_MOUSE_CAMERA=direct)"
+                "mouse camera: direct 1:1 camera hook installed (REVIVE_MOUSE_CAMERA=direct)"
             );
             // The counts reach the look as they come, not at the title's message pump.
             crate::rawmouse::start();

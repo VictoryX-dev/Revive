@@ -76,7 +76,7 @@ static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
 pub(crate) fn enabled() -> bool {
     FOLDER
         .get_or_init(|| {
-            std::env::var_os("VICTORYX_MOCHI_PATH")
+            std::env::var_os("REVIVE_MOCHI_PATH")
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from)
         })
@@ -85,7 +85,7 @@ pub(crate) fn enabled() -> bool {
 
 fn library(dir: &Path) -> Result<PathBuf, String> {
     if !dir.is_absolute() {
-        return Err("VICTORYX_MOCHI_PATH must name an absolute directory".into());
+        return Err("REVIVE_MOCHI_PATH must name an absolute directory".into());
     }
     let path = dir.join(DLL);
     if !path.is_file() {

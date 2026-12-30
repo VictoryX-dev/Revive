@@ -129,7 +129,7 @@ const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: 2 MiB on a tight
-/// card (`crate::heaps::geometry_tight`), else 4 MiB; `VICTORYX_GEOMETRY_CHUNK_MB`
+/// card (`crate::heaps::geometry_tight`), else 4 MiB; `REVIVE_GEOMETRY_CHUNK_MB`
 /// (`1`, `2`, or `4`) overrides. Latched once per run.
 const CHUNK: u64 = 4 << 20;
 const TIGHT_CHUNK: u64 = 2 << 20;
@@ -146,11 +146,11 @@ pub(crate) fn geometry_sizing() -> (u64, bool) {
     static SIZING: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
     *SIZING.get_or_init(|| {
         let tight = crate::heaps::geometry_tight();
-        let chunk = parse_geometry_chunk(std::env::var("VICTORYX_GEOMETRY_CHUNK_MB").ok().as_deref(), tight);
+        let chunk = parse_geometry_chunk(std::env::var("REVIVE_GEOMETRY_CHUNK_MB").ok().as_deref(), tight);
         tracing::info!(
             chunk_mb = chunk >> 20,
             tight,
-            "streamed geometry: tile chunk size chosen (VICTORYX_GEOMETRY_CHUNK_MB=1|2|4 overrides)"
+            "streamed geometry: tile chunk size chosen (REVIVE_GEOMETRY_CHUNK_MB=1|2|4 overrides)"
         );
         (chunk, tight)
     })

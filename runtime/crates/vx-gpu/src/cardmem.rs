@@ -122,23 +122,23 @@ pub(crate) const DEFAULT_WATERMARK_PCT: u64 = 88;
 const WATERMARK_PCT_MIN: u64 = 50;
 const WATERMARK_PCT_MAX: u64 = 95;
 
-/// `VICTORYX_VRAM_WATERMARK_PCT`: VRAM residency trim watermark in percent
+/// `REVIVE_VRAM_WATERMARK_PCT`: VRAM residency trim watermark in percent
 /// (`50`..=`95`, optional trailing `%`), defaulting to [`DEFAULT_WATERMARK_PCT`].
 fn watermark_pct() -> u64 {
     static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PCT.get_or_init(|| {
-        let raw = std::env::var_os("VICTORYX_VRAM_WATERMARK_PCT");
+        let raw = std::env::var_os("REVIVE_VRAM_WATERMARK_PCT");
         let parsed = parse_watermark_pct(raw.as_deref());
         match (parsed, raw) {
             (Some(p), _) => {
                 tracing::info!(
-                    "card memory: VRAM residency trim watermark set to {p}% of budget (VICTORYX_VRAM_WATERMARK_PCT)"
+                    "card memory: VRAM residency trim watermark set to {p}% of budget (REVIVE_VRAM_WATERMARK_PCT)"
                 );
                 p
             }
             (None, Some(raw)) if !raw.to_string_lossy().trim().is_empty() => {
                 tracing::warn!(
-                    "VICTORYX_VRAM_WATERMARK_PCT: {raw:?} is not a percent from {WATERMARK_PCT_MIN} to \
+                    "REVIVE_VRAM_WATERMARK_PCT: {raw:?} is not a percent from {WATERMARK_PCT_MIN} to \
                      {WATERMARK_PCT_MAX}; using {DEFAULT_WATERMARK_PCT}%"
                 );
                 DEFAULT_WATERMARK_PCT
@@ -168,7 +168,7 @@ impl Figures {
         at_pct.min(self.target())
     }
 
-    /// Active proactive residency trim watermark (`VICTORYX_VRAM_WATERMARK_PCT`,
+    /// Active proactive residency trim watermark (`REVIVE_VRAM_WATERMARK_PCT`,
     /// default 88% of `DXGI_QUERY_VIDEO_MEMORY_INFO::Budget`).
     pub(crate) fn watermark(&self) -> u64 {
         self.watermark_at(watermark_pct())
@@ -560,11 +560,11 @@ pub fn texture_drop() -> u32 {
 
 /// Select the requested mip drop for this band using measured VRAM pressure.
 /// The title handles actual streaming and resource lifetime; this is a hint,
-/// not a hard memory cap. Disable for comparison with `VICTORYX_VRAM_ADAPTIVE=0`.
+/// not a hard memory cap. Disable for comparison with `REVIVE_VRAM_ADAPTIVE=0`.
 pub fn band_drop(band: u32) -> u32 {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
-        std::env::var("VICTORYX_VRAM_ADAPTIVE")
+        std::env::var("REVIVE_VRAM_ADAPTIVE")
             .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     });
     band_drop_for(band, texture_drop(), pressure_level(), enabled)
@@ -600,7 +600,7 @@ pub fn texture_drop_status() -> String {
 }
 
 /// Whether projected VRAM usage exceeds the proactive residency trim watermark
-/// (`VICTORYX_VRAM_WATERMARK_PCT`, default 88% of budget).
+/// (`REVIVE_VRAM_WATERMARK_PCT`, default 88% of budget).
 pub(crate) fn above_watermark() -> bool {
     projected_figures().is_some_and(|f| f.above_watermark())
 }
@@ -649,7 +649,7 @@ fn placement_sample<'a>(
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget (`VICTORYX_PLACE_LIMIT` may say another
+/// under four fifths of the budget (`REVIVE_PLACE_LIMIT` may say another
 /// share, [`place_limit`]). Copies are made as the world loads, before its
 /// textures and targets are on the card: the rest is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
@@ -657,7 +657,7 @@ fn placement_sample<'a>(
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some((sample, heaps)) = placement_sample(&HEAP_EPOCH, cached_texture_heap_bytes, look) else { return true };
     let Some(f) = sample.figures else { return true };
-    // With VICTORYX_PLACE_AT_RESET=1, for [`RESET_GRACE`] after a frame
+    // With REVIVE_PLACE_AT_RESET=1, for [`RESET_GRACE`] after a frame
     // reset other than the first (the upscaler or its quality changed
     // mid-game; [`frame_reset`]) the line is the target, by
     // the use at the reset: the title makes its render-size set again while
@@ -690,7 +690,7 @@ fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> b
 
 /// What the use may come to by placing copies in the card's memory: on an
 /// AMD APU the target; elsewhere four fifths of the budget, or `percent` of
-/// it (`VICTORYX_PLACE_LIMIT`) held to the target. The UMA arm is ported
+/// it (`REVIVE_PLACE_LIMIT`) held to the target. The UMA arm is ported
 /// from neon-agi/tequila 3b383a4 (GPL-3.0-or-later); the share and the hold
 /// to the target from MrEikka/jaxe 22318a8 (GPL-3.0-or-later), which places
 /// up to nine tenths on budgets of 9 GiB or more.
@@ -703,7 +703,7 @@ fn place_limit(f: &Figures, uma: bool, percent: Option<u64>) -> u64 {
     }
 }
 
-/// `VICTORYX_PLACE_LIMIT`: the percent of the budget copies of title
+/// `REVIVE_PLACE_LIMIT`: the percent of the budget copies of title
 /// memory may fill the card to, 1 to 100 (held to the target); unset or
 /// any other value, four fifths. More keeps more copies on the card, where
 /// it reads them without crossing the bus, but leaves less room for the
@@ -713,14 +713,14 @@ fn place_limit(f: &Figures, uma: bool, percent: Option<u64>) -> u64 {
 fn place_percent() -> Option<u64> {
     static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
-        let raw = std::env::var_os("VICTORYX_PLACE_LIMIT");
+        let raw = std::env::var_os("REVIVE_PLACE_LIMIT");
         let percent = parse_place_percent(raw.as_deref());
         match (percent, raw) {
             (Some(p), _) => tracing::info!(
-                "card memory: copies of title memory placed up to {p}% of the budget (VICTORYX_PLACE_LIMIT)"
+                "card memory: copies of title memory placed up to {p}% of the budget (REVIVE_PLACE_LIMIT)"
             ),
             (None, Some(raw)) if !raw.to_string_lossy().trim().is_empty() => {
-                tracing::warn!("VICTORYX_PLACE_LIMIT: {raw:?} is not a percent from 1 to 100; four fifths");
+                tracing::warn!("REVIVE_PLACE_LIMIT: {raw:?} is not a percent from 1 to 100; four fifths");
             }
             (None, _) => {}
         }
@@ -752,7 +752,7 @@ static GRACE_USED: AtomicU64 = AtomicU64::new(0);
 static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
 
 /// The title's frame reset (`crate::dlss::resetting`). The first is taken
-/// for the start's and changes nothing. With `VICTORYX_PLACE_AT_RESET=1`
+/// for the start's and changes nothing. With `REVIVE_PLACE_AT_RESET=1`
 /// ([`place_at_reset`]), after a later one copies are placed up to the
 /// target by the use before it for [`RESET_GRACE`] ([`may_place`]), and
 /// then by the usual limit again. Every reset is logged with its frame,
@@ -779,7 +779,7 @@ pub(crate) fn frame_reset() {
     GRACE_UNTIL_MS.store(crate::host::now_ms() + RESET_GRACE.as_millis() as u64, Release);
     tracing::info!(
         "card memory: frame reset {n} at frame {}, use {} MB of a target of {} MB: for {} s copies of title memory \
-         are placed on the card up to the target (VICTORYX_PLACE_AT_RESET)",
+         are placed on the card up to the target (REVIVE_PLACE_AT_RESET)",
         crate::frame::current(),
         f.used >> 20,
         f.target() >> 20,
@@ -787,7 +787,7 @@ pub(crate) fn frame_reset() {
     );
 }
 
-/// `VICTORYX_PLACE_AT_RESET`: `1` (also `on`/`true`/`yes`) turns the
+/// `REVIVE_PLACE_AT_RESET`: `1` (also `on`/`true`/`yes`) turns the
 /// placement after a frame reset on; unset or anything else, off. Off by
 /// default because the first reset is only taken for the start's: if the
 /// title also resets on its way from the menu into the world, the grace
@@ -798,13 +798,13 @@ pub(crate) fn frame_reset() {
 fn place_at_reset() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_place_at_reset(std::env::var_os("VICTORYX_PLACE_AT_RESET").as_deref());
-        tracing::info!(on, "card memory: copies placed by the use before a frame reset (VICTORYX_PLACE_AT_RESET)");
+        let on = parse_place_at_reset(std::env::var_os("REVIVE_PLACE_AT_RESET").as_deref());
+        tracing::info!(on, "card memory: copies placed by the use before a frame reset (REVIVE_PLACE_AT_RESET)");
         on
     })
 }
 
-/// Whether a `VICTORYX_PLACE_AT_RESET` value turns the switch on: `1`,
+/// Whether a `REVIVE_PLACE_AT_RESET` value turns the switch on: `1`,
 /// `on`, `true` or `yes`, case and surrounding whitespace ignored.
 fn parse_place_at_reset(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
@@ -838,7 +838,7 @@ fn in_grace(until_ms: u64, now_ms: u64) -> bool {
 /// title's resources share pages (`crate::poolheap`), as far as is known
 /// now: on a UMA host, on a card whose budget is under [`share_under`], and
 /// from the first placement of the pool whose members need it
-/// ([`share_pool_of`]). `VICTORYX_ALIAS_SHARE=1` or `0` (also
+/// ([`share_pool_of`]). `REVIVE_ALIAS_SHARE=1` or `0` (also
 /// `true`/`on`/`yes` or `false`/`off`/`no`) says it for the run, whatever the
 /// card. Ported from `larpcity/larp#6272` (GPL-3.0-or-later).
 pub(crate) fn share_pool() -> bool {
@@ -871,7 +871,7 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 
 fn share_asked() -> Option<bool> {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("VICTORYX_ALIAS_SHARE").as_deref()));
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("REVIVE_ALIAS_SHARE").as_deref()));
     *ASKED
 }
 
@@ -897,22 +897,22 @@ fn by_card() -> Option<&'static str> {
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::Override => tracing::info!(
-                "alias pool: host memory sharing {} (VICTORYX_ALIAS_SHARE)",
+                "alias pool: host memory sharing {} (REVIVE_ALIAS_SHARE)",
                 if decision.share { "on" } else { "off" }
             ),
             ShareSource::Uma if uma_opt => tracing::info!(
                 "alias pool: host memory sharing {} (AMD APU, effective {} MB, threshold {} MB); \
-                 VICTORYX_ALIAS_SHARE=1 or 0 sets it",
+                 REVIVE_ALIAS_SHARE=1 or 0 sets it",
                 if decision.share { "on" } else { "off" },
                 effective >> 20,
                 UMA_SHARE_UNDER >> 20
             ),
             ShareSource::Uma => {
-                tracing::info!("alias pool: host memory sharing on (UMA host); VICTORYX_ALIAS_SHARE=0 turns it off");
+                tracing::info!("alias pool: host memory sharing on (UMA host); REVIVE_ALIAS_SHARE=0 turns it off");
             }
             ShareSource::Budget { budget, threshold } => tracing::info!(
                 "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){}; \
-                 VICTORYX_ALIAS_SHARE=1 or 0 sets it",
+                 REVIVE_ALIAS_SHARE=1 or 0 sets it",
                 if decision.share { "on" } else { "off" },
                 budget >> 20,
                 threshold >> 20,
@@ -990,7 +990,7 @@ enum ShareSource {
 impl ShareSource {
     fn why(self) -> &'static str {
         match self {
-            ShareSource::Override => "VICTORYX_ALIAS_SHARE",
+            ShareSource::Override => "REVIVE_ALIAS_SHARE",
             ShareSource::Uma => "the card's memory is the system's",
             ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
             ShareSource::Budget { .. } => "the card's budget is under 12 GB",
@@ -1074,10 +1074,10 @@ pub(crate) fn tight_budget() -> bool {
 /// committed allocation bloat.
 const COPY_PACK_UNDER: u64 = 17 << 30;
 
-/// Explicit `VICTORYX_PACK_COPIES=1|0` override, read once.
+/// Explicit `REVIVE_PACK_COPIES=1|0` override, read once.
 pub(crate) fn pack_copies_forced() -> Option<bool> {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("VICTORYX_PACK_COPIES").ok().as_deref().map(str::trim) {
+        std::sync::LazyLock::new(|| match std::env::var("REVIVE_PACK_COPIES").ok().as_deref().map(str::trim) {
             Some("1" | "on" | "true") => Some(true),
             Some("0" | "off" | "false") => Some(false),
             _ => None,
@@ -1087,7 +1087,7 @@ pub(crate) fn pack_copies_forced() -> Option<bool> {
 
 /// Whether small (`<= 192 KiB`) shadow copies pack into shared 256 KiB heaps
 /// (`crate::copyheaps`): on AMD GPUs with budget under [`COPY_PACK_UNDER`],
-/// or overridden via `VICTORYX_PACK_COPIES=1|0`.
+/// or overridden via `REVIVE_PACK_COPIES=1|0`.
 /// Ported from MrEikka/jaxe (GPL-3.0-or-later).
 pub(crate) fn pack_copies() -> bool {
     static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1101,7 +1101,7 @@ pub(crate) fn pack_copies() -> bool {
 }
 
 /// Whether 256 KiB `copyheaps` packing should take priority over 16 MiB
-/// `ownedslab` slabs: true when forced (`VICTORYX_PACK_COPIES=1`), on
+/// `ownedslab` slabs: true when forced (`REVIVE_PACK_COPIES=1`), on
 /// constrained AMD cards (`< 10 GiB` budget, where 16 MiB slabs fragment
 /// scarce VRAM), or when D3D12 Tight Alignment is unavailable.
 pub(crate) fn prefer_copyheaps_first() -> bool {
@@ -1818,7 +1818,7 @@ mod tests {
         let why = |asked, uma, budget, wine| {
             share_decision(asked, false, uma, 0, budget, wine).filter(|d| d.share).map(|d| d.source.why())
         };
-        assert_eq!(why(Some(true), false, None, false), Some("VICTORYX_ALIAS_SHARE"));
+        assert_eq!(why(Some(true), false, None, false), Some("REVIVE_ALIAS_SHARE"));
         assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
         assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 12 GB"));
         assert_eq!(why(None, false, Some(11_323 * MB), false), Some("the card's budget is under 12 GB"));

@@ -1,6 +1,6 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `vx_tracy::ON`), and in any build with
-//! `VICTORYX_CARD_TIMES` set as sums by what ran, printed with the frame
+//! `REVIVE_CARD_TIMES` set as sums by what ran, printed with the frame
 //! line ([`report`]). Nothing otherwise.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
@@ -63,7 +63,7 @@
 //! NVIDIA driver. What the copy queue costs the host queues is in the time
 //! their submissions stand behind a wait for it ([`behind`]).
 //!
-//! The sums (`VICTORYX_CARD_TIMES`, [`times`]): each stretch between two
+//! The sums (`REVIVE_CARD_TIMES`, [`times`]): each stretch between two
 //! timestamps is added to its mark's name when the list lands, by queue, and
 //! the frame line is followed by the heaviest forty. Dispatches go under
 //! their program, and with the sums on so do draws, under their pipeline's
@@ -120,11 +120,11 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
-/// Whether the card's time is summed by what ran (`VICTORYX_CARD_TIMES`
+/// Whether the card's time is summed by what ran (`REVIVE_CARD_TIMES`
 /// set and not 0).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| std::env::var("REVIVE_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -953,7 +953,7 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
-/// With `VICTORYX_CARD_TIMES`, behind the frame line: the card's time since
+/// With `REVIVE_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
 /// heaviest forty kinds of both queues with their milliseconds a frame,
@@ -1053,7 +1053,7 @@ pub(crate) fn report(first_window: bool) {
     // complete reports carry the frame-window marker read by frame_report.
     let span = if first_window { "partial, may include earlier work across" } else { "per frame over" };
     tracing::info!(
-        "the card's time by what ran (VICTORYX_CARD_TIMES), {span} {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
+        "the card's time by what ran (REVIVE_CARD_TIMES), {span} {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",
@@ -1071,24 +1071,24 @@ pub(crate) fn report(first_window: bool) {
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
         tracing::info!(
-            "the time submissions stood sent and not begun (VICTORYX_CARD_TIMES), per frame over {frames:.0} frames, by the \
+            "the time submissions stood sent and not begun (REVIVE_CARD_TIMES), per frame over {frames:.0} frames, by the \
              waits put on their queue ahead of them: {}",
             stood.join("; ")
         );
     }
 }
 
-/// With `VICTORYX_CARD_TIMES_FILE=<path>`: every row of a report, not its heaviest forty alone, added to that
+/// With `REVIVE_CARD_TIMES_FILE=<path>`: every row of a report, not its heaviest forty alone, added to that
 /// file. A line `# report <n>, <frames> frames`, then a row a line: milliseconds a frame, stretches a frame, the
 /// longest stretch in ms and the name, with tabs between.
 fn write_whole(frames: f64, rows: &[(f64, f64, f64, String)]) {
     static FILE: OnceLock<Option<Mutex<(std::fs::File, u64)>>> = OnceLock::new();
     let file = FILE.get_or_init(|| {
-        let path = std::env::var_os("VICTORYX_CARD_TIMES_FILE").filter(|p| !p.is_empty())?;
+        let path = std::env::var_os("REVIVE_CARD_TIMES_FILE").filter(|p| !p.is_empty())?;
         match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             Ok(file) => Some(Mutex::new((file, 0))),
             Err(e) => {
-                tracing::warn!("VICTORYX_CARD_TIMES_FILE: {} does not open: {e}", path.display());
+                tracing::warn!("REVIVE_CARD_TIMES_FILE: {} does not open: {e}", path.display());
                 None
             }
         }
@@ -1100,7 +1100,7 @@ fn write_whole(frames: f64, rows: &[(f64, f64, f64, String)]) {
     file.1 += 1;
     let text = whole(file.1, frames, rows);
     if let Err(e) = std::io::Write::write_all(&mut file.0, text.as_bytes()) {
-        tracing::warn!("VICTORYX_CARD_TIMES_FILE: a report was not written: {e}");
+        tracing::warn!("REVIVE_CARD_TIMES_FILE: a report was not written: {e}");
     }
 }
 
@@ -1134,13 +1134,13 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
 }
 
 /// A program's name in a mark: the name the names file gives its hash
-/// (`VICTORYX_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
+/// (`REVIVE_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
 /// else its stage and hash. With the sums on, the stage and hash follow a
 /// name: the sums are read to find a program by.
 pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
     static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
-        let text = std::env::var_os("VICTORYX_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
+        let text = std::env::var_os("REVIVE_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
             .filter_map(|line| {
@@ -1264,13 +1264,13 @@ mod owner_landed_tests {
 
     /// With a D3D12 device and the sums on (the switch is read once, so it
     /// is set for the whole process):
-    /// `VICTORYX_CARD_TIMES=1 <vx-gpu test binary> --ignored owner_landed`.
+    /// `REVIVE_CARD_TIMES=1 <vx-gpu test binary> --ignored owner_landed`.
     /// Without the switch nothing is taken and there is nothing to check.
     #[test]
-    #[ignore = "requires a D3D12 device and VICTORYX_CARD_TIMES=1"]
+    #[ignore = "requires a D3D12 device and REVIVE_CARD_TIMES=1"]
     fn a_list_its_owner_lands_is_summed_stretch_by_stretch_under_its_names() {
         if !times() {
-            eprintln!("skipped: VICTORYX_CARD_TIMES is not set, so no list takes timestamps");
+            eprintln!("skipped: REVIVE_CARD_TIMES is not set, so no list takes timestamps");
             return;
         }
         let host = crate::host::host().expect("a D3D12 device");

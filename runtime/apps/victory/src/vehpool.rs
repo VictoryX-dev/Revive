@@ -1,5 +1,5 @@
 //! The vehicles' GPU buffer pool's update under its nodes lock for its
-//! whole length (`VICTORYX_VEHICLE_POOL_LOCK`, off by default).
+//! whole length (`REVIVE_VEHICLE_POOL_LOCK`, off by default).
 //!
 //! The vehicles keep their per-object GPU data in a two-layer pool whose
 //! nodes (a free list and physical neighbours) one lock of the title's
@@ -33,7 +33,7 @@ static RELEASE: AtomicUsize = AtomicUsize::new(0);
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
 static LOCK: AtomicUsize = AtomicUsize::new(0);
 
-/// `VICTORYX_VEHICLE_POOL_LOCK`: on for `1` or an on word, off otherwise.
+/// `REVIVE_VEHICLE_POOL_LOCK`: on for `1` or an on word, off otherwise.
 fn enabled(value: Option<&str>) -> bool {
     matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
 }
@@ -79,7 +79,7 @@ fn differences(base: usize, size: usize, checks: &[(usize, &[u8])]) -> Vec<usize
 /// Aims the update's call at [`update_locked`] if asked and the image is
 /// the retail build's.
 pub fn install(hash: &str, base: usize, size: usize) {
-    if !enabled(std::env::var("VICTORYX_VEHICLE_POOL_LOCK").ok().as_deref()) {
+    if !enabled(std::env::var("REVIVE_VEHICLE_POOL_LOCK").ok().as_deref()) {
         return;
     }
     let Some(p) = vx_game::hooks::hooks(hash).and_then(|h| h.vehicle_pool) else {
@@ -105,7 +105,7 @@ pub fn install(hash: &str, base: usize, size: usize) {
     // `call_site`; `update_locked` has the update's signature; no title code
     // runs yet.
     match unsafe { vx_loader::call_site(base + p.update_call.rva, &p.update_call.bytes, update_locked as *const () as usize) } {
-        Ok(()) => tracing::info!("vehicle pool lock: the per-object update runs under the pool's nodes lock (VICTORYX_VEHICLE_POOL_LOCK=1)"),
+        Ok(()) => tracing::info!("vehicle pool lock: the per-object update runs under the pool's nodes lock (REVIVE_VEHICLE_POOL_LOCK=1)"),
         Err(e) => tracing::warn!("vehicle pool lock: not placed ({e})"),
     }
 }

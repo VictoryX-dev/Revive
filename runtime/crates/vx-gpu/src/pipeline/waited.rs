@@ -1,4 +1,4 @@
-//! `VICTORYX_WARM_BY_WAITS` orders listed graphics pipelines by earlier
+//! `REVIVE_WARM_BY_WAITS` orders listed graphics pipelines by earlier
 //! first-draw waits. By default the title waits for the entire startup
 //! queue, so this changes the order within that wait. The optional in-play
 //! lane also consults these scores, but normally excludes previously drawn
@@ -33,7 +33,7 @@ const SEEDS_HEADER: &str = "VICSEED1";
 const MAX_SEED_SAMPLES: usize = 64;
 
 /// Live-gameplay PSO wait threshold (>= 25 ms) recorded for `zip-logs` and
-/// `launcher-web` diagnostics regardless of `VICTORYX_WARM_BY_WAITS`.
+/// `launcher-web` diagnostics regardless of `REVIVE_WARM_BY_WAITS`.
 pub(super) const LIVE_STALL_MS: u32 = 25;
 pub(super) const LIVE_STALL: Duration = Duration::from_millis(LIVE_STALL_MS as u64);
 
@@ -68,17 +68,17 @@ impl Past {
     }
 }
 
-/// `VICTORYX_WARM_BY_WAITS=1`: the waits are noted, kept and used. Off,
+/// `REVIVE_WARM_BY_WAITS=1`: the waits are noted, kept and used. Off,
 /// nothing of this module runs and the file is neither read nor written.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_WARM_BY_WAITS")
+        let on = std::env::var("REVIVE_WARM_BY_WAITS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
         if on {
             tracing::info!(
                 pipelines = past().len(),
-                "pipelines: those first draws of earlier runs waited for longest are made first (VICTORYX_WARM_BY_WAITS)"
+                "pipelines: those first draws of earlier runs waited for longest are made first (REVIVE_WARM_BY_WAITS)"
             );
         }
         on
@@ -175,7 +175,7 @@ pub(super) fn flush_session_seeds(new_pipelines: u64, catalogue_pipelines: u64) 
 }
 
 /// At the end of a run: exports any newly discovered/stalled pipeline seeds and,
-/// when `VICTORYX_WARM_BY_WAITS` is enabled, updates `pipeline-waits.txt`.
+/// when `REVIVE_WARM_BY_WAITS` is enabled, updates `pipeline-waits.txt`.
 pub(super) fn save() {
     let new_pipelines = super::blobs::new_created_this_run();
     let catalogue_pipelines = super::blobs::last_catalogue_total();

@@ -79,7 +79,7 @@ impl std::ops::DerefMut for CopiedState {
 }
 
 /// Whether `copy_stale` skips 2 MiB chunks with unchanged journal marks
-/// (`VICTORYX_COLD_SKIP=0` disables, `VICTORYX_COLD_SKIP=alt` alternates; on by default).
+/// (`REVIVE_COLD_SKIP=0` disables, `REVIVE_COLD_SKIP=alt` alternates; on by default).
 fn cold_skip() -> bool {
     match cold_skip::mode() {
         0 => false,
@@ -91,7 +91,7 @@ fn cold_skip() -> bool {
             static LAST: AtomicU8 = AtomicU8::new(2);
             if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
                 tracing::info!(
-                    "refreshes pass over chunks with no write since from now (VICTORYX_COLD_SKIP=alt): {}",
+                    "refreshes pass over chunks with no write since from now (REVIVE_COLD_SKIP=alt): {}",
                     if on {
                         "ON"
                     } else {
@@ -2500,7 +2500,7 @@ pub(crate) fn let_go_idle() {
             && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
             && crate::host::references(&s.buffer) == 1
     };
-    // With `VICTORYX_LOOSE_UNLOCKED_MAKE=1` the windows are looked over
+    // With `REVIVE_LOOSE_UNLOCKED_MAKE=1` the windows are looked over
     // sharing the lock with the asks; only when some look idle is it taken
     // alone, and they are looked at again then.
     if loose_unlocked_make() {
@@ -3163,8 +3163,8 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    /// With `VICTORYX_FEED_DIRECT` (auto-on when the host supports
-    /// `D3D12_HEAP_TYPE_GPU_UPLOAD`, `VICTORYX_FEED_DIRECT=0` disables),
+    /// With `REVIVE_FEED_DIRECT` (auto-on when the host supports
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD`, `REVIVE_FEED_DIRECT=0` disables),
     /// places the fed heap buffer in a `GPU_UPLOAD` heap and maps it once for
     /// direct CPU writes; falls back to the default heap on any failure or
     /// when disabled. Ported from MrEikka/jaxe (GPL-3.0-or-later).
@@ -4246,7 +4246,7 @@ impl Shadow {
         to - from
     }
 
-    /// Fast check for `VICTORYX_COLD_SKIP`: returns `true` when every 2 MiB
+    /// Fast check for `REVIVE_COLD_SKIP`: returns `true` when every 2 MiB
     /// chunk overlapping `[from, to)` was already verified fresh and its
     /// journal mark has not moved, skipping `PageU64::collect_range` and the
     /// per-page loop completely.
@@ -4267,7 +4267,7 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer. When `marks` is `Some`,
     /// 2 MiB chunks whose journal write mark has not advanced since they
-    /// were last verified fresh are skipped in O(1) (`VICTORYX_COLD_SKIP`).
+    /// were last verified fresh are skipped in O(1) (`REVIVE_COLD_SKIP`).
     fn copy_stale(
         &self,
         from: usize,
@@ -4354,7 +4354,7 @@ impl Shadow {
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
         // batch B5: the refresh's own copying in a profile, apart from its
-        // askings (thousands a frame, so only with `VICTORYX_TRACY_FINE=1`).
+        // askings (thousands a frame, so only with `REVIVE_TRACY_FINE=1`).
         let _zone = vx_tracy::zone_fine!("host copy: refresh memcpy");
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
@@ -5603,7 +5603,7 @@ fn first_sends(
 /// differ from those last sent ([`Shadow::sent`]; port-gellhorn 0.8.4: some 70 closes a frame
 /// sent 20 MB of objects of which 0.5 MB had changed, and the copy queue held the card). The
 /// object is written by the CPU only, so its copy on the card is what was last sent. Whole in
-/// diagnostics builds (the check hashes whole objects) and with `VICTORYX_OBJECT_PAGES=0`. The
+/// diagnostics builds (the check hashes whole objects) and with `REVIVE_OBJECT_PAGES=0`. The
 /// object's own lock is taken first and held to the queue, so its closes queue in turn; its
 /// pages are read and compared under it alone, and [`OWNED_SENDS`] is taken only to cut and
 /// queue (the two nest in this order only).
@@ -5698,13 +5698,13 @@ fn no_upload(shadow: &Shadow) {
 }
 
 /// Whether a buffer object's later closes send only their changed pages ([`owned_upload`]):
-/// not in diagnostics builds, nor with `VICTORYX_OBJECT_PAGES=0`.
+/// not in diagnostics builds, nor with `REVIVE_OBJECT_PAGES=0`.
 fn object_pages() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !cfg!(feature = "diagnostics")
         && *ON.get_or_init(|| {
-            let on = !std::env::var("VICTORYX_OBJECT_PAGES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
-            tracing::info!(on, "buffer objects: a close sends only the pages that changed since the last (VICTORYX_OBJECT_PAGES)");
+            let on = !std::env::var("REVIVE_OBJECT_PAGES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+            tracing::info!(on, "buffer objects: a close sends only the pages that changed since the last (REVIVE_OBJECT_PAGES)");
             on
         })
 }
@@ -6390,7 +6390,7 @@ impl Seen {
 
 /// Copies [`lookup`] made and let go because another thread stored one
 /// first, or the entry changed meanwhile, since the last [`makers_line`]
-/// (batch B5: a release count, for the A/B of `VICTORYX_ONE_MAKER`).
+/// (batch B5: a release count, for the A/B of `REVIVE_ONE_MAKER`).
 static LOST: AtomicU64 = AtomicU64::new(0);
 
 /// [`found`] by the table of title buffers.
@@ -6478,7 +6478,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
-        // With `VICTORYX_ONE_MAKER`, one thread at a time makes the copy of
+        // With `REVIVE_ONE_MAKER`, one thread at a time makes the copy of
         // a buffer as read ([`MakerTurn`]); one that waited for another's
         // asks again and finds it stored. The turn is held until the copy
         // is stored or let go (the end of this pass of the loop). The fed
@@ -6625,16 +6625,16 @@ fn lost(copy: Arc<Shadow>) {
 }
 
 /// batch B5: whether one thread at a time makes the copy of a title
-/// buffer (`VICTORYX_ONE_MAKER=1`). Off, as before: threads that meet a new
+/// buffer (`REVIVE_ONE_MAKER=1`). Off, as before: threads that meet a new
 /// buffer at once each make a copy and all but the first are let go
 /// ([`LOST`]). Ported from `larp-more-better/larp-more-better` `2f3d9c9`
 /// (`LARP_ONE_MAKER`, GPL-3.0-or-later).
 fn one_maker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_ONE_MAKER");
+        let on = vx_core::switch::on("REVIVE_ONE_MAKER");
         if on {
-            tracing::info!("host copies: one thread at a time makes a title buffer's copy (VICTORYX_ONE_MAKER)");
+            tracing::info!("host copies: one thread at a time makes a title buffer's copy (REVIVE_ONE_MAKER)");
         }
         on
     })
@@ -6735,10 +6735,10 @@ impl Drop for MakerTurn {
 }
 
 /// batch B5: the release line of title buffers' copies made per frame: copies
-/// made twice and let go ([`LOST`]); with `VICTORYX_ONE_MAKER`, asks that
+/// made twice and let go ([`LOST`]); with `REVIVE_ONE_MAKER`, asks that
 /// waited for another thread's copy (and in vain); small mirrored copies
 /// placed in shared heaps and committed on their own, with what those
-/// heaps hold (`VICTORYX_MIRROR_SLABS`); copies committed because their
+/// heaps hold (`REVIVE_MIRROR_SLABS`); copies committed because their
 /// slabs' bound refused another heap (`crate::ownedslab`); and the bytes
 /// [`card_for`] left in the PC's memory, by reason.
 pub(crate) fn makers_line(frames: f64) {
@@ -6816,7 +6816,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     // A small one (it stays in the PC's memory: `card_for` makes none below
     // CARD_LEAST): placed with others in a heap of the same memory, with
-    // `VICTORYX_MIRROR_SLABS` (`crate::ownedslab::place_wb_l0`); else, or
+    // `REVIVE_MIRROR_SLABS` (`crate::ownedslab::place_wb_l0`); else, or
     // where that refuses, committed on its own as before.
     let mut slab = None;
     let placed = if size < CARD_LEAST && mirror_slabs() {
@@ -6868,16 +6868,16 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
 }
 
 /// batch B5: whether small mirrored copies are placed in heaps shared by
-/// many (`VICTORYX_MIRROR_SLABS=1`; off: each is committed on its own, as
+/// many (`REVIVE_MIRROR_SLABS=1`; off: each is committed on its own, as
 /// before). A copy holds its whole heap while it lives, so the memory held
 /// changes; measured at area changes before it is on. Ported from
 /// `larp-more-better/larp-more-better` `2f3d9c9` (GPL-3.0-or-later).
 fn mirror_slabs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_MIRROR_SLABS");
+        let on = vx_core::switch::on("REVIVE_MIRROR_SLABS");
         if on {
-            tracing::info!("host copies: small mirrored copies placed in shared write-back heaps (VICTORYX_MIRROR_SLABS)");
+            tracing::info!("host copies: small mirrored copies placed in shared write-back heaps (REVIVE_MIRROR_SLABS)");
         }
         on
     })
@@ -6968,16 +6968,16 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 }
 
 /// Copies of title memory outside buffers, by (start, length). Asks that
-/// find their window share the lock with `VICTORYX_LOOSE_UNLOCKED_MAKE=1`
+/// find their window share the lock with `REVIVE_LOOSE_UNLOCKED_MAKE=1`
 /// ([`loose`]); everything that changes the table takes it alone.
 static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
 /// Held by the one thread making a window ([`loose`] with
-/// `VICTORYX_LOOSE_UNLOCKED_MAKE=1`), from its second look in the table to
+/// `REVIVE_LOOSE_UNLOCKED_MAKE=1`), from its second look in the table to
 /// the window's insertion. Taken before [`LOOSE`], never under it.
 static MAKING_LOOSE: Mutex<()> = Mutex::new(());
 
 /// Whether a window of title memory is made with no lock on [`LOOSE`]
-/// (`VICTORYX_LOOSE_UNLOCKED_MAKE=1`; default off, the table locked
+/// (`REVIVE_LOOSE_UNLOCKED_MAKE=1`; default off, the table locked
 /// throughout). Making one is a 4 MiB buffer creation (1 to 3 ms, more at
 /// an area change), and every recording thread that asks for any window,
 /// even one that is there, waits behind it while the lock is held; with
@@ -6988,9 +6988,9 @@ static MAKING_LOOSE: Mutex<()> = Mutex::new(());
 fn loose_unlocked_make() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_LOOSE_UNLOCKED_MAKE");
+        let on = vx_core::switch::on_unless_off("REVIVE_LOOSE_UNLOCKED_MAKE");
         if on {
-            tracing::info!("host copies: windows of title memory made outside the table's lock (VICTORYX_LOOSE_UNLOCKED_MAKE=1)");
+            tracing::info!("host copies: windows of title memory made outside the table's lock (REVIVE_LOOSE_UNLOCKED_MAKE=1)");
         }
         on
     })
@@ -8407,7 +8407,7 @@ mod window_reach_tests {
 
     /// An ask whose window would begin in the first 64 KiB gets none, and
     /// takes neither lock of the table on the way (`loose`, either way
-    /// `VICTORYX_LOOSE_UNLOCKED_MAKE` is set): with the table held alone
+    /// `REVIVE_LOOSE_UNLOCKED_MAKE` is set): with the table held alone
     /// elsewhere it still answers.
     #[test]
     fn a_window_in_the_null_page_is_refused_before_any_lock() {

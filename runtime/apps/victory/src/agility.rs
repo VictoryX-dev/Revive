@@ -27,7 +27,7 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 /// has that load wait for its first use, so this, first thing in `main`,
 /// sets the version Windows reads:
 ///
-/// - `VICTORYX_AGILITY=0`: Windows' own runtime (System32's `D3D12Core.dll`,
+/// - `REVIVE_AGILITY=0`: Windows' own runtime (System32's `D3D12Core.dll`,
 ///   by the version it exports), so a device removal that goes with the
 ///   Agility SDK's runtime can be told from one that does not. Buffer views
 ///   are then made by element (that runtime has no `ID3D12Device15`).
@@ -37,11 +37,11 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("VICTORYX_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    let off = std::env::var("REVIVE_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
     let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
-        (true, _) => (os_runtime(), "VICTORYX_AGILITY=0"),
+        (true, _) => (os_runtime(), "REVIVE_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside revive-runtime.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
         (false, Some(Some(620))) => return,

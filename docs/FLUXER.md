@@ -30,7 +30,7 @@ This guide documents the architecture, automated provisioning, GitHub Actions re
 | **Moderator** | `#E11D48` | Yes | Yes | Enforces the [Code of Conduct](../CODE_OF_CONDUCT.md) and clean-room anti-piracy rules. |
 | **ReVIve Bot** | `#94A3B8` | No | No | Automation role for server provisioning, webhooks, and attachment guardrails. |
 | **Core Contributor** | `#22A06B` | Yes | No | Contributors with merged engineering pull requests. |
-| **Hardware Tester** | `#F59E0B` | Yes | No | Verified testers contributing structured logs and `VICTORYX_BENCH` runs across AMD, NVIDIA, and Intel hardware. |
+| **Hardware Tester** | `#F59E0B` | Yes | No | Verified testers contributing structured logs and `REVIVE_BENCH` runs across AMD, NVIDIA, and Intel hardware. |
 | **Release Ping** | `#FF4D58` | No | Yes | Opt-in ping role for maintainer-approved Stable (`vX.Y.Z`) releases. |
 | **Dev Build Ping** | `#38BDF8` | No | Yes | Opt-in ping role for automated `dev-…` pre-releases from `main`. |
 
@@ -44,7 +44,7 @@ This guide documents the architecture, automated provisioning, GitHub Actions re
 | | `#faq-and-quickstart` | Read-only | System requirements, `.msi` setup, 6–15 min pipeline warm-up, `F9`/`F10`, safe log reporting. |
 | **COMMUNITY** | `#general` | Public | General discussion around Project ReVIve and Windows compatibility translation. |
 | | `#showcase` | Public | In-game screenshots, `F9` performance HUD captures, and frame-pacing clips. |
-| | `#benchmarks` | Public | Structured `VICTORYX_BENCH` 7-scene runs, 1% lows, and FSR/DLSS comparisons. |
+| | `#benchmarks` | Public | Structured `REVIVE_BENCH` 7-scene runs, 1% lows, and FSR/DLSS comparisons. |
 | **SUPPORT & TESTING** | `#help-and-troubleshooting` | Public (Forum/Text) | Setup help, Fix Problems toggles, input, and anonymized `Zip logs for a report`. |
 | | `#bug-reports` | Public | Defect triage alongside GitHub Issues (build tag + hardware specs + `run-….log`). |
 | | `#hardware-validation` | Public | Testing coordination for AMD Radeon, NVIDIA GeForce, and Intel CPU configurations. |

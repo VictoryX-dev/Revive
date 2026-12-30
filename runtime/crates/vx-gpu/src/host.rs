@@ -105,7 +105,7 @@ pub(crate) struct Host {
     /// The queue the swap chain presents on ([`Host::present_queue`]): a high-priority direct
     /// queue of its own, so that a picture frame generation shows reaches the screen when it
     /// is sent, not behind the title's next frame queued on the graphics queue. None with
-    /// Streamline's proxy queue or `VICTORYX_PRESENT_QUEUE=0` (the swap chain on the graphics
+    /// Streamline's proxy queue or `REVIVE_PRESENT_QUEUE=0` (the swap chain on the graphics
     /// queue, as before).
     present_queue: Option<PresentQueue>,
     /// The copy queue: copies from upload memory into buffers in the
@@ -132,21 +132,21 @@ pub(crate) struct Host {
     tiles_waited: std::sync::atomic::AtomicU64,
     /// Per-reserved-buffer tracker of `copy_queue` geometry writes for
     /// targeted `copy_fence` ordering before `UpdateTileMappings`
-    /// (`VICTORYX_SPARSE_GEOM_SYNC`). Leaf lock.
+    /// (`REVIVE_SPARSE_GEOM_SYNC`). Leaf lock.
     sparse_copies: Mutex<SparseCopyTracker>,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
     /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
     rtv_size: u32,
-    /// With `VICTORYX_D3D12_DEBUG` on: the debug layer's messages.
+    /// With `REVIVE_D3D12_DEBUG` on: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
     /// Per-host-queue stack of open PIX `BeginEvent` scopes tagged by
     /// originating title queue owner ID (`GRAPHICS` / `COMPUTE`).
     pix_queue_events: [Mutex<crate::pix::QueueEventStack>; 2],
     /// Per-host-queue (`GRAPHICS`, `COMPUTE`) cross-`HostList` depth-twin
-    /// sync tracker for submission-time `SetPredication` (`VICTORYX_TWIN_PREDICATE`).
+    /// sync tracker for submission-time `SetPredication` (`REVIVE_TWIN_PREDICATE`).
     queue_twin_sync: Mutex<[TwinSync; 2]>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
@@ -887,7 +887,7 @@ pub(crate) fn copy_line(frames: f64) {
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
-    // With `VICTORYX_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
+    // With `REVIVE_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
             if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
@@ -916,7 +916,7 @@ pub(crate) fn copy_line(frames: f64) {
     }
     if sparse_sync.any() {
         copy_say!(
-            "sparse tile sync per frame (VICTORYX_SPARSE_GEOM_SYNC={}): geom sends map-only {:.2}, unmap-only {:.2}, \
+            "sparse tile sync per frame (REVIVE_SPARSE_GEOM_SYNC={}): geom sends map-only {:.2}, unmap-only {:.2}, \
              combined {:.2} (rt {:.2}); copy->tile waits {:.2} (elided {:.2}), tile->copy signals {:.2}, compute \
              reader joins {:.2}, fence-retired batches {:.2} (reaper waits {})",
             u8::from(crate::sparse::geom_sync()),
@@ -1033,17 +1033,17 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
-/// (`VICTORYX_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// (`REVIVE_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("VICTORYX_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("REVIVE_HOST_RAM_FLOOR_MB").ok().as_deref()))
 }
 
-/// `VICTORYX_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
+/// `REVIVE_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
 /// (default 768, junk reads as the default).
 fn host_ram_floor_from(value: Option<&str>) -> u64 {
     value
@@ -1159,28 +1159,28 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
-/// `VICTORYX_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
+/// `REVIVE_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
 /// per run, so device creation and the pipeline watchdog see one answer.
 pub(crate) fn d3d12_debug_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| vx_core::switch::on("VICTORYX_D3D12_DEBUG"))
+    *ON.get_or_init(|| vx_core::switch::on("REVIVE_D3D12_DEBUG"))
 }
 
-/// `VICTORYX_D3D12_GBV`: whether GPU-based validation is asked for, which acts
+/// `REVIVE_D3D12_GBV`: whether GPU-based validation is asked for, which acts
 /// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
 pub(crate) fn d3d12_gbv_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| d3d12_debug_on() && vx_core::switch::on("VICTORYX_D3D12_GBV"))
+    *ON.get_or_init(|| d3d12_debug_on() && vx_core::switch::on("REVIVE_D3D12_GBV"))
 }
 
-/// `VICTORYX_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
+/// `REVIVE_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORYX_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("REVIVE_NOTE_BUFFERS").is_some_and(|v| v == "1"))
 }
 
-/// `VICTORYX_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
+/// `REVIVE_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
 /// more as it is made (what it is for, its size, its address on the card),
 /// and one as the host destroys it ([`Gone`]), to name the objects whose
 /// memory a fault report's address lay in: the report lists every range
@@ -1195,7 +1195,7 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
     Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
 }
 
-/// `VICTORYX_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
+/// `REVIVE_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
 /// or more (by the host's allocation size). D3D12 gives a texture no address
 /// on the card: the fault report names its range by the image's size, levels
 /// and format, so its line gives those.
@@ -1596,7 +1596,7 @@ fn bury_with(finished: u64, force_inline: bool) {
 }
 
 /// Immediately offloads an already-settled release-only object to `vx-reaper`
-/// when `VICTORYX_OPT_RELEASE_HELD` is active and within budget; else drops inline.
+/// when `REVIVE_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     if crate::perf_flags::opt_release_held()
         && !crate::cardmem::above_watermark()
@@ -1882,7 +1882,7 @@ struct CardClock {
 }
 
 /// The signal behind one send to a queue, which the card reaches once it
-/// has run the send's lists. With `VICTORYX_CARD_CLOCK_OWN_FENCES=0` (the default)
+/// has run the send's lists. With `REVIVE_CARD_CLOCK_OWN_FENCES=0` (the default)
 /// (batch B10) a title submission is marked by the signal on the host's
 /// fence it sends anyway, and the clock sends no signal of its own for it:
 /// one `Signal` call less on the submitting thread for each submission.
@@ -1935,7 +1935,7 @@ struct ClockState {
     /// Sends noted so far on each queue.
     sent: [u64; 2],
     /// Signals sent so far on each queue's own fence of the clock (all of
-    /// the sends with `VICTORYX_CARD_CLOCK_OWN_FENCES=1`, the others otherwise).
+    /// the sends with `REVIVE_CARD_CLOCK_OWN_FENCES=1`, the others otherwise).
     own: [u64; 2],
     /// Per queue, what its sends noted so far are marked by.
     marks: [ClockMarks; 2],
@@ -1958,7 +1958,7 @@ struct ClockState {
 }
 
 /// Sends went by while the card's clock was not wanted
-/// (`VICTORYX_CARD_CLOCK=auto` with the HUD hidden): `[0]` until the clock
+/// (`REVIVE_CARD_CLOCK=auto` with the HUD hidden): `[0]` until the clock
 /// notes its next send ([`clock_resumed`]), `[1]` until the next frame line
 /// ([`card_clock_line`]), which then says no busy share for a second the
 /// clock did not see all of.
@@ -2213,7 +2213,7 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     // A second with sends the clock did not see (it was not wanted for a
-    // while, `VICTORYX_CARD_CLOCK`) has no busy share: its idle time is short.
+    // while, `REVIVE_CARD_CLOCK`) has no busy share: its idle time is short.
     let unseen = CLOCK_UNSEEN[1].swap(false, Ordering::Relaxed);
     if unseen || !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
@@ -2456,7 +2456,7 @@ impl WorkerCpus {
 
 /// Records the number of logical processors bound to title/frame threads
 /// (`vx_hle::modules::placement`), so adaptive thresholds such as
-/// `VICTORYX_SEND_AS_PREPARED` scale to the actual frame CPU set.
+/// `REVIVE_SEND_AS_PREPARED` scale to the actual frame CPU set.
 pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
@@ -2547,14 +2547,14 @@ pub(crate) unsafe fn uav_barriers_for<'a>(
 }
 
 /// Disables the D3D12 driver's speculative background shader recompilation
-/// threads once gameplay begins (unless `VICTORYX_BG_PROCESSING=1`), keeping
+/// threads once gameplay begins (unless `REVIVE_BG_PROCESSING=1`), keeping
 /// driver background threads from contending with frame rendering. Where they
-/// are left on, `VICTORYX_D3D_BG_WATCH` can hold them back (`crate::d3dbg`).
+/// are left on, `REVIVE_D3D_BG_WATCH` can hold them back (`crate::d3dbg`).
 pub(crate) fn disable_background_processing() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if std::env::var("VICTORYX_BG_PROCESSING").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
-            tracing::info!("host device: D3D12 driver background processing kept enabled (VICTORYX_BG_PROCESSING=1)");
+        if std::env::var("REVIVE_BG_PROCESSING").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
+            tracing::info!("host device: D3D12 driver background processing kept enabled (REVIVE_BG_PROCESSING=1)");
             crate::d3dbg::start();
             return;
         }
@@ -2574,7 +2574,7 @@ pub(crate) fn disable_background_processing() {
                 )
             } {
                 Ok(()) => tracing::info!(
-                    "host device: D3D12 driver background processing disabled for play (VICTORYX_BG_PROCESSING=1 keeps it)"
+                    "host device: D3D12 driver background processing disabled for play (REVIVE_BG_PROCESSING=1 keeps it)"
                 ),
                 Err(e) => {
                     tracing::debug!(error = %e, "host device: SetBackgroundProcessingMode not applied");
@@ -2586,7 +2586,7 @@ pub(crate) fn disable_background_processing() {
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
-/// the debug layer's first error, if any (`VICTORYX_D3D12_DEBUG=1` names
+/// the debug layer's first error, if any (`REVIVE_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
@@ -2607,7 +2607,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
-                "; no debug layer messages (VICTORYX_D3D12_DEBUG=1, where the D3D12 has the layer; \
+                "; no debug layer messages (REVIVE_D3D12_DEBUG=1, where the D3D12 has the layer; \
                  vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and \
                  VKD3D_DEBUG=err)",
             ),
@@ -2688,13 +2688,13 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
 }
 
 /// Whether UMA optimisations apply: a UMA adapter that is AMD, on native
-/// Windows, and not switched off with `VICTORYX_UMA=0`. Intel iGPUs and
+/// Windows, and not switched off with `REVIVE_UMA=0`. Intel iGPUs and
 /// Proton/Steam Deck keep today's behaviour.
 pub(crate) fn uma_scope(uma: bool, amd: bool, wine: bool, off: bool) -> bool {
     uma && amd && !wine && !off
 }
 
-/// Whether `VICTORYX_UMA` says off (`0`, `off`, `false`, `no`; trimmed, any
+/// Whether `REVIVE_UMA` says off (`0`, `off`, `false`, `no`; trimmed, any
 /// case). There is no force-on value.
 pub(crate) fn parse_uma_off(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
@@ -2717,11 +2717,11 @@ pub(crate) fn uma_opt() -> bool {
         return false;
     };
     *OPT.get_or_init(|| {
-        let off = parse_uma_off(std::env::var("VICTORYX_UMA").ok().as_deref());
+        let off = parse_uma_off(std::env::var("REVIVE_UMA").ok().as_deref());
         let on = uma_scope(host.is_uma(), host.is_amd(), on_wine(), off);
         if on {
             tracing::info!(
-                "UMA host: dedicated {} MB, shared {} MB, effective {} MB; UMA optimisations on (VICTORYX_UMA=0 turns them off)",
+                "UMA host: dedicated {} MB, shared {} MB, effective {} MB; UMA optimisations on (REVIVE_UMA=0 turns them off)",
                 host.adapter_memory() >> 20,
                 host.adapter_shared_memory() >> 20,
                 host.effective_gpu_memory() >> 20
@@ -2746,7 +2746,7 @@ pub(crate) fn wb_uploads() -> bool {
 /// less). A smaller card keeps its memory for textures and targets.
 const REBAR_LEAST_VRAM: u64 = 11 << 30;
 
-/// What `VICTORYX_REBAR_OBJECTS` asks for: (`None`: `auto`, default when unset
+/// What `REVIVE_REBAR_OBJECTS` asks for: (`None`: `auto`, default when unset
 /// or empty) by the card's dedicated memory (`>= 11 GiB`), off (`0`), or on (`1`).
 fn rebar_asked(value: Option<&str>) -> Option<bool> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -2768,7 +2768,7 @@ fn rebar_scope(uma: bool, gpu_upload: bool, vram: u64, asked: Option<bool>) -> b
 /// discrete card are in `GPU_UPLOAD` memory (the card's own, which the CPU
 /// maps over a resizable BAR) and written straight from title memory
 /// (`crate::shadow`), as [`wb_uploads`] says of a UMA host; the two are never
-/// both on. The CPU must not read that memory. `VICTORYX_REBAR_OBJECTS=0`
+/// both on. The CPU must not read that memory. `REVIVE_REBAR_OBJECTS=0`
 /// turns it off, `=1` on for cards under [`REBAR_LEAST_VRAM`] too. False
 /// while no host exists (not cached then); cached and said once it does.
 pub(crate) fn rebar_direct_uploads() -> bool {
@@ -2780,7 +2780,7 @@ pub(crate) fn rebar_direct_uploads() -> bool {
         return false;
     };
     *ON.get_or_init(|| {
-        let value = std::env::var("VICTORYX_REBAR_OBJECTS").ok();
+        let value = std::env::var("REVIVE_REBAR_OBJECTS").ok();
         let (uma, gpu_upload, vram) = (host.is_uma(), host.gpu_upload_supported(), host.adapter_memory());
         let on = rebar_scope(uma, gpu_upload, vram, rebar_asked(value.as_deref()));
         let label = value
@@ -2793,7 +2793,7 @@ pub(crate) fn rebar_direct_uploads() -> bool {
             uma,
             gpu_upload,
             vram_mib = vram >> 20,
-            VICTORYX_REBAR_OBJECTS = label,
+            REVIVE_REBAR_OBJECTS = label,
             "buffer objects: small copies written straight into the card's memory over a resizable BAR"
         );
         on
@@ -2885,7 +2885,7 @@ enum RayQueries {
     /// No ray tracing: the run stops before the title stalls or crashes in
     /// its first 3D scene.
     Refused,
-    /// No ray tracing, run anyway (`VICTORYX_ALLOW_NO_RT`).
+    /// No ray tracing, run anyway (`REVIVE_ALLOW_NO_RT`).
     AllowedWithout,
     /// The tier could not be read: the run goes on, host ray tracing off.
     Unknown,
@@ -2898,7 +2898,7 @@ enum RayQueries {
 
 /// The verdict for a device whose ray-tracing tier (`D3D12_RAYTRACING_TIER`,
 /// e.g. 11 for 1.1) is `tier` (`None`: the query failed), given
-/// `VICTORYX_ALLOW_NO_RT`.
+/// `REVIVE_ALLOW_NO_RT`.
 fn ray_queries(tier: Option<i32>, allow_without: bool) -> RayQueries {
     match tier {
         None => RayQueries::Unknown,
@@ -2940,7 +2940,7 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
         "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and ReVIve needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
          This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
-         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. VICTORYX_ALLOW_NO_RT=1 starts \
+         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. REVIVE_ALLOW_NO_RT=1 starts \
          the title anyway, with host ray tracing off.{}",
         tier_text(tier),
         if wine { WINE_TIER } else { "" }
@@ -2957,7 +2957,7 @@ fn ray_queries_partial(wine: bool) -> String {
 }
 
 /// Stops the run on a host device with no ray tracing, unless
-/// `VICTORYX_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
+/// `REVIVE_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
 /// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
 /// when the tier can't be read. Use the same probe result that decided
 /// adapter selection. vx_shader's `Host` makes its own device and is not checked.
@@ -2971,7 +2971,7 @@ fn require_ray_queries(tier: Option<i32>, allow_without: bool) {
         }
         RayQueries::AllowedWithout => tracing::warn!(
             tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (VICTORYX_ALLOW_NO_RT): host ray tracing is off and its work is \
+            "host device: no DXR, run anyway (REVIVE_ALLOW_NO_RT): host ray tracing is off and its work is \
              dropped; expect stalls or a crash in 3D scenes"
         ),
         RayQueries::Refused => {
@@ -3010,7 +3010,7 @@ fn only_a_device_without_ray_tracing_is_refused() {
 #[test]
 fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
     let native = ray_queries_refusal(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0, false);
-    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "VICTORYX_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
+    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "REVIVE_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
         assert!(native.contains(part), "{part:?} in {native}");
     }
     assert!(!native.contains("vkd3d"), "{native}");
@@ -3130,15 +3130,15 @@ fn create() -> windows::core::Result<Host> {
                 Ok(()) => match &layer {
                     Some(l) => {
                         l.EnableDebugLayer();
-                        tracing::info!("D3D12 debug layer: on (VICTORYX_D3D12_DEBUG)");
+                        tracing::info!("D3D12 debug layer: on (REVIVE_D3D12_DEBUG)");
                     }
                     None => tracing::warn!(
-                        "D3D12 debug layer: not available, no interface (VICTORYX_D3D12_DEBUG)"
+                        "D3D12 debug layer: not available, no interface (REVIVE_D3D12_DEBUG)"
                     ),
                 },
-                Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (VICTORYX_D3D12_DEBUG)"),
+                Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (REVIVE_D3D12_DEBUG)"),
             }
-            // GPU-based validation (`VICTORYX_D3D12_GBV`): out-of-range
+            // GPU-based validation (`REVIVE_D3D12_GBV`): out-of-range
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
@@ -3147,10 +3147,10 @@ fn create() -> windows::core::Result<Host> {
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
                     d1.SetEnableGPUBasedValidation(true);
-                    tracing::info!("D3D12 debug layer: GPU-based validation on (VICTORYX_D3D12_GBV)");
+                    tracing::info!("D3D12 debug layer: GPU-based validation on (REVIVE_D3D12_GBV)");
                 } else {
                     tracing::warn!(
-                        "D3D12 debug layer: GPU-based validation not available (VICTORYX_D3D12_GBV)"
+                        "D3D12 debug layer: GPU-based validation not available (REVIVE_D3D12_GBV)"
                     );
                 }
                 if let Ok(d2) = l.cast::<ID3D12Debug2>() {
@@ -3169,12 +3169,12 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (VICTORYX_D3D12_DRED): breadcrumbs and page faults");
+                tracing::info!("device-removed data on (REVIVE_D3D12_DRED): breadcrumbs and page faults");
             } else {
-                tracing::warn!("device-removed data asked (VICTORYX_D3D12_DRED) but this D3D12 gave no settings for it");
+                tracing::warn!("device-removed data asked (REVIVE_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
-        // Streamline, only on explicit opt-in (`VICTORYX_FG_BACKEND=streamline`):
+        // Streamline, only on explicit opt-in (`REVIVE_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
@@ -3211,8 +3211,8 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            let override_wave = std::env::var("VICTORYX_HOST_MAX_WAVE")
-                .or_else(|_| std::env::var("VICTORYX_HOST_WAVE"))
+            let override_wave = std::env::var("REVIVE_HOST_MAX_WAVE")
+                .or_else(|_| std::env::var("REVIVE_HOST_WAVE"))
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .filter(|&w| w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax && w.is_power_of_two());
@@ -3284,12 +3284,12 @@ fn create() -> windows::core::Result<Host> {
         if vx_shader::emit::mesh_wave32_asked() {
             tracing::info!(
                 override_env = ?vx_shader::emit::mesh_wave32_override(),
-                "host device: mesh programs of console 32-lane waves declare WaveSize(32) on RDNA 4 (VICTORYX_MESH_WAVE32=0 disables)"
+                "host device: mesh programs of console 32-lane waves declare WaveSize(32) on RDNA 4 (REVIVE_MESH_WAVE32=0 disables)"
             );
         } else if vx_shader::emit::mesh_wave32_override() == Some(true) {
-            tracing::info!("host device: VICTORYX_MESH_WAVE32 is for AMD RDNA 4 cards only; mesh programs are left as they are");
+            tracing::info!("host device: REVIVE_MESH_WAVE32 is for AMD RDNA 4 cards only; mesh programs are left as they are");
         } else if is_rdna4 && vx_shader::emit::mesh_wave32_override() == Some(false) {
-            tracing::info!("host device: RDNA 4 mesh WaveSize(32) disabled by VICTORYX_MESH_WAVE32=0");
+            tracing::info!("host device: RDNA 4 mesh WaveSize(32) disabled by REVIVE_MESH_WAVE32=0");
         }
         #[cfg(windows)]
         drivercache::start();
@@ -3316,7 +3316,7 @@ fn create() -> windows::core::Result<Host> {
             rdna4 = is_rdna4,
             fast_fp = vx_shader::emit::host_amd_fast_fp(),
             override_env = ?native_f16_override,
-            "host device: native 16-bit shader ops (VICTORYX_HOST_NATIVE_F16=0|1 overrides; NVIDIA Ampere+ and RDNA 4 default on, Turing and older AMD default off)"
+            "host device: native 16-bit shader ops (REVIVE_HOST_NATIVE_F16=0|1 overrides; NVIDIA Ampere+ and RDNA 4 default on, Turing and older AMD default off)"
         );
         if is_nvidia {
             tracing::info!(
@@ -3335,17 +3335,17 @@ fn create() -> windows::core::Result<Host> {
             if programs.starts_with("rdna4-export-except:") {
                 tracing::info!(
                     programs,
-                    "shader translation: RDNA 4 helpers stay until export except for unsafe programs (VICTORYX_NO_LIVE_QUADS=all restores early exit)"
+                    "shader translation: RDNA 4 helpers stay until export except for unsafe programs (REVIVE_NO_LIVE_QUADS=all restores early exit)"
                 );
             } else {
-                tracing::info!(programs, "shader translation: early pixel exit (VICTORYX_NO_LIVE_QUADS)");
+                tracing::info!(programs, "shader translation: early pixel exit (REVIVE_NO_LIVE_QUADS)");
             }
         }
         let unread = vx_shader::emit::no_live_quads_unread();
         if !unread.is_empty() {
             tracing::warn!(
                 ?unread,
-                "VICTORYX_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
+                "REVIVE_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
             );
         }
         if native {
@@ -3481,7 +3481,7 @@ fn preferred_adapter_preserves_no_rt_diagnostic_and_override() {
 /// Require enhanced barriers (#852) before considering a device, then
 /// prefer runnable discrete devices and full DXR within each class.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    let allow_without = vx_core::switch::on("VICTORYX_ALLOW_NO_RT");
+    let allow_without = vx_core::switch::on("REVIVE_ALLOW_NO_RT");
     let mut last_err: Option<windows::core::Error> = None;
     let selected = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok().and_then(|factory| {
         let adapters = (0..).map_while(|idx| {
@@ -3701,21 +3701,21 @@ pub(crate) struct HostList {
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
     /// Recent non-overlapping twin copies recorded while only barriers were
-    /// recorded behind them ([`TwinRepeat`], `VICTORYX_TWIN_TRIM`); live while
+    /// recorded behind them ([`TwinRepeat`], `REVIVE_TWIN_TRIM`); live while
     /// `twin_repeat_live`, which any command of another kind clears.
     twin_repeat: Mutex<TwinRepeat>,
     twin_repeat_live: std::sync::atomic::AtomicBool,
     twin_sync: Mutex<TwinSync>,
     twin_sync_live: std::sync::atomic::AtomicBool,
     /// Execution-ordered depth-twin events and 8-byte upload-scratch predicate
-    /// suballocator for cross-list submission `SetPredication` (`VICTORYX_TWIN_PREDICATE`).
+    /// suballocator for cross-list submission `SetPredication` (`REVIVE_TWIN_PREDICATE`).
     twin_pred: Mutex<TwinPredLog>,
     has_twin_pred: std::sync::atomic::AtomicBool,
     /// Set on first submission of this recording; cleared only in `open()` /
     /// `clear()` so a re-submitted list is never mutated while in flight.
     twin_pred_submitted: std::sync::atomic::AtomicBool,
     /// Deferred `depth -> twin` (`twin_in`) copies waiting for the first
-    /// consuming command (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+    /// consuming command (`REVIVE_TWIN_OVERWRITE_SKIP`).
     pending_twin_in: Mutex<Vec<crate::twin_overwrite::PendingTwinIn>>,
     has_pending_twin_in: std::sync::atomic::AtomicBool,
     /// Depth subresources known to hold undefined bytes since a non-zeroed
@@ -3754,7 +3754,7 @@ pub(crate) struct HostList {
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
     card_budget: OnceLock<Option<ID3D12Resource>>,
-    /// With `VICTORYX_BUDGET_ZERO_AT_CLOSE` (batch B10): this recording's
+    /// With `REVIVE_BUDGET_ZERO_AT_CLOSE` (batch B10): this recording's
     /// close zeroed the card's copy after copying it out and left it common
     /// ([`HostList::card_budget_out`]). Cleared with the recording.
     card_budget_zero_at_close: std::sync::atomic::AtomicBool,
@@ -3778,12 +3778,12 @@ pub(crate) struct HostList {
     /// Fast-path flag indicating `pending_barriers` holds coalesced title barriers.
     has_pending_barriers: std::sync::atomic::AtomicBool,
     /// Coalesced in-list enhanced barriers queued until the next GPU action or
-    /// list close (`VICTORYX_COALESCE_LIST_BARRIERS`, default ON).
+    /// list close (`REVIVE_COALESCE_LIST_BARRIERS`, default ON).
     pending_barriers: Mutex<crate::barriers::Batch>,
     /// What the list holds since it was opened ([`LIST_EMPTY`],
     /// [`LIST_BARRIERS`]: title barrier calls only, [`LIST_COMMANDS`]), for
     /// the fold of barrier-only lists into the submission's prelude
-    /// (`VICTORYX_FOLD_PRELUDES`, [`HostList::barriers_only`]).
+    /// (`REVIVE_FOLD_PRELUDES`, [`HostList::barriers_only`]).
     work: std::sync::atomic::AtomicU8,
     /// The title barrier calls of a list that holds nothing else yet
     /// ([`HostList::note_barriers`]), in their order.
@@ -3844,7 +3844,7 @@ pub(crate) struct HostList {
     notes: Mutex<Vec<Note>>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
-    /// With `VICTORYX_GPU_TIMING`: a GPU timestamp before each noted command
+    /// With `REVIVE_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
@@ -4113,19 +4113,19 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads. With `VICTORYX_DEPTH_PLANE_LEASE` (default
+/// Views of twins the pass reads. With `REVIVE_DEPTH_PLANE_LEASE` (default
 /// ON), slots are leased per recording (`PlaneSlotPool` / `PlaneSlotsLease`)
 /// and returned only after GPU completion via `Deferred::clear` + `retire`; if
 /// all `PLANE_VIEWS` primary slots are in flight, remaining subresources spill
 /// to an on-demand overflow descriptor heap held by the same lease so no mip or
 /// slice is skipped and no view still to be read is overwritten. With
-/// `VICTORYX_DEPTH_PLANE_LEASE=0`, falls back to the ring (`next`).
+/// `REVIVE_DEPTH_PLANE_LEASE=0`, falls back to the ring (`next`).
 const PLANE_VIEWS: u32 = 256;
 
 fn depth_plane_lease_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_DEPTH_PLANE_LEASE").ok().is_some_and(|v| {
+        let on = !std::env::var("REVIVE_DEPTH_PLANE_LEASE").ok().is_some_and(|v| {
             let s = v.trim();
             s == "0"
                 || s.eq_ignore_ascii_case("off")
@@ -4133,7 +4133,7 @@ fn depth_plane_lease_on() -> bool {
                 || s.eq_ignore_ascii_case("no")
         });
         if !on {
-            tracing::info!("depth planes: VICTORYX_DEPTH_PLANE_LEASE=0, using ring slots");
+            tracing::info!("depth planes: REVIVE_DEPTH_PLANE_LEASE=0, using ring slots");
         }
         on
     })
@@ -4924,7 +4924,7 @@ impl TwinCopy {
 }
 
 /// The non-overlapping twin copies a list recorded while nothing but barriers
-/// was recorded behind them (`VICTORYX_TWIN_TRIM`). A copy makes both sides
+/// was recorded behind them (`REVIVE_TWIN_TRIM`). A copy makes both sides
 /// hold the same in its range; while nothing but barriers (or disjoint-slice
 /// twin copies) is recorded behind it (`HostList::twin_repeat_live`, which
 /// every other command clears: [`HostList::mark_work`],
@@ -4975,7 +4975,7 @@ impl TwinRepeat {
 }
 
 /// Execution-ordered depth-twin event on a [`HostList`] for cross-list
-/// submission-time `SetPredication` (`VICTORYX_TWIN_PREDICATE`).
+/// submission-time `SetPredication` (`REVIVE_TWIN_PREDICATE`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TwinPredEvent {
     /// `depth`'s subresources `sub` (or its twin's) may be written.
@@ -5160,7 +5160,7 @@ pub(crate) fn twin_sync_indices(planar: bool, sub: [u32; 6], mips: u32, slices: 
 /// copies each way, the depth planes drawn from their twins, the copies
 /// back into a texture whose depth plane twin no view asked for, and the
 /// exact copies back with only barriers between ([`TwinRepeat`]), found and
-/// not recorded. What `VICTORYX_TWIN_TRIM` could save on a play.
+/// not recorded. What `REVIVE_TWIN_TRIM` could save on a play.
 fn twin_trim_line(frames: f64) {
     use crate::resource::{TRIM_LINE, twin_overwrite_skip, twin_predicate, twin_sync, twin_trim};
     let [
@@ -5185,10 +5185,10 @@ fn twin_trim_line(frames: f64) {
     tracing::info!(
         "depth twins per frame: {:.2} copies into twins, {:.2} into depth textures, {:.2} depth planes drawn from \
          their twins, {:.2} copies back into a depth plane no view asked a twin for, {:.2} exact copies back with only \
-         barriers since the copy the other way ({:.2} of them not recorded; VICTORYX_TWIN_TRIM {}), {:.2} copies into a \
-         twin that still matched ({:.2} of them not recorded; VICTORYX_TWIN_SYNC {}), {:.2} predicated away at \
-         submission (VICTORYX_TWIN_PREDICATE {}), {:.2} elided by full-overwrite dispatch + {:.2} undefined-discard \
-         (VICTORYX_TWIN_OVERWRITE_SKIP {})",
+         barriers since the copy the other way ({:.2} of them not recorded; REVIVE_TWIN_TRIM {}), {:.2} copies into a \
+         twin that still matched ({:.2} of them not recorded; REVIVE_TWIN_SYNC {}), {:.2} predicated away at \
+         submission (REVIVE_TWIN_PREDICATE {}), {:.2} elided by full-overwrite dispatch + {:.2} undefined-discard \
+         (REVIVE_TWIN_OVERWRITE_SKIP {})",
         per(copies_in),
         per(copies_out),
         per(passes),
@@ -5379,7 +5379,7 @@ mod twin_copy_indices_tests {
     }
 }
 
-/// Whether device-removed data is on (`VICTORYX_D3D12_DRED`, in every
+/// Whether device-removed data is on (`REVIVE_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
 /// card came in it, and names what a faulting address lies in. A diagnostics
 /// build notes every command for it ([`HostList::note_op`]); a build
@@ -5389,22 +5389,22 @@ mod twin_copy_indices_tests {
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORYX_D3D12_DRED")
+        std::env::var_os("REVIVE_D3D12_DRED")
             .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
-            && vx_core::switch::on("VICTORYX_D3D12_DRED")
+            && vx_core::switch::on("REVIVE_D3D12_DRED")
     })
 }
 
 /// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
 /// names) without disabling `fold_barriers`/`can_park` or emitting per-draw
-/// markers: enabled by `VICTORYX_D3D12_DRED=hw` or `VICTORYX_D3D12_DRED=1`
+/// markers: enabled by `REVIVE_D3D12_DRED=hw` or `REVIVE_D3D12_DRED=1`
 /// (ported from VODKA Wave 8.1).
 pub(crate) fn dred_hw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORYX_D3D12_DRED")
+        std::env::var_os("REVIVE_D3D12_DRED")
             .is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
-            || vx_core::switch::on("VICTORYX_D3D12_DRED")
+            || vx_core::switch::on("REVIVE_D3D12_DRED")
     })
 }
 
@@ -5423,14 +5423,14 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// all.
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// `VICTORYX_GPU_TIMING`: whether the timing run is on. In every build a
+/// `REVIVE_GPU_TIMING`: whether the timing run is on. In every build a
 /// queue's submissions then wait for the card one by one ([`late`] is off).
 /// In a diagnostics build each list of a submission also runs and is timed
 /// on its own, slow ones logged with their commands (the commands are noted
-/// with `VICTORYX_D3D12_DRED` on). Read once per run.
+/// with `REVIVE_D3D12_DRED` on). Read once per run.
 fn timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| vx_core::switch::on("VICTORYX_GPU_TIMING"))
+    *ON.get_or_init(|| vx_core::switch::on("REVIVE_GPU_TIMING"))
 }
 
 /// [`timing_on`] for the other modules.
@@ -5475,7 +5475,7 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 /// Whether host objects are named: with device-removed data on, whose
 /// report names the allocations a page fault hit; with NVIDIA's Aftermath
 /// on (`crate::aftermath`, a build with the `aftermath` feature), whose dump names the resource a faulting
-/// address lay in, alive or destroyed; or with `VICTORYX_NAME_OBJECTS` on
+/// address lay in, alive or destroyed; or with `REVIVE_NAME_OBJECTS` on
 /// (in every build), for a report taken outside the program: the same dump
 /// through Nsight's crash-dump monitor (under vkd3d-proton the names reach
 /// the driver only with `debug_utils` in `VKD3D_CONFIG`).
@@ -5490,7 +5490,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_hw_on() || aftermath_wanted() || vx_core::switch::on("VICTORYX_NAME_OBJECTS")
+        dred_hw_on() || aftermath_wanted() || vx_core::switch::on("REVIVE_NAME_OBJECTS")
     })
 }
 
@@ -6371,7 +6371,7 @@ struct Deferred {
     /// For `crate::copyback`: the textures the list moved into a write
     /// state, by resource, with their host copies.
     wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
-    /// For `crate::copyback` (`VICTORYX_READBACKS_WHOLE`): when this list is
+    /// For `crate::copyback` (`REVIVE_READBACKS_WHOLE`): when this list is
     /// part of a split title submission, the shared hold for texture readbacks
     /// and whether this part is the submission's last.
     readbacks_held: Option<(std::sync::Arc<crate::copyback::buffers::Held>, bool)>,
@@ -6389,7 +6389,7 @@ struct Deferred {
     budget_zeroed: bool,
     /// A clamp of this recording charged the card's copy of the budget, or
     /// the recording zeroed it: the copy is in the unordered-access state at
-    /// the close, not common (`VICTORYX_BUDGET_ZERO_AT_CLOSE`, batch B10).
+    /// the close, not common (`REVIVE_BUDGET_ZERO_AT_CLOSE`, batch B10).
     budget_charged: bool,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
@@ -6578,7 +6578,7 @@ impl Drop for Deferred {
 }
 
 /// Whether a queue's submissions go to the card without a wait for each:
-/// always but in the timing run (`VICTORYX_GPU_TIMING`, [`timing_on`]), which
+/// always but in the timing run (`REVIVE_GPU_TIMING`, [`timing_on`]), which
 /// waits for every list on its own, in a build without diagnostics too.
 ///
 /// Every submission was prepared, sent, waited for and copied back before
@@ -8644,11 +8644,11 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it.
 /// Raises the calling relay/lander thread to `THREAD_PRIORITY_ABOVE_NORMAL` so
 /// title worker bursts do not preempt flight landing and command-list recycling
-/// (`VICTORYX_RELAY_PRIORITY=0` disables).
+/// (`REVIVE_RELAY_PRIORITY=0` disables).
 fn raise_relay_priority() {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| {
-        !std::env::var("VICTORYX_RELAY_PRIORITY")
+        !std::env::var("REVIVE_RELAY_PRIORITY")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     });
     if !on {
@@ -8717,7 +8717,7 @@ fn drain_landed(timeout: std::time::Duration) -> bool {
     drained
 }
 
-/// `VICTORYX_POOL_GO_FIRST` (default on): called from [`crate::regions::reserved`]
+/// `REVIVE_POOL_GO_FIRST` (default on): called from [`crate::regions::reserved`]
 /// (with zero GPU locks held) when the title reserves a replacement alias pool at
 /// a frame reset / resolution change. Drains retiring render-target pool heaps
 /// before the next pool is allocated so old and new pools do not coexist and
@@ -8739,7 +8739,7 @@ pub(crate) fn replaced_pools_go_first() {
         card_mb_after = used(),
         all_gone = all,
         still_held = held,
-        "alias pool: the replaced one was let go of before the next is made (VICTORYX_POOL_GO_FIRST)"
+        "alias pool: the replaced one was let go of before the next is made (REVIVE_POOL_GO_FIRST)"
     );
 }
 
@@ -9657,7 +9657,7 @@ impl Host {
     }
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send while
-    /// it is wanted (`VICTORYX_CARD_CLOCK`, `crate::submitcpu`
+    /// it is wanted (`REVIVE_CARD_CLOCK`, `crate::submitcpu`
     /// `card_clock_wanted`). While it is not, `None`: sends go by unseen,
     /// with no signal of the clock's behind them ([`CLOCK_UNSEEN`]).
     fn card_clock(&self) -> Option<&'static CardClock> {
@@ -9797,7 +9797,7 @@ impl Host {
         out
     }
 
-    /// With `VICTORYX_FOLD_PRELUDES`: the prelude work collected since the
+    /// With `REVIVE_FOLD_PRELUDES`: the prelude work collected since the
     /// last list sent ([`fold`]), recorded in order into one of the small
     /// lists of the queue's kind ([`Host::sync_kind`]), closed and put into
     /// `lists`; kept, with the host copies its fills read, until submission
@@ -9930,7 +9930,7 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    /// Unified path (`VICTORYX_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
+    /// Unified path (`REVIVE_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
@@ -11070,7 +11070,7 @@ impl Host {
     }
 
     /// [`Host::card_sent`] for a send that signalled `mark` on host queue
-    /// `queue` right behind its lists: with `VICTORYX_CARD_CLOCK_OWN_FENCES=0`
+    /// `queue` right behind its lists: with `REVIVE_CARD_CLOCK_OWN_FENCES=0`
     /// the clock watches that signal instead of sending one of its own.
     fn card_sent_at(&self, queue: usize, mark: ClockMark) {
         self.card_noted(queue, (!crate::submitcpu::card_clock_own_fences()).then_some(mark));
@@ -12669,7 +12669,7 @@ impl Host {
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks: Vec<u64> = Vec::with_capacity(ends.len());
         let mut start = 0;
-        // `VICTORYX_GROUP_MARK_REUSE`: an end with no list since the last
+        // `REVIVE_GROUP_MARK_REUSE`: an end with no list since the last
         // takes its value (`fold::plan_group_actions`).
         for action in fold::plan_group_actions(ends, crate::submitcpu::group_mark_reuse()) {
             match action {
@@ -12779,7 +12779,7 @@ impl Host {
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
     /// goes behind every compute flight in the air first
     /// ([`Host::graphics_send`]): a list that holds nothing of the tiles
-    /// may still run there; with `VICTORYX_UNMAP_AFTER_COPIES=1` (default
+    /// may still run there; with `REVIVE_UNMAP_AFTER_COPIES=1` (default
     /// off), also behind every upload sent to the copy queue so far
     /// ([`Host::behind_copies`]): an upload still in flight into a chunk must
     /// not see its tiles taken out and handed to another chunk. That race is
@@ -12852,7 +12852,7 @@ impl Host {
 
     /// Joins active `COMPUTE` readers and overlapping `copy_queue` geometry
     /// writes on `queues[GRAPHICS]` before unmapping sparse tiles
-    /// (`VICTORYX_SPARSE_GEOM_SYNC`). Returns `(compute_fence_val, copy_fence_val)`
+    /// (`REVIVE_SPARSE_GEOM_SYNC`). Returns `(compute_fence_val, copy_fence_val)`
     /// for multi-queue fence-gated retirement.
     pub(crate) fn sparse_unmaps_send(
         &self,
@@ -12888,7 +12888,7 @@ impl Host {
     }
 
     /// Orders `queues[GRAPHICS]` behind overlapping `copy_queue` geometry
-    /// writes before mapping new sparse tiles (`VICTORYX_SPARSE_GEOM_SYNC`),
+    /// writes before mapping new sparse tiles (`REVIVE_SPARSE_GEOM_SYNC`),
     /// and marks `sends_made` so `COMPUTE` consumers wait via [`Host::sends_signal`].
     pub(crate) fn sparse_maps_send(
         &self,
@@ -13038,17 +13038,17 @@ impl Host {
     /// (`FEED_DIRECT`): with it, ordering the remaining uploads behind the host queues cost
     /// 8 to 12% of the frame rate on the fixed route and its waits made most of the hitches
     /// ("too many in flight": hitch time 3.6 s ordered against 0.6 s not, 2 runs each on a
-    /// 7800X3D + RX 9070 XT). `VICTORYX_PIECES_COPY_UNORDERED=0` orders them.
+    /// 7800X3D + RX 9070 XT). `REVIVE_PIECES_COPY_UNORDERED=0` orders them.
     /// Ported from MrEikka/jaxe (`251ce4f5`, GPL-3.0-or-later).
     fn copies_behind_queues(&self) {
         static STATE: Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = Mutex::new(None);
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| {
-            let off = !std::env::var("VICTORYX_PIECES_COPY_UNORDERED")
+            let off = !std::env::var("REVIVE_PIECES_COPY_UNORDERED")
                 .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
             tracing::info!(
                 ordered = !off,
-                "copy queue: uploads put behind the host queues' work only with VICTORYX_PIECES_COPY_UNORDERED=0"
+                "copy queue: uploads put behind the host queues' work only with REVIVE_PIECES_COPY_UNORDERED=0"
             );
             off
         });
@@ -13089,7 +13089,7 @@ impl Host {
                     ));
                 }
             }
-            // Test (`VICTORYX_PIECES_COPY_CPU_WAIT=1`): the CPU waits for the
+            // Test (`REVIVE_PIECES_COPY_CPU_WAIT=1`): the CPU waits for the
             // value too, so nothing of the host queue is in flight when the
             // copies are sent. Stalls the submission; tells whether the debug
             // layer's 1047 counts the queue's wait.
@@ -13108,11 +13108,11 @@ impl Host {
         fn cpu_wait() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| {
-                let on = std::env::var("VICTORYX_PIECES_COPY_CPU_WAIT")
+                let on = std::env::var("REVIVE_PIECES_COPY_CPU_WAIT")
                     .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
                 if on {
                     tracing::info!(
-                        "VICTORYX_PIECES_COPY_CPU_WAIT: the CPU waits for the host queues before each upload (test)"
+                        "REVIVE_PIECES_COPY_CPU_WAIT: the CPU waits for the host queues before each upload (test)"
                     );
                 }
                 on
@@ -13527,7 +13527,7 @@ impl Host {
     /// bottom-of-pipe writes (`deferred.writes`, optionally with
     /// `ends_at_write`). On the late path such a list can be elided from
     /// `ExecuteCommandLists` while preserving its exact fence group mark and
-    /// `Late::Write` entries, letting `VICTORYX_GROUP_MARK_REUSE` collapse
+    /// `Late::Write` entries, letting `REVIVE_GROUP_MARK_REUSE` collapse
     /// consecutive write marks without executing an empty command list.
     fn list_writes_only(list: &HostList) -> bool {
         if list.has_gpu_work.load(Ordering::Relaxed)
@@ -13843,10 +13843,10 @@ impl Host {
         // for the frame line (`crate::submitcpu`).
         let (mut prelude_lists, mut behind_lists) = (0usize, 0usize);
         // The lists whose budget copy takes part in the zero at close
-        // (`VICTORYX_BUDGET_ZERO_AT_CLOSE`), told the submission once sent.
+        // (`REVIVE_BUDGET_ZERO_AT_CLOSE`), told the submission once sent.
         let mut budget_sent: Vec<&HostList> = Vec::new();
         let mut budget_wait: u64 = 0;
-        // `VICTORYX_FOLD_PRELUDES` (`fold`): the work of the lists of ours
+        // `REVIVE_FOLD_PRELUDES` (`fold`): the work of the lists of ours
         // ahead of title lists is collected while title lists are not sent
         // and goes into one list of ours ahead of the next one sent or of a
         // group's end; title lists of barrier calls only fold into it. A
@@ -13965,7 +13965,7 @@ impl Host {
                 }
                 !action.send
             } else {
-                // With `VICTORYX_MERGE_PRELUDES=1` the title's waits recorded
+                // With `REVIVE_MERGE_PRELUDES=1` the title's waits recorded
                 // again go first in the list's prelude where it has one: one
                 // list of ours ahead of the title's instead of two.
                 let merged = sync
@@ -14378,7 +14378,7 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
-        // Diagnostics: each list on its own, timed (`VICTORYX_GPU_TIMING`).
+        // Diagnostics: each list on its own, timed (`REVIVE_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
             firsts
@@ -14591,7 +14591,7 @@ impl Host {
         None
     }
 
-    /// With `VICTORYX_D3D12_DRED`: the faulting address and the allocations
+    /// With `REVIVE_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
     /// at and what the draws and dispatches in flight there run (the whole
@@ -14645,7 +14645,7 @@ impl Host {
                 // (0x887A0004), which reads like the removal's reason: it is not.
                 Err(_) if !dred_hw_on() => {
                     text.push_str(
-                        "; no breadcrumbs: device-removed data is off (VICTORYX_D3D12_DRED=hw or =1 records the command \
+                        "; no breadcrumbs: device-removed data is off (REVIVE_D3D12_DRED=hw or =1 records the command \
                          each list stopped at and the faulting address)",
                     );
                     return text;
@@ -15543,7 +15543,7 @@ impl HostList {
 
     /// Per-subresource host layouts of `copy` established by this command list's
     /// own entries, for bracketing an in-list layer copy read while keeping
-    /// `LAYOUT_SHADER_RESOURCE` intact (`VICTORYX_KEEP_SRV_LAYOUT=1`).
+    /// `LAYOUT_SHADER_RESOURCE` intact (`REVIVE_KEEP_SRV_LAYOUT=1`).
     ///
     /// Returns `None` if any subresource was not transitioned in this list
     /// (its layout at execution time depends on submission order and cannot be
@@ -15823,7 +15823,7 @@ impl HostList {
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
     ///
-    /// With `VICTORYX_TWIN_TRIM`, neither the copy nor the pass where this
+    /// With `REVIVE_TWIN_TRIM`, neither the copy nor the pass where this
     /// is the exact copy back of a twin copy recorded with only barriers
     /// (or disjoint-slice twin copies) between ([`TwinRepeat`]): no shader,
     /// draw, clear or copy wrote either side since, so the depth texture
@@ -15894,7 +15894,7 @@ impl HostList {
         !self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// At submission with `VICTORYX_FOLD_PRELUDES`: the fills done on the
+    /// At submission with `REVIVE_FOLD_PRELUDES`: the fills done on the
     /// card ([`fill_late`]) ahead of this list, taken for the submission's
     /// prelude work ([`Host::flush_prelude`]). What they read goes into
     /// `noted`. Their scratch chunks stay the list's own until its reset.
@@ -15917,7 +15917,7 @@ impl HostList {
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
     ///
-    /// With `sync` (`VICTORYX_MERGE_PRELUDES`, batch B10) the title's waits
+    /// With `sync` (`REVIVE_MERGE_PRELUDES`, batch B10) the title's waits
     /// for earlier work, recorded again for a list submitted again
     /// ([`Host::sync_list`]), go first in it: the same global barrier ahead
     /// of the same copies, in one list of ours instead of two. The caller
@@ -16052,7 +16052,7 @@ impl HostList {
     }
 
     /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
-    /// Under `VICTORYX_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
+    /// Under `REVIVE_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
     /// with D3D12's `D3D12_AUTO_BREADCRUMB_OP_SETMARKER` breadcrumb history.
     pub(crate) fn pix_set_marker(&self, name: &str) {
         let notes = dred_on().then(|| self.notes.lock().unwrap_or_else(|e| e.into_inner()));
@@ -16202,7 +16202,7 @@ impl HostList {
     /// (`colour`) or back is the exact copy the other way of an active
     /// [`TwinRepeat`] slice with only barriers (or disjoint-slice twin copies)
     /// recorded between: the two hold the same in that range, so the copy
-    /// changes nothing. Counted; with `VICTORYX_TWIN_TRIM` the matching slice
+    /// changes nothing. Counted; with `REVIVE_TWIN_TRIM` the matching slice
     /// entry is consumed and the copy is not recorded (`true`).
     fn twin_repeat_skips(
         &self,
@@ -16681,7 +16681,7 @@ impl HostList {
     }
 
     /// Whether the twin still holds what `depth` does in `sub`. Counted;
-    /// true only with `VICTORYX_TWIN_SYNC`.
+    /// true only with `REVIVE_TWIN_SYNC`.
     fn twin_sync_skips(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -16732,7 +16732,7 @@ impl HostList {
     /// A title barrier call (or the title's wait for earlier work) queued on
     /// the list ([`HostList::queue_barriers`]): kept, in order, while the
     /// list holds nothing but such calls, for a fold of their barriers into
-    /// the submission's prelude list (`VICTORYX_FOLD_PRELUDES`). Ported from
+    /// the submission's prelude list (`REVIVE_FOLD_PRELUDES`). Ported from
     /// `skuza-oss/vodka` (`note_barriers`, GPL-3.0-or-later).
     pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
         if !crate::submitcpu::fold_preludes() || (globals.is_empty() && textures.is_empty()) {
@@ -17181,7 +17181,7 @@ impl HostList {
     }
 
     /// Marks this list as part of a split title submission whose texture
-    /// readbacks are deferred to its last part (`VICTORYX_READBACKS_WHOLE`).
+    /// readbacks are deferred to its last part (`REVIVE_READBACKS_WHOLE`).
     pub(crate) fn hold_readbacks(&self, held: std::sync::Arc<crate::copyback::buffers::Held>, last: bool) {
         self.deferred().readbacks_held = Some((held, last));
     }
@@ -17498,7 +17498,7 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     ///
-    /// With `VICTORYX_BUDGET_ZERO_AT_CLOSE` (batch B10) the copy is zeroed
+    /// With `REVIVE_BUDGET_ZERO_AT_CLOSE` (batch B10) the copy is zeroed
     /// here too, after the copy out, for the list's next recording: the
     /// zero and its two transitions move from before the first clamp, in
     /// the middle of the title's work, to the end of the list, next to the
@@ -18103,7 +18103,7 @@ struct Gathered {
     to: usize,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
-    /// With `VICTORYX_ASK_WHY=1`: the plain refreshes (address, bytes, who
+    /// With `REVIVE_ASK_WHY=1`: the plain refreshes (address, bytes, who
     /// asked) and the exact ones (`crate::askwhy`), in order.
     #[cfg(feature = "diagnostics")]
     members: Vec<(usize, usize, Ask)>,
@@ -18495,7 +18495,7 @@ fn removed_relay_lists<'a>(flights: &[&'a Flight], what: &str) -> Vec<&'a HostLi
 /// pipelines (the title's programs it binds, and of the layer's own passes
 /// the host ray-tracing builds and position copies) and, for the
 /// first `noted` flights in a diagnostics build, the commands it noted
-/// (`VICTORYX_D3D12_DRED`). `what` heads every line; `error` says them as
+/// (`REVIVE_D3D12_DRED`). `what` heads every line; `error` says them as
 /// errors, else as warnings.
 fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     macro_rules! say {
@@ -18611,7 +18611,7 @@ fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) {
 }
 
 /// How long a wait for the card may last before the run ends with a report
-/// (`VICTORYX_CARD_WAIT_BOUND_S`, whole seconds; unset or 0: no bound).
+/// (`REVIVE_CARD_WAIT_BOUND_S`, whole seconds; unset or 0: no bound).
 ///
 /// Why: a hung shader ends through the driver's timeout and our removal
 /// check, but a fence that nothing will ever signal (a cross-queue bug of
@@ -18625,15 +18625,15 @@ fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) {
 fn card_wait_bound() -> Option<std::time::Duration> {
     static BOUND: OnceLock<Option<std::time::Duration>> = OnceLock::new();
     *BOUND.get_or_init(|| {
-        let bound = parse_card_wait_bound_s(std::env::var("VICTORYX_CARD_WAIT_BOUND_S").ok().as_deref());
+        let bound = parse_card_wait_bound_s(std::env::var("REVIVE_CARD_WAIT_BOUND_S").ok().as_deref());
         if let Some(bound) = bound {
-            tracing::info!(s = bound.as_secs(), "card waits end the run after VICTORYX_CARD_WAIT_BOUND_S");
+            tracing::info!(s = bound.as_secs(), "card waits end the run after REVIVE_CARD_WAIT_BOUND_S");
         }
         bound
     })
 }
 
-/// `VICTORYX_CARD_WAIT_BOUND_S`'s bound: a whole number of seconds above 0,
+/// `REVIVE_CARD_WAIT_BOUND_S`'s bound: a whole number of seconds above 0,
 /// padding allowed; anything else is no bound.
 fn parse_card_wait_bound_s(value: Option<&str>) -> Option<std::time::Duration> {
     let s: u64 = value?.trim().parse().ok()?;
@@ -18663,7 +18663,7 @@ fn card_wait_bound_check(what: &str, started: std::time::Instant) {
     }
     crate::stall::say(&format!("{what} waited {} s for the card", bound.as_secs()));
     fail(format_args!(
-        "{what} waited {} s for the card without an end (VICTORYX_CARD_WAIT_BOUND_S){stand}",
+        "{what} waited {} s for the card without an end (REVIVE_CARD_WAIT_BOUND_S){stand}",
         bound.as_secs()
     ));
 }
@@ -18673,7 +18673,7 @@ fn card_wait_bound_check(what: &str, started: std::time::Instant) {
 /// again when it ends): a title that stops making frames with no other
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]). With `VICTORYX_CARD_WAIT_BOUND_S`
+/// after that ends the run ([`wait_long`]). With `REVIVE_CARD_WAIT_BOUND_S`
 /// a wait past the bound ends the run with a report
 /// ([`card_wait_bound_check`]; in diagnostics builds after the 10 s line).
 fn wait_card(event: HANDLE, what: &'static str) {
@@ -19110,7 +19110,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 3;
 
 /// The swap chain's back buffers: [`BUFFERS`] (3 by default for smoother
-/// triple-buffered pacing; `VICTORYX_SWAPCHAIN_BUFFERS=2|3` overrides), or more
+/// triple-buffered pacing; `REVIVE_SWAPCHAIN_BUFFERS=2|3` overrides), or more
 /// where Streamline's frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
     if crate::slfg::ready() {
@@ -19118,7 +19118,7 @@ fn buffers() -> u32 {
     }
     static COUNT: OnceLock<u32> = OnceLock::new();
     *COUNT.get_or_init(|| {
-        std::env::var("VICTORYX_SWAPCHAIN_BUFFERS")
+        std::env::var("REVIVE_SWAPCHAIN_BUFFERS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&n| (2..=4).contains(&n))
@@ -19137,13 +19137,13 @@ static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 /// Whether the layer's own lists that run ahead of a submission on the graphics queue (the
 /// textures' uploads and the mip handles' copies) go to it in the submission's own
-/// `ExecuteCommandLists` (`VICTORYX_SENDS_WITH`, on unless `0`), each in one of its own
+/// `ExecuteCommandLists` (`REVIVE_SENDS_WITH`, on unless `0`), each in one of its own
 /// otherwise. The card stood still for 0.1 to 0.2 ms behind each such call though the next was
-/// queued 20 ms before (an RX 9070 XT, `VICTORYX_CARD_TIMES`). After `BOGDY_COALESCE_SENDS` of
+/// queued 20 ms before (an RX 9070 XT, `REVIVE_CARD_TIMES`). After `BOGDY_COALESCE_SENDS` of
 /// ByBogdy/victory-bogdy V2.4 (GPL-3.0-or-later).
 fn sends_with() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_SENDS_WITH").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("REVIVE_SENDS_WITH").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The closed lists that go to the graphics queue with a submission's, ahead of them
@@ -19185,7 +19185,7 @@ fn copies_before_all(list: &ID3D12GraphicsCommandList) {
     }
 }
 
-/// When the swap chain presents on a queue of its own (`VICTORYX_PRESENT_QUEUE`,
+/// When the swap chain presents on a queue of its own (`REVIVE_PRESENT_QUEUE`,
 /// [`Host::present_queue`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnQueue {
@@ -19222,7 +19222,7 @@ impl OwnQueue {
 
 fn own_queue_mode() -> OwnQueue {
     static MODE: OnceLock<OwnQueue> = OnceLock::new();
-    *MODE.get_or_init(|| parse_own_queue(std::env::var("VICTORYX_PRESENT_QUEUE").ok().as_deref()))
+    *MODE.get_or_init(|| parse_own_queue(std::env::var("REVIVE_PRESENT_QUEUE").ok().as_deref()))
 }
 
 /// Whether a queue of the swap chain's own is made at all.
@@ -19297,7 +19297,7 @@ impl PresentQueue {
             Ok(p) => {
                 tracing::info!(
                     "swap chain: presents on a queue of its own (high priority), so that frame generation's pictures \
-                     reach the screen at their times (VICTORYX_PRESENT_QUEUE=0: on the graphics queue); unset, only while \
+                     reach the screen at their times (REVIVE_PRESENT_QUEUE=0: on the graphics queue); unset, only while \
                      frames are generated"
                 );
                 Some(p)
@@ -19870,11 +19870,11 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND, proxy_chain: Option<&IDXGISwapChain3>) {
-        // The title's own frames (not the generated ones), for `VICTORYX_BENCH`:
+        // The title's own frames (not the generated ones), for `REVIVE_BENCH`:
         // one relaxed load while no measurement window is open.
         crate::bench_frames::record_present();
         // batch B8: a slow frame makes the pipelines made in play stand back
-        // (`VICTORYX_WARM_BACKOFF_MS`); one load while that is off.
+        // (`REVIVE_WARM_BACKOFF_MS`); one load while that is off.
         crate::pipeline::note_present();
         self.frame_at_with(hwnd, std::time::Instant::now(), proxy_chain);
     }
@@ -20296,10 +20296,10 @@ impl Meter {
 }
 
 /// The release this executable was built as, for the window's caption and the log: what
-/// `VICTORYX_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
+/// `REVIVE_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
 /// "dev" for any other build.
 pub fn build_name() -> &'static str {
-    match option_env!("VICTORYX_BUILD") {
+    match option_env!("REVIVE_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),
         _ => "dev",
     }
@@ -20727,7 +20727,7 @@ mod meter_tests {
 
     /// Set in the process [`a_debug_second_leaves_the_host_uncreated`]
     /// starts again for itself.
-    const UNCREATED_CHILD: &str = "VICTORYX_METER_TEST_UNCREATED_CHILD";
+    const UNCREATED_CHILD: &str = "REVIVE_METER_TEST_UNCREATED_CHILD";
 
     /// A logged second at debug level, with the card's times asked for,
     /// creates no host device: its lines read the card's figures only from
@@ -20757,8 +20757,8 @@ mod meter_tests {
             let first = line(&lines, "10.0 fps, 100.0 ms/frame ");
             assert!(first.contains("CPU and GPU work unavailable for the first window"));
             line(&lines, "times between presents over 10 frames: ");
-            line(&lines, "the card's time by what ran (VICTORYX_CARD_TIMES), partial, may include earlier work across 10 frames: ");
-            line(&lines, "the card's time by what ran (VICTORYX_CARD_TIMES), per frame over 10 frames: ");
+            line(&lines, "the card's time by what ran (REVIVE_CARD_TIMES), partial, may include earlier work across 10 frames: ");
+            line(&lines, "the card's time by what ran (REVIVE_CARD_TIMES), per frame over 10 frames: ");
             assert!(budget.starts_with("; the card's budget: "), "{budget}");
             assert!(
                 HOST.get().is_none(),
@@ -20773,7 +20773,7 @@ mod meter_tests {
                 "--test-threads=1",
             ])
             .env(UNCREATED_CHILD, "1")
-            .env("VICTORYX_CARD_TIMES", "1")
+            .env("REVIVE_CARD_TIMES", "1")
             .output()
             .expect("the test binary started again");
         let said = format!(
@@ -21055,7 +21055,7 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         // batch B4: the presented size bounds the split of large indirect
-        // dispatches (`VICTORYX_SMART_SPLIT`); one load once it is known.
+        // dispatches (`REVIVE_SMART_SPLIT`); one load once it is known.
         crate::indirect::note_render_size(own.0, own.1);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if vx_core::NATIVE_OUTPUT.get() == Some(&own) {
@@ -21419,7 +21419,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("VICTORYX_NO_TEARING")
+            let no_tearing = std::env::var("REVIVE_NO_TEARING")
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
@@ -21521,10 +21521,10 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`VICTORYX_DISPLAY_MODE=borderless|fullscreen|windowed`)
+            // Apply startup display mode (`REVIVE_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("VICTORYX_DISPLAY_MODE")
+            let display_mode = std::env::var("REVIVE_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
                 .unwrap_or_default()
                 .trim()
@@ -22116,7 +22116,7 @@ impl Host {
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
-    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `VICTORYX_CVV=1`) on
+    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `REVIVE_CVV=1`) on
     /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
     /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
     /// Whether the host supports CPU-visible card-mapped buffers (`GPU_UPLOAD`
@@ -22604,7 +22604,7 @@ impl Host {
     }
 
     /// [`Host::uav_buffer_in_heap`] in a caller-selected `heap_type`
-    /// (for example `D3D12_HEAP_TYPE_GPU_UPLOAD` for `VICTORYX_FEED_DIRECT`).
+    /// (for example `D3D12_HEAP_TYPE_GPU_UPLOAD` for `REVIVE_FEED_DIRECT`).
     /// Ported from MrEikka/jaxe (GPL-3.0-or-later).
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap_of(
@@ -22682,7 +22682,7 @@ impl Host {
 
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
-/// `VICTORYX_D3D12_DRED`).
+/// `REVIVE_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
@@ -22992,10 +22992,10 @@ static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// monitor ([`Borderless::stays_short`]).
 #[derive(Clone, Copy)]
 struct Borderless {
-    /// `VICTORYX_BORDERLESS_EXACT`: always cover the whole monitor.
+    /// `REVIVE_BORDERLESS_EXACT`: always cover the whole monitor.
     exact: bool,
-    /// A swap chain bigger than the monitor, or `VICTORYX_NO_TEARING` /
-    /// `VICTORYX_BORDERLESS_COMPOSED`.
+    /// A swap chain bigger than the monitor, or `REVIVE_NO_TEARING` /
+    /// `REVIVE_BORDERLESS_COMPOSED`.
     composed: bool,
     /// Running under Wine ([`on_wine`]).
     wine: bool,
@@ -23051,9 +23051,9 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
-        // dimensions (or opted in via VICTORYX_NO_TEARING=1 / VICTORYX_BORDERLESS_COMPOSED=1),
+        // dimensions (or opted in via REVIVE_NO_TEARING=1 / REVIVE_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
-        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with VICTORYX_BORDERLESS_EXACT=1.
+        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with REVIVE_BORDERLESS_EXACT=1.
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         let env_on = |name: &str| {
@@ -23062,10 +23062,10 @@ fn switch_borderless(hwnd: HWND) {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("VICTORYX_NO_TEARING")
-            || env_on("VICTORYX_BORDERLESS_COMPOSED");
+            || env_on("REVIVE_NO_TEARING")
+            || env_on("REVIVE_BORDERLESS_COMPOSED");
         let short = Borderless {
-            exact: env_on("VICTORYX_BORDERLESS_EXACT"),
+            exact: env_on("REVIVE_BORDERLESS_EXACT"),
             composed,
             wine: on_wine(),
         }
@@ -23198,7 +23198,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
 /// controller input via GameInput/XInput does not reset Windows' display idle
 /// timer, so playing on a pad alone could sleep the monitor mid-game. The state
 /// is per-thread, so a dedicated thread sets it once and parks for the run.
-/// `VICTORYX_KEEP_DISPLAY_ON=0` leaves Windows' timers untouched.
+/// `REVIVE_KEEP_DISPLAY_ON=0` leaves Windows' timers untouched.
 /// Ported from `iceboerg00/larp-amd` (`3b762b79`, GPL-3.0-or-later).
 fn keep_display_on() {
     #[link(name = "kernel32")]
@@ -23210,7 +23210,7 @@ fn keep_display_on() {
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     static ASKED: std::sync::Once = std::sync::Once::new();
     ASKED.call_once(|| {
-        if std::env::var("VICTORYX_KEEP_DISPLAY_ON")
+        if std::env::var("REVIVE_KEEP_DISPLAY_ON")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
         {
             return;
@@ -23393,11 +23393,11 @@ pub(crate) mod wait_test_support;
 mod switch_tests {
     /// Set in the process [`child`] starts, to what that process expects
     /// the switches to read as: `on` or `off`.
-    const EXPECT: &str = "VICTORYX_SWITCH_TEST_EXPECT";
+    const EXPECT: &str = "REVIVE_SWITCH_TEST_EXPECT";
 
     /// The switches under test: read once per process, so each value is
     /// tried in a process of its own.
-    const SWITCHES: [&str; 2] = ["VICTORYX_D3D12_DRED", "VICTORYX_NAME_OBJECTS"];
+    const SWITCHES: [&str; 2] = ["REVIVE_D3D12_DRED", "REVIVE_NAME_OBJECTS"];
 
     /// Starts this test binary again for this test, with every switch set to
     /// `value`, and returns what it printed if it passed.
@@ -23435,12 +23435,12 @@ mod switch_tests {
     fn set_switches_read_by_their_words() {
         match std::env::var(EXPECT).as_deref() {
             Ok("on") => {
-                assert!(super::dred_on(), "VICTORYX_D3D12_DRED");
-                assert!(super::names_on(), "VICTORYX_NAME_OBJECTS");
+                assert!(super::dred_on(), "REVIVE_D3D12_DRED");
+                assert!(super::names_on(), "REVIVE_NAME_OBJECTS");
             }
             Ok("off") => {
-                assert!(!super::dred_on(), "VICTORYX_D3D12_DRED");
-                assert!(!super::names_on(), "VICTORYX_NAME_OBJECTS");
+                assert!(!super::dred_on(), "REVIVE_D3D12_DRED");
+                assert!(!super::names_on(), "REVIVE_NAME_OBJECTS");
             }
             Ok(other) => panic!("{EXPECT} is {other:?}"),
             Err(_) => {
@@ -23460,10 +23460,10 @@ mod switch_tests {
 #[cfg(test)]
 mod timing_switch_tests {
     /// Set in the process [`child`] starts, to what that process expects
-    /// `VICTORYX_GPU_TIMING` to read as: `on` or `off`.
-    const EXPECT: &str = "VICTORYX_SWITCH_TEST_EXPECT";
+    /// `REVIVE_GPU_TIMING` to read as: `on` or `off`.
+    const EXPECT: &str = "REVIVE_SWITCH_TEST_EXPECT";
 
-    /// Starts this test binary again for this test, with `VICTORYX_GPU_TIMING`
+    /// Starts this test binary again for this test, with `REVIVE_GPU_TIMING`
     /// set to `value` (the switch is read once per process, so each value is
     /// tried in a process of its own), and returns what it printed if it
     /// did not pass.
@@ -23475,7 +23475,7 @@ mod timing_switch_tests {
                 "--test-threads=1",
             ])
             .env(EXPECT, expect)
-            .env("VICTORYX_GPU_TIMING", value)
+            .env("REVIVE_GPU_TIMING", value)
             .output()
             .expect("the test binary started again");
         let said = format!(
@@ -23491,7 +23491,7 @@ mod timing_switch_tests {
         }
     }
 
-    /// `VICTORYX_GPU_TIMING=0`, `off`, `false`, `no` and an empty value leave
+    /// `REVIVE_GPU_TIMING=0`, `off`, `false`, `no` and an empty value leave
     /// late submission on, as unset does, where they once turned it off in
     /// every build; `1` and `on` turn it off.
     #[test]
@@ -23539,12 +23539,12 @@ mod initialized_host_tests {
 
     #[test]
     fn early_fence_wait_does_not_create_a_host() {
-        // `VICTORYX_GPU_TIMING=0` makes `late()` true in the process of its own, so
+        // `REVIVE_GPU_TIMING=0` makes `late()` true in the process of its own, so
         // `settle_now` reaches its `host_if_initialized()` branch.
         super::alone_in_process::alone(
             module_path!(),
             "early_fence_wait_does_not_create_a_host",
-            &[("VICTORYX_GPU_TIMING", "0")],
+            &[("REVIVE_GPU_TIMING", "0")],
             || {
                 assert!(late());
                 assert!(HOST.get().is_none());
@@ -24418,7 +24418,7 @@ impl Drop for SweepGuard<'_> {
 /// single command list with `D3D12_BARRIER_TYPE_GLOBAL` enhanced barriers.
 /// Defaults to `false` on AMD GPUs (avoiding `0x887A0006` SDMA COPY-queue hangs;
 /// `larpcity/larp` #2593 / `Androtim/MiniXS` #567) and `true` on NVIDIA/Intel.
-/// `VICTORYX_COPY_ENHANCED_BARRIER=1|0` overrides.
+/// `REVIVE_COPY_ENHANCED_BARRIER=1|0` overrides.
 fn copy_enhanced_barrier_enabled_for(asked: Option<bool>, is_amd: bool) -> bool {
     asked.unwrap_or(!is_amd)
 }
@@ -24426,7 +24426,7 @@ fn copy_enhanced_barrier_enabled_for(asked: Option<bool>, is_amd: bool) -> bool 
 fn copy_enhanced_barrier_enabled(is_amd: bool) -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        std::env::var_os("VICTORYX_COPY_ENHANCED_BARRIER").and_then(|v| {
+        std::env::var_os("REVIVE_COPY_ENHANCED_BARRIER").and_then(|v| {
             let s = v.to_string_lossy();
             match s.trim().to_ascii_lowercase().as_str() {
                 "1" | "on" | "true" | "yes" => Some(true),
@@ -24715,7 +24715,7 @@ mod uma_tests {
         assert!(!uma_scope(false, true, false, false)); // discrete AMD
         assert!(!uma_scope(true, false, false, false)); // Intel iGPU
         assert!(!uma_scope(true, true, true, false)); // APU under Wine
-        assert!(!uma_scope(true, true, false, true)); // VICTORYX_UMA=0
+        assert!(!uma_scope(true, true, false, true)); // REVIVE_UMA=0
     }
 
     #[test]
@@ -25300,15 +25300,15 @@ mod sent_with_tests {
 
 // batch B4
 /// Whether tile unmaps go behind the copy queue's uploads ([`Host::tiles_send`]): only when
-/// `VICTORYX_UNMAP_AFTER_COPIES` is `1` or `on`. Off by default: it is a queue wait whose race
+/// `REVIVE_UNMAP_AFTER_COPIES` is `1` or `on`. Off by default: it is a queue wait whose race
 /// is not seen here, so it waits for a debug-layer run (message 1047) and a hitch compare at
 /// area changes before it can be the default.
 fn unmap_after_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = unmap_after_copies_said(std::env::var_os("VICTORYX_UNMAP_AFTER_COPIES").as_deref());
+        let on = unmap_after_copies_said(std::env::var_os("REVIVE_UNMAP_AFTER_COPIES").as_deref());
         if on {
-            tracing::info!("tiles: unmaps wait for the copy queue's uploads (VICTORYX_UNMAP_AFTER_COPIES=1)");
+            tracing::info!("tiles: unmaps wait for the copy queue's uploads (REVIVE_UNMAP_AFTER_COPIES=1)");
         }
         on
     })
@@ -25317,7 +25317,7 @@ fn unmap_after_copies() -> bool {
 /// [`unmap_after_copies`] for a value read.
 fn unmap_after_copies_said(value: Option<&std::ffi::OsStr>) -> bool {
     matches!(
-        vx_core::switch::word_in("VICTORYX_UNMAP_AFTER_COPIES", value, &["0", "1", "off", "on"]),
+        vx_core::switch::word_in("REVIVE_UNMAP_AFTER_COPIES", value, &["0", "1", "off", "on"]),
         Some("1" | "on")
     )
 }
@@ -25408,7 +25408,7 @@ mod card_wait_bound_tests {
 }
 
 // batch B10
-/// `VICTORYX_BUDGET_ZERO_AT_CLOSE` on a real card: what the card's copy of
+/// `REVIVE_BUDGET_ZERO_AT_CLOSE` on a real card: what the card's copy of
 /// a list's budget holds after each run, and which recordings start on it
 /// as it is. After larp-more-better/larp-more-better 2f3d9c9's tests
 /// (GPL-3.0-or-later), written for our lists.
@@ -25605,7 +25605,7 @@ mod budget_zero_at_close_tests {
 
 // batch B10
 /// The card's clock watching the host's fence as well as its own
-/// (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`): a queue is idle once both fences
+/// (`REVIVE_CARD_CLOCK_OWN_FENCES=0`): a queue is idle once both fences
 /// reach the largest values noted on them, and not before.
 #[cfg(test)]
 mod clock_mark_tests {
@@ -25637,7 +25637,7 @@ mod clock_mark_tests {
         assert_eq!(marks, ClockMarks { own: 5, host: 10 });
     }
 
-    /// `VICTORYX_CARD_CLOCK=auto`: the clock was not wanted for a while
+    /// `REVIVE_CARD_CLOCK=auto`: the clock was not wanted for a while
     /// (the HUD hidden). Once it runs again, the stretches under way start
     /// anew, so the time it did not see is counted as none of them; those
     /// not under way stay so.
@@ -25744,7 +25744,7 @@ mod clock_mark_tests {
 }
 
 // batch B10
-/// `VICTORYX_MERGE_PRELUDES`: the title's waits recorded again in a list's
+/// `REVIVE_MERGE_PRELUDES`: the title's waits recorded again in a list's
 /// own prelude.
 #[cfg(test)]
 mod merged_prelude_tests {
@@ -25836,7 +25836,7 @@ mod alias_copy_tests {
     }
 }
 
-/// `VICTORYX_FOLD_PRELUDES`: what a host list holds, for the fold of
+/// `REVIVE_FOLD_PRELUDES`: what a host list holds, for the fold of
 /// barrier-only lists (`crate::host::fold`).
 #[cfg(test)]
 mod fold_list_tests {
@@ -26260,7 +26260,7 @@ mod twin_trim_tests {
         }
     }
 
-    /// The depth texture's bytes with `VICTORYX_TWIN_TRIM` on and off are
+    /// The depth texture's bytes with `REVIVE_TWIN_TRIM` on and off are
     /// the same when shaders (a draw), a clear or a copy wrote the twin
     /// between the copy into it and the copy back, and with only barriers
     /// between; the copy back is left out in that last case alone. The

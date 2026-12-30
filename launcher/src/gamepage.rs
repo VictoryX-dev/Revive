@@ -33,7 +33,7 @@ pub struct Fixed<'a> {
 
 #[test]
 fn all_output_overrides_hide_only_the_affected_setting() {
-    for key in ["VICTORYX_RESOLUTION", "VICTORYX_NATIVE_OUTPUT", "victoryx_native_size"] {
+    for key in ["REVIVE_RESOLUTION", "REVIVE_NATIVE_OUTPUT", "victoryx_native_size"] {
         let env = BTreeMap::from([(key.to_owned(), "2560x1440".to_owned())]);
         let fixed = Fixed { env: &env, args: &[] };
         assert!(GamePage::game_overridden("resolution", &fixed));
@@ -480,12 +480,12 @@ impl GamePage {
     pub fn game_overridden(key: &str, fixed: &Fixed) -> bool {
         let Some(variable) = setting(key).and_then(|s| s.env) else { return false };
         // Windows environment names ignore case. Both legacy output overrides
-        // take precedence over VICTORYX_RESOLUTION in the runtime.
+        // take precedence over REVIVE_RESOLUTION in the runtime.
         fixed.env.keys().any(|name| {
             name.eq_ignore_ascii_case(variable)
                 || (key == "resolution"
-                    && (name.eq_ignore_ascii_case("VICTORYX_NATIVE_OUTPUT")
-                        || name.eq_ignore_ascii_case("VICTORYX_NATIVE_SIZE")))
+                    && (name.eq_ignore_ascii_case("REVIVE_NATIVE_OUTPUT")
+                        || name.eq_ignore_ascii_case("REVIVE_NATIVE_SIZE")))
         })
     }
 

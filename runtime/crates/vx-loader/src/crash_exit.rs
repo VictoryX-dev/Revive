@@ -1,5 +1,5 @@
 //! After a crash the process ends, whatever else is stuck
-//! (`VICTORYX_CRASH_EXIT_S`, 20 s; `0`: it may take for ever, as before).
+//! (`REVIVE_CRASH_EXIT_S`, 20 s; `0`: it may take for ever, as before).
 //!
 //! When our report is written the title's own handler for crashes runs. It
 //! waits for things that may never come on a PC, a lock of a thread that is
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
 
-const SWITCH: &str = "VICTORYX_CRASH_EXIT_S";
+const SWITCH: &str = "REVIVE_CRASH_EXIT_S";
 const USUAL_S: u64 = 20;
 /// The longest limit: ten minutes.
 const MOST_S: u64 = 600;

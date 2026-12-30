@@ -40,7 +40,7 @@
 //! nobody reads once this process has ended; `vx_core::stdio::give_originals`
 //! gives it the original handles instead (the F10 restart, the relaunch).
 //!
-//! `VICTORYX_PIPE_RELAY=0` (or `off`, `false`, `no`) leaves the standard
+//! `REVIVE_PIPE_RELAY=0` (or `off`, `false`, `no`) leaves the standard
 //! handles as they are. Output, timing and the title are otherwise untouched.
 
 use std::ffi::OsStr;
@@ -48,7 +48,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The opt-out switch's name.
-pub const SWITCH: &str = "VICTORYX_PIPE_RELAY";
+pub const SWITCH: &str = "REVIVE_PIPE_RELAY";
 
 /// Whether the relay is wanted for the switch's raw value: on when unset or
 /// empty, off for `0`, `off`, `false` or `no` (any case, surrounding
@@ -478,7 +478,7 @@ mod tests {
     /// Set in the child processes of [`a_line_before_an_exit_and_a_child_outliving_us_arrive`]:
     /// which part to play.
     #[cfg(windows)]
-    const PROBE: &str = "VICTORYX_PIPE_RELAY_PROBE";
+    const PROBE: &str = "REVIVE_PIPE_RELAY_PROBE";
 
     /// This test binary run as a child of the test, playing `part`, with its
     /// stdout and stderr on pipes the test reads to their end.

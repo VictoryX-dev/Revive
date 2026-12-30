@@ -1,5 +1,5 @@
 //! The title's culling on the card never runs without its pipelines
-//! (`VICTORYX_CULL_FIRST`, on; `=0` or `=off` disables it).
+//! (`REVIVE_CULL_FIRST`, on; `=0` or `=off` disables it).
 //!
 //! Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later) / DILIH `cullwatch`.
 //!
@@ -13,7 +13,7 @@
 //! dispatches read. One of them dropped leaves those draws with another
 //! frame's counts: trees and objects flicker in and out. So a pipeline with
 //! one of these programs is treated as lasting (waited for in full, never
-//! budget-dropped) and `VICTORYX_SKIP_PIPELINES` does not skip it.
+//! budget-dropped) and `REVIVE_SKIP_PIPELINES` does not skip it.
 
 use std::sync::OnceLock;
 
@@ -88,33 +88,33 @@ pub(crate) fn shadow_container(container: &[u8]) -> bool {
     program_name(container).is_some_and(|n| bare(n).contains("Shadow"))
 }
 
-/// `VICTORYX_SHADOW_WAIT` (on by default; `0`/`off`/`false`/`no` disables): a draw of
+/// `REVIVE_SHADOW_WAIT` (on by default; `0`/`off`/`false`/`no` disables): a draw of
 /// the title's shadows whose pipeline is still being made waits for it instead of being
 /// skipped. Cached far cascades keep a skipped caster missing until redrawn.
 pub(crate) fn shadow_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_SHADOW_WAIT").is_ok_and(|v| {
+        let on = !std::env::var("REVIVE_SHADOW_WAIT").is_ok_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
         });
         tracing::info!(
             on,
-            "pipelines: shadow draws wait for their pipeline, never skipped while it is made (VICTORYX_SHADOW_WAIT)"
+            "pipelines: shadow draws wait for their pipeline, never skipped while it is made (REVIVE_SHADOW_WAIT)"
         );
         on
     })
 }
 
-/// `VICTORYX_CULL_FIRST` (on by default).
+/// `REVIVE_CULL_FIRST` (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_CULL_FIRST").is_ok_and(|v| {
+        let on = !std::env::var("REVIVE_CULL_FIRST").is_ok_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
         });
         tracing::info!(
             on,
-            "culling: the title's culling chain waits for its pipelines and is never skipped (VICTORYX_CULL_FIRST)"
+            "culling: the title's culling chain waits for its pipelines and is never skipped (REVIVE_CULL_FIRST)"
         );
         on
     })

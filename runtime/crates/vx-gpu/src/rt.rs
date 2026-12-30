@@ -111,11 +111,11 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
-/// The pool's size, `VICTORYX_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
+/// The pool's size, `REVIVE_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
-    let mb = std::env::var("VICTORYX_RT_POSITIONS_MB")
+    let mb = std::env::var("REVIVE_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
@@ -205,7 +205,7 @@ fn off_value(value: Option<&str>) -> bool {
 
 pub(crate) fn explicitly_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| off_value(std::env::var("VICTORYX_RT").ok().as_deref()))
+    *OFF.get_or_init(|| off_value(std::env::var("REVIVE_RT").ok().as_deref()))
 }
 
 /// Checked after the builder imports are bound, before the title starts.
@@ -233,10 +233,10 @@ fn ready() -> Option<&'static Ready> {
     }
     READY
         .get_or_init(|| {
-            // `VICTORYX_RT=0` (or `off`): host ray tracing off as on a device below tier 1.1, for
+            // `REVIVE_RT=0` (or `off`): host ray tracing off as on a device below tier 1.1, for
             // measurements with and without it. Unset, nothing changes.
             if explicitly_off() {
-                tracing::warn!("host ray tracing: turned off by VICTORYX_RT");
+                tracing::warn!("host ray tracing: turned off by REVIVE_RT");
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -277,7 +277,7 @@ fn make_ready() -> Option<Ready> {
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
             mb = size >> 20,
-            "host ray tracing: the positions' pool or passes could not be made (its size: VICTORYX_RT_POSITIONS_MB)"
+            "host ray tracing: the positions' pool or passes could not be made (its size: REVIVE_RT_POSITIONS_MB)"
         );
         return None;
     };
@@ -938,7 +938,7 @@ struct Structure {
     /// `built()` structure with `posts`, or one whose inputs the CPU cannot read.
     content: Option<Arc<Content>>,
     /// Immutable `PieceToken` + inline-transform signature for non-updatable static BLASes
-    /// (`VICTORYX_RT_STATIC_REUSE`), enabling O(1) standing in-place skip.
+    /// (`REVIVE_RT_STATIC_REUSE`), enabling O(1) standing in-place skip.
     static_sig: Option<Arc<StaticPieceSig>>,
     /// True when this bottom-level structure has `triangles > 0` and therefore requires a live
     /// positions [`Range`] to be eligible for standing skip or [`BLAS_CACHE`].
@@ -2378,7 +2378,7 @@ fn readers(title: u64, list: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     held
 }
 
-/// `VICTORYX_RT_VISIBLE_READERS=1` (default off until a look at ray-traced
+/// `REVIVE_RT_VISIBLE_READERS=1` (default off until a look at ray-traced
 /// shadows on a fast drive): a ray-query binding names only a top-level
 /// build its list can see ([`readers`]). Not strictly exact when the other
 /// list happens to run first (then a frame drops a dispatch the newest
@@ -2387,9 +2387,9 @@ fn readers(title: u64, list: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
 fn visible_readers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_RT_VISIBLE_READERS");
+        let on = vx_core::switch::on("REVIVE_RT_VISIBLE_READERS");
         if on {
-            tracing::info!("host ray tracing: bindings name only builds their list can see (VICTORYX_RT_VISIBLE_READERS=1)");
+            tracing::info!("host ray tracing: bindings name only builds their list can see (REVIVE_RT_VISIBLE_READERS=1)");
         }
         on
     })
@@ -2568,7 +2568,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     // A top level inside the title's structure memory that the host has not built yet:
     // drop the dispatch instead of binding the empty TLAS, preventing AMD GPU hangs
     // (0x887A0006) on early world frames before the first build lands.
-    // Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later); `VICTORYX_DROP_UNBUILT_RT=0`
+    // Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later); `REVIVE_DROP_UNBUILT_RT=0`
     // binds the empty TLAS as before.
     if drop_unbuilt()
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
@@ -2592,12 +2592,12 @@ fn in_structure_memory(at: u64) -> bool {
 
 /// Whether a dispatch that would run over structures nothing has built is dropped: a top level
 /// of the title's structure memory not built yet ([`structure`]), or a program walking the
-/// console's structures ([`walks_unbuilt`]). On unless `VICTORYX_DROP_UNBUILT_RT` is `0`, `off`,
+/// console's structures ([`walks_unbuilt`]). On unless `REVIVE_DROP_UNBUILT_RT` is `0`, `off`,
 /// or `false` (adapted from `iceboerg00/larp-amd`, GPL-3.0-or-later).
 fn drop_unbuilt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_DROP_UNBUILT_RT")
+        std::env::var("REVIVE_DROP_UNBUILT_RT")
             .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
     })
 }
@@ -2623,7 +2623,7 @@ fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
                 hash,
                 title = format_args!("{title:#x}"),
                 why,
-                "host ray tracing: a dispatch over structures nothing has built is dropped (VICTORYX_DROP_UNBUILT_RT=0 runs it)"
+                "host ray tracing: a dispatch over structures nothing has built is dropped (REVIVE_DROP_UNBUILT_RT=0 runs it)"
             );
         }
     }
@@ -2822,12 +2822,12 @@ fn slab_size_for(tight: bool) -> u64 {
     if tight { TIGHT_SLAB } else { SLAB }
 }
 
-/// The size of a new shared slab: `VICTORYX_RT_SLAB_MB` (1, 2 or 4) if set, else [`TIGHT_SLAB`]
+/// The size of a new shared slab: `REVIVE_RT_SLAB_MB` (1, 2 or 4) if set, else [`TIGHT_SLAB`]
 /// on a tight card and [`SLAB`] otherwise.
 fn slab_size() -> u64 {
     static SIZE: OnceLock<u64> = OnceLock::new();
     *SIZE.get_or_init(|| {
-        let set = std::env::var("VICTORYX_RT_SLAB_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let set = std::env::var("REVIVE_RT_SLAB_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         match set {
             Some(mb @ (1 | 2 | 4)) => mb << 20,
             _ => slab_size_for(tight_vram()),
@@ -2850,10 +2850,10 @@ fn rt_default_on(value: Option<&str>) -> bool {
 
 /// Whether compacted structures (long-lived) and the rest (builds and clones, which the title
 /// rebuilds and replaces) take ranges of separate slabs, each in the fullest slab of its kind
-/// with room. `VICTORYX_RT_COMPACT_SEGREGATE`: on unless `0`/`off`/`false`/`no`.
+/// with room. `REVIVE_RT_COMPACT_SEGREGATE`: on unless `0`/`off`/`false`/`no`.
 fn segregate_slabs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| rt_default_on(std::env::var("VICTORYX_RT_COMPACT_SEGREGATE").ok().as_deref()))
+    *ON.get_or_init(|| rt_default_on(std::env::var("REVIVE_RT_COMPACT_SEGREGATE").ok().as_deref()))
 }
 
 /// Minimum raw BLAS size eligible for transparent post-build compaction of `rehydrated()` BLASes.
@@ -2886,15 +2886,15 @@ fn staging_has_headroom() -> bool {
 
 /// Whether static `rehydrated()` BLASes are transparently compacted after build using two-pool
 /// staging/persistent slabs and fence-gated publication. Defaults to `true` (saves ~33-35% BLAS
-/// VRAM + eliminates slab fragmentation); `VICTORYX_RT_REHYDRATE_COMPACT=0` disables it.
+/// VRAM + eliminates slab fragmentation); `REVIVE_RT_REHYDRATE_COMPACT=0` disables it.
 fn rehydrate_compact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_RT_REHYDRATE_COMPACT")
+        let on = !std::env::var("REVIVE_RT_REHYDRATE_COMPACT")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
         tracing::info!(
             on,
-            "ray tracing: transparent post-build compaction of static rehydrated BLASes (VICTORYX_RT_REHYDRATE_COMPACT=0 disables)"
+            "ray tracing: transparent post-build compaction of static rehydrated BLASes (REVIVE_RT_REHYDRATE_COMPACT=0 disables)"
         );
         on
     })
@@ -3172,10 +3172,10 @@ impl Drop for Lease {
 // they let go of is dropped after them); either may be taken under [`MAP`].
 
 /// The bytes of structures and positions' copies the cache keeps past their names, in MiB,
-/// unless `VICTORYX_RT_BLAS_CACHE` says another.
+/// unless `REVIVE_RT_BLAS_CACHE` says another.
 const BLAS_CACHE_MB: u64 = 128;
 
-/// `VICTORYX_RT_BLAS_CACHE` as the cache's cap in bytes: `0`, `off`, `false` or `no` none (the
+/// `REVIVE_RT_BLAS_CACHE` as the cache's cap in bytes: `0`, `off`, `false` or `no` none (the
 /// cache is off), a number of MiB from 16 to 4096 that many, anything else or unset
 /// [`BLAS_CACHE_MB`].
 fn parse_blas_cache(value: Option<&str>) -> u64 {
@@ -3314,10 +3314,10 @@ fn reads_meet(reads: &[(u64, u64)], from: u64, to: u64) -> bool {
 fn blas_cache_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_blas_cache(std::env::var("VICTORYX_RT_BLAS_CACHE").ok().as_deref()).min(pool_bytes() / 4);
+        let cap = parse_blas_cache(std::env::var("REVIVE_RT_BLAS_CACHE").ok().as_deref()).min(pool_bytes() / 4);
         tracing::info!(
             mb = cap >> 20,
-            "ray tracing: static prebuilt structures kept by content past their names (VICTORYX_RT_BLAS_CACHE=0 \
+            "ray tracing: static prebuilt structures kept by content past their names (REVIVE_RT_BLAS_CACHE=0 \
              disables, a number of MiB sets the cap)"
         );
         cap
@@ -3414,7 +3414,7 @@ fn blas_cache() -> std::sync::MutexGuard<'static, Quarantine<CachedBlas>> {
 }
 
 /// Drops structures kept past their names when VRAM usage exceeds the residency
-/// watermark (`VICTORYX_VRAM_WATERMARK_PCT`), releasing leases outside `BLAS_CACHE`.
+/// watermark (`REVIVE_VRAM_WATERMARK_PCT`), releasing leases outside `BLAS_CACHE`.
 pub(crate) fn trim_blas_cache_under_pressure() {
     if !crate::cardmem::above_watermark() {
         return;
@@ -3458,14 +3458,14 @@ const CONTENT_DOMAIN: &[u8] = b"victoryx ray tracing static prebuilt bottom leve
 
 /// Whether static non-updatable BLASes backed 100% by immutable [`crate::pieces::PieceToken`]s
 /// skip redundant standing in-place rebuilds and participate in [`BLAS_CACHE`] on
-/// `posts.is_empty()` `built()` calls (`VICTORYX_RT_STATIC_REUSE`, default ON).
+/// `posts.is_empty()` `built()` calls (`REVIVE_RT_STATIC_REUSE`, default ON).
 fn static_reuse_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_RT_STATIC_REUSE");
+        let on = vx_core::switch::on_unless_off("REVIVE_RT_STATIC_REUSE");
         tracing::info!(
             on,
-            "ray tracing: immutable PieceToken standing skip and static drawable BLAS cache reuse (VICTORYX_RT_STATIC_REUSE=0 disables)"
+            "ray tracing: immutable PieceToken standing skip and static drawable BLAS cache reuse (REVIVE_RT_STATIC_REUSE=0 disables)"
         );
         on
     })
@@ -5237,7 +5237,7 @@ struct Job {
     /// [`StaticPieceSig`] at the call site.
     deferred_key: bool,
     /// Immutable `PieceToken` signature when all VB/IB inputs of this non-updatable BLAS are
-    /// backed by live immutable [`crate::pieces::PieceToken`]s (`VICTORYX_RT_STATIC_REUSE`).
+    /// backed by live immutable [`crate::pieces::PieceToken`]s (`REVIVE_RT_STATIC_REUSE`).
     static_sig: Option<Arc<StaticPieceSig>>,
     /// The structure of the same content this job's name takes in place of a build
     /// ([`blas_cache_claim`]).
@@ -5999,7 +5999,7 @@ enum TopLevel {
     FastTrace,
 }
 
-/// `VICTORYX_RT_TLAS_FAST_BUILD`: unset or `trace` the fast trace (as VODKA and
+/// `REVIVE_RT_TLAS_FAST_BUILD`: unset or `trace` the fast trace (as VODKA and
 /// ByBogdy/victory-bogdy V2.4 build it), `1` or `build` the fast build, `0` the title's
 /// flags; another word is the default. Build preferences change how the structure is laid
 /// out: a ray finds the same closest hit, but which of equally distant hits, or which hit a
@@ -6016,8 +6016,8 @@ fn parse_top_level(value: Option<&str>) -> TopLevel {
 fn top_level() -> TopLevel {
     static PREFERS: OnceLock<TopLevel> = OnceLock::new();
     *PREFERS.get_or_init(|| {
-        let prefers = parse_top_level(std::env::var("VICTORYX_RT_TLAS_FAST_BUILD").ok().as_deref());
-        tracing::info!(?prefers, "ray tracing: the top level's builds (VICTORYX_RT_TLAS_FAST_BUILD=trace (default)|1|0)");
+        let prefers = parse_top_level(std::env::var("REVIVE_RT_TLAS_FAST_BUILD").ok().as_deref());
+        tracing::info!(?prefers, "ray tracing: the top level's builds (REVIVE_RT_TLAS_FAST_BUILD=trace (default)|1|0)");
         prefers
     })
 }
@@ -6037,16 +6037,16 @@ fn resolve_static_blas_fast_trace(is_nvidia: bool, override_env: Option<&str>) -
 /// `larpcity/larp` #5498, GPL-3.0-or-later). Defaults to `true` strictly on NVIDIA GPUs
 /// (where hardware RT cores benefit significantly) and `false` on AMD/Intel (including RDNA 4,
 /// where real-world streaming builds stay lighter with default flags).
-/// `VICTORYX_RT_FAST_TRACE=0|1` overrides the default.
+/// `REVIVE_RT_FAST_TRACE=0|1` overrides the default.
 fn static_blas_fast_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let env = std::env::var("VICTORYX_RT_FAST_TRACE").ok();
+        let env = std::env::var("REVIVE_RT_FAST_TRACE").ok();
         let on = resolve_static_blas_fast_trace(vx_shader::emit::host_nvidia(), env.as_deref());
         tracing::info!(
             on,
             nvidia = vx_shader::emit::host_nvidia(),
-            "ray tracing: static BLAS PREFER_FAST_TRACE (auto on NVIDIA only; VICTORYX_RT_FAST_TRACE=0|1 overrides)"
+            "ray tracing: static BLAS PREFER_FAST_TRACE (auto on NVIDIA only; REVIVE_RT_FAST_TRACE=0|1 overrides)"
         );
         on
     })
@@ -6910,7 +6910,7 @@ fn record_jobs(
     // Drain any amortized batch of fence-completed static `rehydrated()` BLAS compactions
     // into persistent `SLABS` (1 atomic load fast path when queue is empty).
     drain_rehydrate_compactions(&l4, l);
-    // Standing in-place skip (`VICTORYX_RT_STATIC_REUSE`): when [`MAP`] at `job.dest` already
+    // Standing in-place skip (`REVIVE_RT_STATIC_REUSE`): when [`MAP`] at `job.dest` already
     // holds a submitted, unmutated non-updatable structure with an identical [`StaticPieceSig`],
     // valid `PieceToken`s, and a live backing resource, skip `DECODE` / `POSITIONS` / `TRIANGLES`
     // and `BuildRaytracingAccelerationStructure` completely.
@@ -7658,7 +7658,7 @@ fn record_jobs(
             descs.iter_mut().zip(&scratch_at).zip(&build_spans)
         {
             // Card times: a zone of its own for each kind of build (a mark only where the kind
-            // changes); nothing without VICTORYX_CARD_TIMES or a profiler.
+            // changes); nothing without REVIVE_CARD_TIMES or a profiler.
             crate::cardzones::own(l, build_zone(jobs[*k].top, rehydrate, desc.Inputs.Flags.0 as u32));
             let scratch_va = match at {
                 Ok(title) => title,
@@ -9641,8 +9641,8 @@ pub(crate) fn report(frames: f64) {
         let static_skipped = per(C_STATIC_SKIPPED);
         let per = |i: usize| n[i] as f64 / frames;
         tracing::debug!(
-            "  host ray tracing, static structures kept by content and PieceToken standing skip (VICTORYX_RT_BLAS_CACHE, \
-             cap {} MB; VICTORYX_RT_STATIC_REUSE): kept past their names {kept} ({:.1} MB); per frame: standing \
+            "  host ray tracing, static structures kept by content and PieceToken standing skip (REVIVE_RT_BLAS_CACHE, \
+             cap {} MB; REVIVE_RT_STATIC_REUSE): kept past their names {kept} ({:.1} MB); per frame: standing \
              PieceToken skips {static_skipped:.2}, jobs that took a kept structure with nothing built {:.2} \
              (claimed from the one standing at their own name {:.2}), keyed builds {:.2}, static jobs not keyed \
              (inputs not the CPU's to read, or over {} MB) {:.2}, contents sealed {:.2} (O(1) PieceToken-sealed \
@@ -11556,7 +11556,7 @@ mod cpu_overhaul_tests {
         assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
     }
 
-    /// `VICTORYX_RT_VISIBLE_READERS`: the binding's first generation is the
+    /// `REVIVE_RT_VISIBLE_READERS`: the binding's first generation is the
     /// one its list can see (its own pending build, else the submitted one),
     /// never another list's pending build; with none visible, nothing. The
     /// others are still held, each once. After skuza-oss/vodka 07bf934

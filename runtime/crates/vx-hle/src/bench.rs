@@ -1,5 +1,5 @@
 //! Automated multi-location benchmark runner, scripted gamepad input, and
-//! live coordinate bookmarker (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`).
+//! live coordinate bookmarker (`REVIVE_BENCH`, `REVIVE_BENCH_COORDS`).
 //!
 //! Ported from ReVIve's `victory_hle::bench` (itself ReVIctory's;
 //! measurement only: the same config files, steps and `BENCH_*` log lines,
@@ -8,7 +8,7 @@
 //! - Game operations (teleport, time and weather) run in a closure on the
 //!   game's task queue 4, reached through the title's task-queue function
 //!   (`vx_loader::queue_hook`), which is patched only when
-//!   `VICTORYX_BENCH` or `VICTORYX_BENCH_COORDS` is set. As in ReVIve the noclip
+//!   `REVIVE_BENCH` or `REVIVE_BENCH_COORDS` is set. As in ReVIve the noclip
 //!   glide is stepped by a closure queued at most once per begun frame
 //!   from that same call-in; without the call-in the operations fail at
 //!   once and are logged (`BENCH_TELEPORT_FAILED`, `BENCH_ENV_FAILED`).
@@ -28,10 +28,10 @@
 //! All game-memory operations are guarded by code-byte verification
 //! (`vx_loader::same_code`) and `ReadProcessMemory` probes (`peek`).
 //!
-//! - `VICTORYX_BENCH=<path.toml>` or `VICTORYX_BENCH=builtin:smoke`: runs a
+//! - `REVIVE_BENCH=<path.toml>` or `REVIVE_BENCH=builtin:smoke`: runs a
 //!   repeatable sequence of steps (`wait_world`, `press`, `hold`, `env`,
 //!   `teleport`, `measure`, `wait`, `exit`) or `[[spot]]` bookmarks.
-//! - `VICTORYX_BENCH_COORDS=1`: logs the player's world coordinates every 5 s
+//! - `REVIVE_BENCH_COORDS=1`: logs the player's world coordinates every 5 s
 //!   and bookmarks the current position to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml`
 //!   whenever `Ctrl+F11` is pressed.
 
@@ -41,12 +41,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Whether the harness is asked for (`VICTORYX_BENCH` set and not empty, or
-/// `VICTORYX_BENCH_COORDS=1`). Without it nothing of this module runs and the
+/// Whether the harness is asked for (`REVIVE_BENCH` set and not empty, or
+/// `REVIVE_BENCH_COORDS=1`). Without it nothing of this module runs and the
 /// title's task-queue function is not patched.
 pub fn enabled() -> bool {
-    std::env::var("VICTORYX_BENCH").is_ok_and(|v| !v.trim().is_empty())
-        || std::env::var("VICTORYX_BENCH_COORDS").as_deref() == Ok("1")
+    std::env::var("REVIVE_BENCH").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("REVIVE_BENCH_COORDS").as_deref() == Ok("1")
 }
 
 /// Frames the title has begun (its frame waits that ended): ReVIve's
@@ -495,7 +495,7 @@ pub enum Step {
     Exit,
 }
 
-/// Built-in smoke benchmark (`VICTORYX_BENCH=builtin:smoke`).
+/// Built-in smoke benchmark (`REVIVE_BENCH=builtin:smoke`).
 pub fn builtin_smoke_config() -> BenchConfig {
     BenchConfig {
         steps: vec![
@@ -535,14 +535,14 @@ const CITY_FLIGHT_Z: f32 = 260.0;
 /// The flight height over the keys and on to the city.
 const FLIGHT_Z: f32 = 120.0;
 
-/// Built-in spike benchmark (`VICTORYX_BENCH=builtin:spikes`): the same
+/// Built-in spike benchmark (`REVIVE_BENCH=builtin:spikes`): the same
 /// route every run, between fixed points (never relative to where the player
 /// faces, so a camera turn or the save's position cannot change it): idle at
 /// Key Lento, a camera spin, a glide across Key Lento and back at street
 /// height, the same out and back at 120 m, a flight from Key Lento to the
 /// city at 120 m, and an idle on a city street. Made for
 /// comparing builds on frame-time spikes and 1 % lows, with
-/// `VICTORYX_BENCH_CSV` recording every frame.
+/// `REVIVE_BENCH_CSV` recording every frame.
 pub fn builtin_spikes_config() -> BenchConfig {
     let glide = |name: &str, from: (f32, f32, f32), to: (f32, f32, f32), speed: f32| Step::Glide {
         name: name.to_owned(),
@@ -601,7 +601,7 @@ pub fn builtin_spikes_config() -> BenchConfig {
     }
 }
 
-/// Built-in streaming/driving benchmark (`VICTORYX_BENCH=builtin:cruise`):
+/// Built-in streaming/driving benchmark (`REVIVE_BENCH=builtin:cruise`):
 /// measures idle at spawn, then noclip-glides forward at 30 m/s (~67 mph)
 /// for 15 s and glides back for 15 s to stress world streaming.
 pub fn builtin_cruise_config() -> BenchConfig {
@@ -736,7 +736,7 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Parses a `VICTORYX_BENCH` TOML config containing global options, `[[step]]`
+/// Parses a `REVIVE_BENCH` TOML config containing global options, `[[step]]`
 /// actions, and/or `[[spot]]` bookmark entries.
 pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
     let mut sections: Vec<RawSection> = vec![RawSection { kind: SectionKind::Global, fields: Vec::new() }];
@@ -958,7 +958,7 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
     }
 
     // Expand shorthand `[[spot]]` list into a full benchmark pipeline when
-    // present (so a bookmarks file can be fed straight into VICTORYX_BENCH).
+    // present (so a bookmarks file can be fed straight into REVIVE_BENCH).
     let has_wait_world = explicit_steps.iter().any(|s| matches!(s, Step::WaitWorld { .. }));
     if !spots.is_empty() {
         if cfg.auto_enter_world && !has_wait_world {
@@ -1706,7 +1706,7 @@ mod title {
         }
     }
 
-    /// Background coordinate logger + `Ctrl+F11` bookmark watcher (`VICTORYX_BENCH_COORDS=1`).
+    /// Background coordinate logger + `Ctrl+F11` bookmark watcher (`REVIVE_BENCH_COORDS=1`).
     fn spawn_coords_watcher(base: usize) {
         let _ = std::thread::Builder::new().name("vx-bench-coords".into()).spawn(move || {
             let mut last_log = Instant::now() - Duration::from_secs(10);
@@ -1826,7 +1826,7 @@ mod title {
         );
         let run_start = Instant::now();
         let mut freed_once = false;
-        // The per-frame recorder (`VICTORYX_BENCH_CSV`, `vx_gpu::framerec`):
+        // The per-frame recorder (`REVIVE_BENCH_CSV`, `vx_gpu::framerec`):
         // from the step after the first wait for the world, every step a
         // segment of its own.
         let first_world = cfg.steps.iter().position(|s| matches!(s, Step::WaitWorld { .. }));
@@ -2216,8 +2216,8 @@ mod title {
         if base == 0 {
             return;
         }
-        let bench_env = std::env::var("VICTORYX_BENCH").ok().filter(|v| !v.trim().is_empty());
-        let coords_env = std::env::var("VICTORYX_BENCH_COORDS").ok().as_deref() == Some("1");
+        let bench_env = std::env::var("REVIVE_BENCH").ok().filter(|v| !v.trim().is_empty());
+        let coords_env = std::env::var("REVIVE_BENCH_COORDS").ok().as_deref() == Some("1");
         if bench_env.is_none() && !coords_env {
             return;
         }
@@ -2243,7 +2243,7 @@ mod title {
 }
 
 /// Starts the benchmark runner and/or coordinate bookmarker if enabled via
-/// `VICTORYX_BENCH` or `VICTORYX_BENCH_COORDS=1`. Zero overhead when unset. Called
+/// `REVIVE_BENCH` or `REVIVE_BENCH_COORDS=1`. Zero overhead when unset. Called
 /// once the title's image is mapped and every hook is placed, before the
 /// title runs (`apps/victory` `run`).
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -2561,10 +2561,10 @@ mod tests {
             assert!(c.hex.len() <= 512, "hex exceeds asset policy limit for {}", c.what);
             assert_eq!(title::bytes(c.hex).len(), c.hex.len() / 2);
         }
-        let Ok(path) = std::env::var("VICTORYX_TEST_GAME_EXE") else {
+        let Ok(path) = std::env::var("REVIVE_TEST_GAME_EXE") else {
             return;
         };
-        let raw = std::fs::read(&path).expect("read VICTORYX_TEST_GAME_EXE");
+        let raw = std::fs::read(&path).expect("read REVIVE_TEST_GAME_EXE");
         let pe = vx_pe::ImageInfo::parse(&raw).expect("parse PE");
         for c in &title::CHECKS {
             let expected = title::bytes(c.hex);

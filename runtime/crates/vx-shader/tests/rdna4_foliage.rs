@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use vx_shader::{Container, emit};
 
 #[test]
-#[ignore = "offline: set VICTORYX_LIST_BENCH_DIR to a private pipeline catalog copy"]
+#[ignore = "offline: set REVIVE_LIST_BENCH_DIR to a private pipeline catalog copy"]
 fn rdna4_foliage_preserves_translations_without_quad_mask_reads() {
     let dir =
-        PathBuf::from(std::env::var_os("VICTORYX_LIST_BENCH_DIR").expect("catalog directory"));
+        PathBuf::from(std::env::var_os("REVIVE_LIST_BENCH_DIR").expect("catalog directory"));
     let file =
         std::fs::File::open(dir.join("created-shaders.bin")).expect("read-only shader catalog");
     let mut input = BufReader::new(file);
@@ -37,7 +37,7 @@ fn rdna4_foliage_preserves_translations_without_quad_mask_reads() {
     emit::set_view_title_limit(1_000_000 - 2 - (1 << 17) - (1 << 18));
     assert!(
         emit::no_live_quads_key().is_some_and(|key| key.starts_with("rdna4-export-except:")),
-        "requires native RDNA 4 policy, unset VICTORYX_NO_LIVE_QUADS"
+        "requires native RDNA 4 policy, unset REVIVE_NO_LIVE_QUADS"
     );
 
     let mut bytes = Vec::new();

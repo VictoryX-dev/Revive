@@ -152,13 +152,13 @@ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
     holders == 1 && used + IDLE_FRAMES <= now
 }
 
-/// Whether [`Memory::orphans`] runs: `VICTORYX_MEMORY_ORPHANS=1`, off unless
+/// Whether [`Memory::orphans`] runs: `REVIVE_MEMORY_ORPHANS=1`, off unless
 /// set. A shader that reaches such a copy's pages after it is let go reads
 /// zeros for a frame where it read the copy's last contents, which no run
 /// in the world has been checked for yet (#468).
 fn orphans_let_go() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORYX_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("REVIVE_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
 }
 
 /// What [`Memory::orphans`] gave, let go when dropped: declared before the

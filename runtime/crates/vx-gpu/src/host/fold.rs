@@ -1,5 +1,5 @@
-//! Fewer lists of ours per title submission (`VICTORYX_FOLD_PRELUDES`) and
-//! fewer fence signals (`VICTORYX_GROUP_MARK_REUSE`): the planning, kept
+//! Fewer lists of ours per title submission (`REVIVE_FOLD_PRELUDES`) and
+//! fewer fence signals (`REVIVE_GROUP_MARK_REUSE`): the planning, kept
 //! free of D3D12 so it can be tested.
 //!
 //! With the fold, the work that went into a list of ours ahead of each title
@@ -181,7 +181,7 @@ pub(crate) enum GroupAction {
     /// Send `lists[start..end]` and signal a new fence value.
     ExecuteAndSignal(usize, usize),
     /// No list since the last group end: its fence value is this one's
-    /// (`VICTORYX_GROUP_MARK_REUSE`).
+    /// (`REVIVE_GROUP_MARK_REUSE`).
     ReusePreviousMark,
     /// No list ahead of the first group end: signal the queue as it is.
     SignalEmpty,

@@ -1,4 +1,4 @@
-//! `VICTORYX_MIP_BIAS`: opt-in texture LOD bias policy for the title's dynamic
+//! `REVIVE_MIP_BIAS`: opt-in texture LOD bias policy for the title's dynamic
 //! samplers (`CreateSamplerX` / `CreateSampler`). The graphics test build
 //! also softens the title's -1 secondary bias at 1:1 FSR on RDNA 4.
 //!
@@ -7,7 +7,7 @@
 //! `auto` never double-biases samplers that already carry the title's
 //! `LOD_BIAS_SEC` upscaler bias in word 12.
 //!
-//! Modes (`VICTORYX_MIP_BIAS`):
+//! Modes (`REVIVE_MIP_BIAS`):
 //! - explicit `off`: leaves the title's own bias (`words[11] + clamp(words[12])`)
 //!   untouched at the cost of a single `OnceLock` read.
 //! - `auto`: NVIDIA DLSS Programming Guide §3.5 formula
@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Environment variable configuring the LOD mip-bias policy.
-pub(crate) const SWITCH: &str = "VICTORYX_MIP_BIAS";
+pub(crate) const SWITCH: &str = "REVIVE_MIP_BIAS";
 
 /// Maximum magnitude of an explicit offset (spans the D3D12 clamp range).
 const MAX_OFFSET: f32 = 16.0;
@@ -50,7 +50,7 @@ pub(crate) enum Mode {
     Offset(f32),
 }
 
-/// Parses a `VICTORYX_MIP_BIAS` string; returns `None` for invalid text.
+/// Parses a `REVIVE_MIP_BIAS` string; returns `None` for invalid text.
 pub(crate) fn parse(value: &str) -> Option<Mode> {
     let value = value.trim();
     let value = value
@@ -85,14 +85,14 @@ fn mode() -> Mode {
             Some(text) => parse(text).unwrap_or_else(|| {
                 tracing::warn!(
                     value = %text,
-                    "VICTORYX_MIP_BIAS: invalid value; leaving the title's bias unchanged (said once)"
+                    "REVIVE_MIP_BIAS: invalid value; leaving the title's bias unchanged (said once)"
                 );
                 Mode::Off
             }),
             None => {
                 tracing::warn!(
                     value = ?value,
-                    "VICTORYX_MIP_BIAS: non-UTF-8 value; leaving the title's bias unchanged (said once)"
+                    "REVIVE_MIP_BIAS: non-UTF-8 value; leaving the title's bias unchanged (said once)"
                 );
                 Mode::Off
             }
@@ -280,7 +280,7 @@ mod stats {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "VICTORYX_MIP_BIAS: {} samplers; incoming biases {hist}; changed {}, unchanged {}, kept: comparison {}, min/max {}, flat LOD {}, point {}",
+                "REVIVE_MIP_BIAS: {} samplers; incoming biases {hist}; changed {}, unchanged {}, kept: comparison {}, min/max {}, flat LOD {}, point {}",
                 self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
             )
         }
@@ -305,7 +305,7 @@ mod stats {
                 mode = %describe(mode),
                 offset = offset(mode, ratio),
                 render_display_ratio = ratio.unwrap_or(0.0),
-                "VICTORYX_MIP_BIAS: active"
+                "REVIVE_MIP_BIAS: active"
             );
         }
         s.add(incoming, verdict);
@@ -335,7 +335,7 @@ pub(crate) fn report() {
     stats::report_pending();
 }
 
-/// Applies the configured `VICTORYX_MIP_BIAS` policy to a console sampler
+/// Applies the configured `REVIVE_MIP_BIAS` policy to a console sampler
 /// descriptor built by [`crate::sampler::console`]. `native_bias` is console
 /// word 11 (before console word 12 `LOD_BIAS_SEC` was added).
 pub(crate) fn adjust_console(desc: D3D12_SAMPLER_DESC, native_bias: f32) -> D3D12_SAMPLER_DESC {
@@ -344,7 +344,7 @@ pub(crate) fn adjust_console(desc: D3D12_SAMPLER_DESC, native_bias: f32) -> D3D1
     // primary artistic bias, upscaled modes and non-colour samplers unchanged.
     static DEFAULTS: OnceLock<bool> = OnceLock::new();
     if desc.MipLODBias == native_bias - 1.0
-        && *DEFAULTS.get_or_init(|| std::env::var_os(SWITCH).is_none() && std::env::var_os("VICTORYX_SECONDARY_BIAS").is_none())
+        && *DEFAULTS.get_or_init(|| std::env::var_os(SWITCH).is_none() && std::env::var_os("REVIVE_SECONDARY_BIAS").is_none())
         && vx_shader::emit::host_amd_rdna4()
         && crate::dlss::upscaler() == crate::dlss::FSR
     {
@@ -360,7 +360,7 @@ fn native_fsr_sampler(desc: D3D12_SAMPLER_DESC, native_bias: f32, ratio: Option<
     apply_mode(desc, Mode::AutoSoft, ratio, Some(native_bias)).0
 }
 
-/// Applies the configured `VICTORYX_MIP_BIAS` policy to a standard D3D12
+/// Applies the configured `REVIVE_MIP_BIAS` policy to a standard D3D12
 /// sampler descriptor.
 #[allow(dead_code)]
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
@@ -390,7 +390,7 @@ fn adjust_inner(desc: D3D12_SAMPLER_DESC, native_bias: Option<f32>) -> D3D12_SAM
                 mode = %describe(m),
                 offset = offset(m, ratio),
                 render_display_ratio = ratio.unwrap_or(0.0),
-                "VICTORYX_MIP_BIAS: active"
+                "REVIVE_MIP_BIAS: active"
             );
         }
     }

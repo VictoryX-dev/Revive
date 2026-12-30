@@ -1397,16 +1397,16 @@ mod tests {
             Some(dxc.clone())
         );
 
-        // extra_env VICTORYX_CACHE_DIR overrides cache_dir in plan without mutating launcher.toml/state.json.
+        // extra_env REVIVE_CACHE_DIR overrides cache_dir in plan without mutating launcher.toml/state.json.
         let custom_cache = dir.join("custom-cache");
         user.extra_env
-            .insert("VICTORYX_CACHE_DIR".into(), custom_cache.display().to_string());
+            .insert("REVIVE_CACHE_DIR".into(), custom_cache.display().to_string());
         let eff = crate::core::effective_user_with_isolated_cache(&user, &dir);
         let hw = crate::hw::HardwareInfo::default();
         let facts = crate::profile::Facts::gather(&eff);
         let plan = crate::profile::plan(&hw, &eff, &facts);
         assert_eq!(
-            plan.env.get("VICTORYX_CACHE_DIR").map(String::as_str),
+            plan.env.get("REVIVE_CACHE_DIR").map(String::as_str),
             Some(custom_cache.to_string_lossy().as_ref())
         );
         // Validate shader_pack_summary_json shape used by hardware_and_optimizations.

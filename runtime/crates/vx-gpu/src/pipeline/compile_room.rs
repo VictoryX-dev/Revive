@@ -1,5 +1,5 @@
 //! A compile nothing waits for starts only while the host has the memory it
-//! may take (`VICTORYX_COMPILE_ROOM`, on by default).
+//! may take (`REVIVE_COMPILE_ROOM`, on by default).
 //!
 //! The driver compiles inside this process: where its compiler (`amdxc64`,
 //! NVIDIA's `ptxas`) finds no memory it may end the run, and nothing here can
@@ -90,10 +90,10 @@ static PUT_OFF: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_COMPILE_ROOM");
+        let on = vx_core::switch::on_unless_off("REVIVE_COMPILE_ROOM");
         tracing::info!(
             on,
-            "pipelines: a compile nothing waits for starts only while there is memory for it (VICTORYX_COMPILE_ROOM=0: at once)"
+            "pipelines: a compile nothing waits for starts only while there is memory for it (REVIVE_COMPILE_ROOM=0: at once)"
         );
         on
     })
@@ -214,7 +214,7 @@ fn say(stood: Duration, own: u64, taken: u64, waited_for: bool) {
         free_memory_mib = free.map(|f| f.physical / MIB),
         then_asked_for = waited_for,
         "pipelines: a compile nothing waited for was put off for want of memory, and is made now \
-         (VICTORYX_COMPILE_ROOM=0: never put off)"
+         (REVIVE_COMPILE_ROOM=0: never put off)"
     );
 }
 

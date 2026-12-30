@@ -754,8 +754,8 @@ pub(crate) fn probe_view_limit() {
         // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
         // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
         // those slots so lighting & RT shadows read garbage and rendered pitch black!
-        // `VICTORYX_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
-        let uncapped = std::env::var("VICTORYX_VIEW_HEAP")
+        // `REVIVE_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
+        let uncapped = std::env::var("REVIVE_VIEW_HEAP")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
         let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
@@ -980,7 +980,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && vx_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = match std::env::var("VICTORYX_DESCRIPTOR_STRIPES") {
+        let mode = match std::env::var("REVIVE_DESCRIPTOR_STRIPES") {
             Ok(v) => v.trim().parse().unwrap_or(0),
             Err(std::env::VarError::NotPresent) => 1,
             Err(_) => 0,
@@ -2114,7 +2114,7 @@ impl HostHeap {
         // make that pass look at it a second time and find it the same. A
         // title write on another thread names its slot as before.
         // (Adapted from iceboerg00/larp-amd & larp-amd-refined d7f9d664,
-        // GPL-3.0-or-later; `VICTORYX_PASS_ECHO=1` names them again to compare.)
+        // GPL-3.0-or-later; `REVIVE_PASS_ECHO=1` names them again to compare.)
         if was && !(in_heap_pass() && !pass_echo()) {
             self.changed.insert(index);
         }
@@ -3061,7 +3061,7 @@ impl HostHeap {
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             // A buffer view left to its first bind: its range is known now,
-            // so its host copy can be made ahead (`VICTORYX_BUFFER_AHEAD`,
+            // so its host copy can be made ahead (`REVIVE_BUFFER_AHEAD`,
             // ported from larp-more-better/larp-more-better 2f3d9c9,
             // GPL-3.0-or-later).
             if later
@@ -3210,7 +3210,7 @@ impl HostHeap {
     }
 
     /// What a shader that picks title slot `index` of this view heap reads
-    /// there, in a line (diagnostics, `VICTORYX_DUMP_DRAW_BYTES` `slot@`):
+    /// there, in a line (diagnostics, `REVIVE_DUMP_DRAW_BYTES` `slot@`):
     /// whether the host slot is null (it holds no resource: a null view,
     /// which reads zeros), else the resource it views (dimension, size,
     /// levels, format); the view it was made from, and whether that is the
@@ -4198,13 +4198,13 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 /// Whether per-list thread-local buffer copy memoization ([`found_in_list`])
-/// is enabled (`VICTORYX_COPY_MEMO`, default on; `0`/`off`/`false`/`no` disables).
+/// is enabled (`REVIVE_COPY_MEMO`, default on; `0`/`off`/`false`/`no` disables).
 pub(crate) fn copy_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_COPY_MEMO");
+        let on = vx_core::switch::on_unless_off("REVIVE_COPY_MEMO");
         if on {
-            tracing::info!("descriptor: VICTORYX_COPY_MEMO=1, per-list weak shadow copy memo enabled");
+            tracing::info!("descriptor: REVIVE_COPY_MEMO=1, per-list weak shadow copy memo enabled");
         }
         on
     })
@@ -4325,7 +4325,7 @@ thread_local! {
 }
 
 /// RAII guard restoring [`MEMO_LIST`] when a bind scope exits.
-/// Holds `None` when `VICTORYX_COPY_MEMO` is disabled so neither entry nor drop
+/// Holds `None` when `REVIVE_COPY_MEMO` is disabled so neither entry nor drop
 /// touches `MEMO_LIST` TLS.
 pub(crate) struct MemoScope(Option<usize>);
 
@@ -4348,7 +4348,7 @@ fn memo_scope_with(list: usize, enabled: bool) -> MemoScope {
 }
 
 /// Scopes [`found_in_list`] lookups on this thread to `list` until dropped.
-/// Returns a no-op guard without touching TLS when `VICTORYX_COPY_MEMO` is off.
+/// Returns a no-op guard without touching TLS when `REVIVE_COPY_MEMO` is off.
 #[inline]
 pub(crate) fn memo_scope(list: usize) -> MemoScope {
     memo_scope_with(list, copy_memo())
@@ -6522,7 +6522,7 @@ mod tests {
         // made already, the host's that the other hardware tests share among
         // them, and every later one then fails to make a device (0x887A0007).
         // So this runs in a process of its own.
-        const CHILD: &str = "VICTORYX_TEST_DEBUG_LAYER_CHILD";
+        const CHILD: &str = "REVIVE_TEST_DEBUG_LAYER_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let out =
                 std::process::Command::new(std::env::current_exe().expect("this test binary"))
@@ -7489,11 +7489,11 @@ fn in_heap_pass() -> bool {
     IN_HEAP_PASS.with(std::cell::Cell::get)
 }
 
-/// `VICTORYX_PASS_ECHO=1`: the pass names the slots it makes for the next pass, as it did.
+/// `REVIVE_PASS_ECHO=1`: the pass names the slots it makes for the next pass, as it did.
 /// Adapted from `iceboerg00/larp-amd` / `larp-amd-refined` (GPL-3.0-or-later).
 fn pass_echo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_PASS_ECHO").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("REVIVE_PASS_ECHO").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Marks this thread as walking the pass's slots until dropped.

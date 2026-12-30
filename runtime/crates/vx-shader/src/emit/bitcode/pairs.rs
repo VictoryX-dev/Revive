@@ -1218,7 +1218,7 @@ mod tests {
         assert_eq!(other_only, Err(MEMORY), "other group memory");
     }
 
-    /// `VICTORYX_LOOP_EXIT`'s stuck flag is a lane's own variable (`Module::private_global`). Two
+    /// `REVIVE_LOOP_EXIT`'s stuck flag is a lane's own variable (`Module::private_global`). Two
     /// console lanes on one host thread would share it, so a module that stores to it must
     /// not be paired: any store is refused ([`super::OTHER_MEMORY`]).
     #[test]

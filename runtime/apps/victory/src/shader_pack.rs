@@ -299,7 +299,7 @@ fn left(stage: u8, loose: bool, listed: bool, used: pack::Use) -> Option<Left> {
     None
 }
 
-/// The GPU time a card-times report (`VICTORYX_CARD_TIMES_FILE`) gives each
+/// The GPU time a card-times report (`REVIVE_CARD_TIMES_FILE`) gives each
 /// program, in milliseconds, summed over its rows and the file's reports. A
 /// row is the time, two more numbers and a name with tabs between; the name
 /// says its programs each as a stage's name and the sixteen digits of the
@@ -340,7 +340,7 @@ fn card_times(text: &str) -> HashMap<(u64, u8), f64> {
 }
 
 /// The pipelines' folder of cache folder `cache`: the one the environment
-/// names (`named`, `VICTORYX_PIPELINE_CACHE_DIR`), as for a run, else the
+/// names (`named`, `REVIVE_PIPELINE_CACHE_DIR`), as for a run, else the
 /// cache's `pipelines`.
 fn pipelines_dir(cache: &Path, named: Option<&OsStr>) -> PathBuf {
     vx_core::config::pipelines_override(named, None)
@@ -967,7 +967,7 @@ pub fn run(options: Options) -> Result<()> {
     let pipelines = options.pipelines_dir.clone().unwrap_or_else(|| {
         pipelines_dir(
             &cache,
-            std::env::var_os("VICTORYX_PIPELINE_CACHE_DIR").as_deref(),
+            std::env::var_os("REVIVE_PIPELINE_CACHE_DIR").as_deref(),
         )
     });
     let output = options

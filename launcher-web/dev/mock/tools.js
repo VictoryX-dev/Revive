@@ -2,17 +2,17 @@
 import { shellState } from './shell.js';
 
 const FIXES = [
-  { key: 'pipeline_wait', symptom: 'Short stutters while driving or turning', help: 'A draw whose pipeline is still being made waits for it at most this long a frame, instead of until it is made: the frame goes on, and what it draws shows a frame or two later.', env: 'VICTORYX_PIPELINE_WAIT_MS', options: [['', 'Wait until made'], ['8', '8 ms a frame'], ['4', '4 ms a frame']], expert: false },
-  { key: 'cores', symptom: 'Stutter on an Intel CPU with E-cores', help: 'The game\'s threads are not bound to the fast cores: Windows places them. On a Ryzen with two core dies, "one die" keeps them on the first.', env: 'VICTORYX_CORES', options: [['', 'Fast cores'], ['free', 'Let Windows place'], ['ccd', 'One die (Ryzen)']], expert: false },
-  { key: 'fg_hudless', symptom: 'Crashes with frame generation on', help: 'Frame generation gets the picture without the HUD from a second copy: steadier on some drivers, a little more memory.', env: 'VICTORYX_FG_HUDLESS', options: [['', 'Off'], ['1', 'On']], expert: false },
-  { key: 'dred', symptom: 'GPU device removed', help: 'Records what the graphics card did last, so the log says where it stopped. A little slower.', env: 'VICTORYX_D3D12_DRED', options: [['', 'Off'], ['1', 'On']], expert: false },
-  { key: 'shader_opt', symptom: 'Broken shaders after a driver update', help: 'Shaders are translated without the optimiser: slower to build, safer on new drivers.', env: 'VICTORYX_SHADER_OPT', options: [['', 'Optimised'], ['0', 'Plain']], expert: true, rebuild: true },
-  { key: 'upload_ring', symptom: 'Texture pop-in on slow disks', help: 'A larger upload ring for streamed textures (more video memory).', env: 'VICTORYX_UPLOAD_RING_MB', options: [['', 'Default'], ['256', '256 MB'], ['512', '512 MB']], expert: true },
+  { key: 'pipeline_wait', symptom: 'Short stutters while driving or turning', help: 'A draw whose pipeline is still being made waits for it at most this long a frame, instead of until it is made: the frame goes on, and what it draws shows a frame or two later.', env: 'REVIVE_PIPELINE_WAIT_MS', options: [['', 'Wait until made'], ['8', '8 ms a frame'], ['4', '4 ms a frame']], expert: false },
+  { key: 'cores', symptom: 'Stutter on an Intel CPU with E-cores', help: 'The game\'s threads are not bound to the fast cores: Windows places them. On a Ryzen with two core dies, "one die" keeps them on the first.', env: 'REVIVE_CORES', options: [['', 'Fast cores'], ['free', 'Let Windows place'], ['ccd', 'One die (Ryzen)']], expert: false },
+  { key: 'fg_hudless', symptom: 'Crashes with frame generation on', help: 'Frame generation gets the picture without the HUD from a second copy: steadier on some drivers, a little more memory.', env: 'REVIVE_FG_HUDLESS', options: [['', 'Off'], ['1', 'On']], expert: false },
+  { key: 'dred', symptom: 'GPU device removed', help: 'Records what the graphics card did last, so the log says where it stopped. A little slower.', env: 'REVIVE_D3D12_DRED', options: [['', 'Off'], ['1', 'On']], expert: false },
+  { key: 'shader_opt', symptom: 'Broken shaders after a driver update', help: 'Shaders are translated without the optimiser: slower to build, safer on new drivers.', env: 'REVIVE_SHADER_OPT', options: [['', 'Optimised'], ['0', 'Plain']], expert: true, rebuild: true },
+  { key: 'upload_ring', symptom: 'Texture pop-in on slow disks', help: 'A larger upload ring for streamed textures (more video memory).', env: 'REVIVE_UPLOAD_RING_MB', options: [['', 'Default'], ['256', '256 MB'], ['512', '512 MB']], expert: true },
 ];
 
 const st = {
   fixes: { pipeline_wait: '8' },
-  extra: 'VICTORYX_HDR=1\n# VICTORYX_LOG=debug\nVICTORYX_HDR=0\nnot a variable',
+  extra: 'REVIVE_HDR=1\n# REVIVE_LOG=debug\nREVIVE_HDR=0\nnot a variable',
   cleared: null,
   log_level: null,
   paths: { game_exe: null, runtime_exe: null, fidelityfx_dir: null, dlss_dir: null, game_data_dir: null, game_cache_dir: 'D:\\ReVIve\\cache' },
@@ -33,7 +33,7 @@ const RUNS = [
 ].map((r) => ({ ...r, path: `C:\\Users\\u\\AppData\\Local\\VictoryX\\logs\\${r.file}` }));
 
 function makeLog(n, crash) {
-  const out = ['> revive-runtime.exe run "D:\\Games\\MyGame\\game.exe" --execute --console series-x -- -skipToIIS', 'VICTORYX_CACHE_DIR=D:\\ReVIve\\cache', 'VICTORYX_WARM_FROM_BLOBS=1'];
+  const out = ['> revive-runtime.exe run "D:\\Games\\MyGame\\game.exe" --execute --console series-x -- -skipToIIS', 'REVIVE_CACHE_DIR=D:\\ReVIve\\cache', 'REVIVE_WARM_FROM_BLOBS=1'];
   const words = ['streaming: area loaded', 'pipelines: warmed 412 from blobs', 'audio: voice pool grown', 'gpu: present 16.6 ms', 'hle: DirectStorage request batch', 'input: pad connected'];
   for (let i = 0; i < n; i++) {
     const t = `[${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.${String(i % 1000).padStart(3, '0')}]`;
@@ -60,7 +60,7 @@ function extraView() {
     if (!m) { if (!isOff) { bad++; rows.push({ i, kind: 'bad', line: i + 1, why: 'not NAME=value' }); } return; }
     if (isOff) off++; else on++;
     const j = lastOn(m[1]);
-    const [tag, tag_kind] = isOff ? ['off', 'faint'] : j !== i && j >= 0 ? [`replaced by line ${j + 1}`, 'faint'] : m[1] === 'VICTORYX_HDR' ? ['overrides the launcher', 'warn'] : ['added', 'muted'];
+    const [tag, tag_kind] = isOff ? ['off', 'faint'] : j !== i && j >= 0 ? [`replaced by line ${j + 1}`, 'faint'] : m[1] === 'REVIVE_HDR' ? ['overrides the launcher', 'warn'] : ['added', 'muted'];
     rows.push({ i, kind: 'var', name: m[1], value: m[2], on: !isOff, tag, tag_kind });
   });
   return { text: st.extra, lines: rows, on, off, bad, can_undo: st.cleared != null && !st.extra.trim() };
@@ -77,23 +77,23 @@ function advanced() {
   const paths = [
     { id: 'game_exe', label: 'Game exe (your own dump)', value: p.game_exe, auto: 'D:\\Games\\MyGame\\game.exe', folder: false, check: { kind: 'ok', text: 'game.exe found' } },
     { id: 'runtime_exe', label: 'Runtime revive-runtime.exe', value: p.runtime_exe, auto: 'C:\\ReVIve\\revive-runtime.exe', folder: false, check: { kind: 'ok', text: 'revive-runtime 0.1.0 (2026.12.09-r9)' }, found: ['C:\\ReVIve\\revive-runtime.exe', 'D:\\old\\ReVIve\\revive-runtime.exe'], hash: 'blake3 4f1c09ab72de55c1' },
-    { id: 'fidelityfx_dir', label: 'FidelityFX folder (VICTORYX_FSR_PATH)', value: p.fidelityfx_dir, auto: 'C:\\ReVIve\\fidelityfx', folder: true, check: { kind: 'warn', text: 'FSR 3.1 found; FSR 4 needs an RDNA 4 card' } },
-    { id: 'dlss_dir', label: 'DLSS folder (VICTORYX_DLSS_PATH)', value: p.dlss_dir, auto: null, folder: true, check: { kind: 'bad', text: 'no nvngx_dlss.dll found' }, note: 'NVIDIA\'s nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA\'s.' },
-    { id: 'game_data_dir', label: 'Data folder: saves and settings (VICTORYX_DATA_DIR)', value: p.game_data_dir, auto: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', folder: true, check: { kind: 'ok', text: 'folder exists' } },
-    { id: 'game_cache_dir', label: 'Cache folder (VICTORYX_CACHE_DIR)', value: p.game_cache_dir, auto: autoCache, folder: true, check: cacheCheck, note: 'Isolated to %LOCALAPPDATA%\\VictoryX\\game\\revive-cache by default so other forks never contaminate ReVIve\'s pipeline or shader caches, while saves remain shared in VictoryX\\game\\data.' },
+    { id: 'fidelityfx_dir', label: 'FidelityFX folder (REVIVE_FSR_PATH)', value: p.fidelityfx_dir, auto: 'C:\\ReVIve\\fidelityfx', folder: true, check: { kind: 'warn', text: 'FSR 3.1 found; FSR 4 needs an RDNA 4 card' } },
+    { id: 'dlss_dir', label: 'DLSS folder (REVIVE_DLSS_PATH)', value: p.dlss_dir, auto: null, folder: true, check: { kind: 'bad', text: 'no nvngx_dlss.dll found' }, note: 'NVIDIA\'s nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA\'s.' },
+    { id: 'game_data_dir', label: 'Data folder: saves and settings (REVIVE_DATA_DIR)', value: p.game_data_dir, auto: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', folder: true, check: { kind: 'ok', text: 'folder exists' } },
+    { id: 'game_cache_dir', label: 'Cache folder (REVIVE_CACHE_DIR)', value: p.game_cache_dir, auto: autoCache, folder: true, check: cacheCheck, note: 'Isolated to %LOCALAPPDATA%\\VictoryX\\game\\revive-cache by default so other forks never contaminate ReVIve\'s pipeline or shader caches, while saves remain shared in VictoryX\\game\\data.' },
   ];
   const ex = extraView();
   const rows = [
-    ['paths', 'VICTORYX_CACHE_DIR', effectiveCache, p.game_cache_dir ? 'your cache folder' : 'the default isolated ReVIve cache folder'],
-    ['paths', 'VICTORYX_DATA_DIR', 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', 'the default data folder'],
-    ['paths', 'VICTORYX_FSR_PATH', 'C:\\ReVIve\\fidelityfx', 'found beside the runtime'],
-    ['launch', 'VICTORYX_WARM_FROM_BLOBS', '1', 'always: warms all pipelines at the menu'],
-    ['launch', 'VICTORYX_FRAME_RATE', '60', 'the frame-rate cap'],
-    ['launch', 'VICTORYX_TRAINER', '1', 'the default'],
-    ['launch', 'VICTORYX_PROMPTS', 'auto', 'the default'],
-    ['launch', 'VICTORYX_DS_TRIGGERS', '1', 'the default'],
+    ['paths', 'REVIVE_CACHE_DIR', effectiveCache, p.game_cache_dir ? 'your cache folder' : 'the default isolated ReVIve cache folder'],
+    ['paths', 'REVIVE_DATA_DIR', 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', 'the default data folder'],
+    ['paths', 'REVIVE_FSR_PATH', 'C:\\ReVIve\\fidelityfx', 'found beside the runtime'],
+    ['launch', 'REVIVE_WARM_FROM_BLOBS', '1', 'always: warms all pipelines at the menu'],
+    ['launch', 'REVIVE_FRAME_RATE', '60', 'the frame-rate cap'],
+    ['launch', 'REVIVE_TRAINER', '1', 'the default'],
+    ['launch', 'REVIVE_PROMPTS', 'auto', 'the default'],
+    ['launch', 'REVIVE_DS_TRIGGERS', '1', 'the default'],
     ...Object.entries(st.fixes).map(([k, val]) => ['fixes', FIXES.find((f) => f.key === k).env, val, `Fix problems: ${FIXES.find((f) => f.key === k).symptom}`]),
-    ...(st.log_level ? [['diagnostics', 'VICTORYX_LOG', st.log_level, 'Diagnostics']] : []),
+    ...(st.log_level ? [['diagnostics', 'REVIVE_LOG', st.log_level, 'Diagnostics']] : []),
     ...ex.lines.filter((l) => l.kind === 'var' && l.on).map((l) => ['extra', l.name, l.value, `your extra variable${l.tag === 'overrides the launcher' ? ' (overrides the launcher)' : ''}`]),
   ].map(([group, name, value, why]) => ({ group, name, value, why, mine: why.startsWith('your extra variable') }));
   const command = 'revive-runtime.exe run "D:\\Games\\MyGame\\game.exe" --execute --console series-x -- -skipToIIS';
@@ -105,7 +105,7 @@ function advanced() {
     extra: ex,
     log_level: st.log_level,
     rows,
-    prefix: 'VICTORYX_',
+    prefix: 'REVIVE_',
     command,
     workdir: 'C:\\ReVIve',
     preview: rows.map((r) => `${r.name}=${r.value}`).join('\n') + `\n\n${command}`,
@@ -283,7 +283,7 @@ export default {
     if (op === 'remove') { lines.splice(index, 1); st.extra = lines.join('\n'); }
     if (op === 'clear') { st.cleared = st.extra; st.extra = ''; }
     if (op === 'undo') { st.extra = st.cleared || ''; st.cleared = null; }
-    if (op === 'paste') { const t = text || 'VICTORYX_LOG=debug'; st.extra = `${st.extra}\n${t}`.trim(); m.toast('Pasted 1 line(s): 1 added, 0 replaced.'); }
+    if (op === 'paste') { const t = text || 'REVIVE_LOG=debug'; st.extra = `${st.extra}\n${t}`.trim(); m.toast('Pasted 1 line(s): 1 added, 0 replaced.'); }
     return null;
   },
   tools_set_log_level: ({ value }) => { st.log_level = value.trim() || null; return null; },

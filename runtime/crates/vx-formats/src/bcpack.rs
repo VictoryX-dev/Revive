@@ -18,10 +18,10 @@ pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack/bcpack.rs"), BUILTIN];
 #[path = "bcpack/gdk_ref.rs"]
 mod reference;
 
-/// `VICTORYX_BCPACK_OLD_BC7=1`: retain the legacy BC7 dictionary A/B switch
+/// `REVIVE_BCPACK_OLD_BC7=1`: retain the legacy BC7 dictionary A/B switch
 /// and its separate storage identity.
 pub fn old_bc7_reading() -> bool {
-    std::env::var_os("VICTORYX_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+    std::env::var_os("REVIVE_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
 pub struct Tables(fast_bcpack::Tables);

@@ -1040,7 +1040,7 @@ impl LauncherApp {
             &if n > 0 {
                 format!("{n} on")
             } else {
-                "VICTORYX_* variables of your own".to_owned()
+                "REVIVE_* variables of your own".to_owned()
             },
             n > 0,
             false,

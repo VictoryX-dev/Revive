@@ -9,7 +9,7 @@
 //! better ones, and a host has kinds: cores with a larger shared cache, or
 //! cores of a faster class.
 //!
-//! `VICTORYX_CORES` says what is done:
+//! `REVIVE_CORES` says what is done:
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
@@ -214,7 +214,7 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// The processors under the largest L3 cache(s), restricted to the fastest core class.
 ///
 /// On symmetric multi-CCD CPUs the equally sized L3 domains are unioned (the
-/// cores are all alike), unless `one_domain` (`VICTORYX_CORES=ccd`): then the
+/// cores are all alike), unless `one_domain` (`REVIVE_CORES=ccd`): then the
 /// lowest-numbered domain is picked when it can provide all console
 /// processors; otherwise the union is kept.
 fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
@@ -248,7 +248,7 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
 
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
-/// sizes differ (or, with `VICTORYX_CORES=ccd`, one sufficiently large domain
+/// sizes differ (or, with `REVIVE_CORES=ccd`, one sufficiently large domain
 /// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
 fn better() -> Option<u64> {
@@ -341,7 +341,7 @@ fn preload_domains(system: u64) -> Option<(u64, u64)> {
     preload_cores(&cores, &caches)
 }
 
-/// What `VICTORYX_CORES` asks for (the module's text).
+/// What `REVIVE_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast,
@@ -358,15 +358,15 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("VICTORYX_CORES").as_deref());
+        let mode = parse_mode(std::env::var_os("REVIVE_CORES").as_deref());
         if mode == Mode::Free {
-            tracing::info!("thread placement: VICTORYX_CORES=free; nothing is bound");
+            tracing::info!("thread placement: REVIVE_CORES=free; nothing is bound");
         }
         mode
     })
 }
 
-/// `VICTORYX_CORES` (`fast`, `ccd`, `title`, `free`, `split`, or `split:<n>`):
+/// `REVIVE_CORES` (`fast`, `ccd`, `title`, `free`, `split`, or `split:<n>`):
 /// anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     let Some(raw) = value else {
@@ -381,10 +381,10 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
         if let Ok(n) = rest.trim().parse::<usize>() {
             return Mode::Split(Some(n));
         }
-        tracing::warn!("thread placement: VICTORYX_CORES={} is invalid; fast is used", trimmed.trim());
+        tracing::warn!("thread placement: REVIVE_CORES={} is invalid; fast is used", trimmed.trim());
         return Mode::Fast;
     }
-    match vx_core::switch::word_in("VICTORYX_CORES", Some(raw), &["fast", "ccd", "title", "free"]) {
+    match vx_core::switch::word_in("REVIVE_CORES", Some(raw), &["fast", "ccd", "title", "free"]) {
         Some("ccd") => Mode::Ccd,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
@@ -541,14 +541,14 @@ struct CpuSetPlan {
     compat_mask: Option<usize>,
 }
 
-/// `VICTORYX_BG_TAIL_CORES`: `1` (or `on`/`true`/`yes`) steers the background
+/// `REVIVE_BG_TAIL_CORES`: `1` (or `on`/`true`/`yes`) steers the background
 /// workers of a CPU whose 6 to 9 cores are all alike under one L3 onto its
 /// last one or two cores ([`select_cpu_sets`]), as before. Unset or anything
 /// else (the default): such a CPU binds nothing and the workers run on every
 /// core, as on VODKA, which confines them on hybrid CPUs only. Read once.
 fn background_tail_cores() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_background_tail_cores(std::env::var("VICTORYX_BG_TAIL_CORES").ok().as_deref()))
+    *ON.get_or_init(|| parse_background_tail_cores(std::env::var("REVIVE_BG_TAIL_CORES").ok().as_deref()))
 }
 
 fn parse_background_tail_cores(value: Option<&str>) -> bool {
@@ -636,7 +636,7 @@ fn select_cpu_sets(
         // Homogeneous single-CCD (or symmetric <14-thread CCD) CPU:
         // - < 6 physical cores: stay unbound.
         // - 6..=9 physical cores (e.g. 6c 9600X, 8c 7800X3D): stay unbound by default;
-        //   with `VICTORYX_BG_TAIL_CORES=1` leave title & recording threads unbound
+        //   with `REVIVE_BG_TAIL_CORES=1` leave title & recording threads unbound
         //   across all cores (avoid starving 8 recording threads), and only steer
         //   background workers onto the last 1-2 cores.
         // - >= 10 physical cores (e.g. 12c 5900X): split primary (first N - N/3 cores)
@@ -821,7 +821,7 @@ fn split_masks(mut masks: Vec<u64>, rest: Option<usize>, preferred: Option<u64>)
 fn split(rest: Option<usize>, allowed: u64) -> Option<usize> {
     let Ok(cores) = classed_cores() else {
         tracing::info!(
-            "thread placement: VICTORYX_CORES=split, but the host does not describe its cores in one group; nothing is bound"
+            "thread placement: REVIVE_CORES=split, but the host does not describe its cores in one group; nothing is bound"
         );
         return None;
     };
@@ -832,7 +832,7 @@ fn split(rest: Option<usize>, allowed: u64) -> Option<usize> {
         None
     };
     let Some((title, others, title_cores, other_cores)) = split_masks(masks, rest, preferred) else {
-        tracing::info!("thread placement: VICTORYX_CORES=split needs four cores or more; nothing is bound");
+        tracing::info!("thread placement: REVIVE_CORES=split needs four cores or more; nothing is bound");
         return None;
     };
     SPLIT_PROCESS.store(allowed as usize, Relaxed);
@@ -842,7 +842,7 @@ fn split(rest: Option<usize>, allowed: u64) -> Option<usize> {
         others = listed(others),
         title_cores,
         other_cores,
-        "thread placement: VICTORYX_CORES=split: title and frame threads on {title_cores} cores, \
+        "thread placement: REVIVE_CORES=split: title and frame threads on {title_cores} cores, \
          background/driver threads on {other_cores} cores"
     );
     Some(title as usize)
@@ -1013,7 +1013,7 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Effective logical processor count available to title and frame threads
-/// (the bound P-core / L3-domain pool when `VICTORYX_CORES` binds, else total
+/// (the bound P-core / L3-domain pool when `REVIVE_CORES` binds, else total
 /// logical processors).
 pub fn effective_frame_threads() -> usize {
     match binding() {
@@ -1027,16 +1027,16 @@ pub fn effective_frame_threads() -> usize {
 #[cfg(target_arch = "x86_64")]
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
-/// Whether audio worker threads get [`FTZ_DAZ`]: on unless `VICTORYX_DENORMALS=keep`
+/// Whether audio worker threads get [`FTZ_DAZ`]: on unless `REVIVE_DENORMALS=keep`
 /// (adapted from `skuza-oss/vodka`, GPL-3.0-or-later).
 fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let keep = std::env::var("VICTORYX_DENORMALS")
+        let keep = std::env::var("REVIVE_DENORMALS")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
         tracing::info!(
             flush = !keep,
-            "audio worker thread: denormal floats flushed to zero as on the console (VICTORYX_DENORMALS=keep turns it off)"
+            "audio worker thread: denormal floats flushed to zero as on the console (REVIVE_DENORMALS=keep turns it off)"
         );
         !keep
     })
@@ -1113,7 +1113,7 @@ fn parse_keep_ecoqos(value: Option<&str>) -> bool {
 
 fn keep_ecoqos() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| parse_keep_ecoqos(std::env::var("VICTORYX_ECOQOS").ok().as_deref()))
+    *KEEP.get_or_init(|| parse_keep_ecoqos(std::env::var("REVIVE_ECOQOS").ok().as_deref()))
 }
 
 /// Applies `ThreadPowerThrottling` (`EXECUTION_SPEED` controlled, `state_mask = 0`
@@ -1145,7 +1145,7 @@ fn apply_thread_ecoqos_opt_out(thread: *mut c_void) -> bool {
     ) != 0
 }
 
-/// Opts `thread` out of Windows 11 EcoQoS throttling unless `VICTORYX_ECOQOS=1`.
+/// Opts `thread` out of Windows 11 EcoQoS throttling unless `REVIVE_ECOQOS=1`.
 fn opt_out_thread_ecoqos(thread: *mut c_void) {
     if !keep_ecoqos() {
         let _ = apply_thread_ecoqos_opt_out(thread);
@@ -1153,7 +1153,7 @@ fn opt_out_thread_ecoqos(thread: *mut c_void) {
 }
 
 /// Applies process power-throttling opt-outs: when `keep_ecoqos` is set
-/// (`VICTORYX_ECOQOS=1`), leaves execution speed to Windows while still
+/// (`REVIVE_ECOQOS=1`), leaves execution speed to Windows while still
 /// requesting `IGNORE_TIMER_RESOLUTION` so the 5.3 ms audio mixer's 1 ms
 /// timers are never throttled; otherwise requests both in one call and falls
 /// back to applying each flag independently if older Windows rejects the
@@ -1175,12 +1175,12 @@ fn configure_throttling(keep_ecoqos: bool, mut apply: impl FnMut(u32) -> bool) {
 /// throttling and timer-resolution throttling (`ProcessPowerThrottling`) so
 /// background scheduling heuristics do not park title/streaming threads or
 /// throttle the audio mixer's 1 ms timers.
-/// Set `VICTORYX_ECOQOS=1` to keep Windows EcoQoS while retaining timer opt-out.
+/// Set `REVIVE_ECOQOS=1` to keep Windows EcoQoS while retaining timer opt-out.
 pub fn opt_out_ecoqos() {
     let keep_ecoqos = keep_ecoqos();
     if keep_ecoqos {
         tracing::info!(
-            "power throttling: EcoQoS opt-out disabled (VICTORYX_ECOQOS=1); keeping mixer timer resolution opt-out"
+            "power throttling: EcoQoS opt-out disabled (REVIVE_ECOQOS=1); keeping mixer timer resolution opt-out"
         );
     }
     const PROCESS_POWER_THROTTLING: i32 = 4;
@@ -1217,7 +1217,7 @@ pub fn opt_out_ecoqos() {
     if applied != 0 && !keep_ecoqos {
         tracing::info!(
             mask = applied,
-            "power throttling: EcoQoS and timer-throttling disabled for process (VICTORYX_ECOQOS=1 keeps Windows EcoQoS)"
+            "power throttling: EcoQoS and timer-throttling disabled for process (REVIVE_ECOQOS=1 keeps Windows EcoQoS)"
         );
     }
 }
@@ -1424,14 +1424,14 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
-/// `VICTORYX_PRIORITY_BOOST`: unset or `keep` (the default, as in VODKA),
+/// `REVIVE_PRIORITY_BOOST`: unset or `keep` (the default, as in VODKA),
 /// the title's `SetProcessPriorityBoost` is ours
 /// ([`SetProcessPriorityBoost`]) and does not pass on a disable. `0`, `off`,
 /// `false`, `no`, `pass` or `title`: the call is not hooked at all and the
 /// title's disable reaches Windows, as before. Read once.
 fn keep_priority_boost() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| parse_keep_priority_boost(std::env::var("VICTORYX_PRIORITY_BOOST").ok().as_deref()))
+    *KEEP.get_or_init(|| parse_keep_priority_boost(std::env::var("REVIVE_PRIORITY_BOOST").ok().as_deref()))
 }
 
 /// Whether the setting keeps the boost: anything but a pass word (any case, trimmed).
@@ -1441,7 +1441,7 @@ fn parse_keep_priority_boost(value: Option<&str>) -> bool {
     })
 }
 
-/// The title's `SetProcessPriorityBoost`, unless `VICTORYX_PRIORITY_BOOST=0`
+/// The title's `SetProcessPriorityBoost`, unless `REVIVE_PRIORITY_BOOST=0`
 /// ([`keep_priority_boost`]): the title turns Windows' dynamic
 /// priority boost off for the whole process once at start, which takes it
 /// from our host threads too (a thread woken from a wait is not lifted for
@@ -1454,7 +1454,7 @@ extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::info!(
-                "priority boost: the title's disable is not passed on (VICTORYX_PRIORITY_BOOST=0 passes it on)"
+                "priority boost: the title's disable is not passed on (REVIVE_PRIORITY_BOOST=0 passes it on)"
             )
         });
         return 1;
@@ -1465,11 +1465,11 @@ extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -
 
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)];
-    // Hooked unless `VICTORYX_PRIORITY_BOOST=0`: then the title's call reaches the host as before.
+    // Hooked unless `REVIVE_PRIORITY_BOOST=0`: then the title's call reaches the host as before.
     if keep_priority_boost() {
         exports.push(hle_export!(SetProcessPriorityBoost));
     }
-    // batch B9: likewise `VICTORYX_TITLE_PRIO=lmb` only.
+    // batch B9: likewise `REVIVE_TITLE_PRIO=lmb` only.
     if title_prio::wanted() {
         exports.push(hle_export!(SetThreadPriority));
     }
@@ -1747,7 +1747,7 @@ mod tests {
         // 6-core (12 threads, e.g. 9600X): by default nothing is bound (background workers on every core).
         let hex: Vec<_> = (0..12u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, 0, 0)).collect();
         assert!(super::select_cpu_sets(&hex, &[(0, 0xfff, 32 << 20)], Some(0xfff), Mode::Fast, false).is_none());
-        // With VICTORYX_BG_TAIL_CORES=1: title unbound (all 6 cores), bg workers prefer last 1 core.
+        // With REVIVE_BG_TAIL_CORES=1: title unbound (all 6 cores), bg workers prefer last 1 core.
         let p6 = super::select_cpu_sets(&hex, &[(0, 0xfff, 32 << 20)], Some(0xfff), Mode::Fast, true)
             .expect("6-core must isolate background workers on last 1 core");
         assert!(p6.primary_ids.is_empty());
@@ -1759,7 +1759,7 @@ mod tests {
         for m in [Mode::Fast, Mode::Ccd] {
             assert!(super::select_cpu_sets(&oct, &[(0, FIRST, 96 << 20)], Some(FIRST), m, false).is_none());
         }
-        // With VICTORYX_BG_TAIL_CORES=1: title unbound (all 8 cores), bg workers prefer last 2 cores.
+        // With REVIVE_BG_TAIL_CORES=1: title unbound (all 8 cores), bg workers prefer last 2 cores.
         let p8 = super::select_cpu_sets(&oct, &[(0, FIRST, 96 << 20)], Some(FIRST), Mode::Fast, true)
             .expect("8-core must isolate background workers on last 2 cores");
         assert!(p8.primary_ids.is_empty());
@@ -1782,7 +1782,7 @@ mod tests {
         assert_eq!(p12.primary_ids, (256..272).collect::<Vec<u32>>());
         assert_eq!(p12.background_ids, (272..280).collect::<Vec<u32>>());
         assert_eq!(p12.compat_mask, Some(0xffff));
-        // 10 cores and more keep their split whatever VICTORYX_BG_TAIL_CORES says.
+        // 10 cores and more keep their split whatever REVIVE_BG_TAIL_CORES says.
         let l3 = [(0, 0xfff, 32 << 20), (0, 0xfff_000, 32 << 20)];
         assert_eq!(super::select_cpu_sets(&dec2, &l3, Some(all24), Mode::Fast, true), Some(p12));
     }
@@ -1797,7 +1797,7 @@ mod tests {
         }
     }
 
-    /// The other kinds of CPU are placed as before whatever `VICTORYX_BG_TAIL_CORES` says.
+    /// The other kinds of CPU are placed as before whatever `REVIVE_BG_TAIL_CORES` says.
     #[test]
     fn background_tail_cores_change_only_uniform_six_to_nine_core_cpus() {
         let x3d: Vec<_> = (0..32u8).map(|lp| make_entry(256 + u32::from(lp), 0, lp, lp / 16, 0)).collect();

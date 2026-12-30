@@ -23,11 +23,11 @@
 //! whole, to a temporary name renamed over it, by whoever saves the list of
 //! creations (`super::blobs::save_created`), when something changed.
 //!
-//! `VICTORYX_WARM_MANIFEST` (read as `vx_core::switch::word_in` reads a word):
+//! `REVIVE_WARM_MANIFEST` (read as `vx_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
 //! warns of an entry whose name differs. Any other value warns and is on. Off
-//! with the blobs off (`VICTORYX_PIPELINE_BLOBS=0`) or kept in process.
+//! with the blobs off (`REVIVE_PIPELINE_BLOBS=0`) or kept in process.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -51,252 +51,252 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, launcher/UI/input settings, logging, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
-    "VICTORYX_KEEP_SRV_LAYOUT",
-    "VICTORYX_NIGHT_WINDOW_BARRIER",
-    "VICTORYX_WINDOW_FENCE",
-    "VICTORYX_EXPOSURE_WAIT",
-    "VICTORYX_TEST_EXPOSURE_EMPTY",
-    "VICTORYX_OWN_THREADS",
-    "VICTORYX_REFLECTION_ORDER",
+    "REVIVE_KEEP_SRV_LAYOUT",
+    "REVIVE_NIGHT_WINDOW_BARRIER",
+    "REVIVE_WINDOW_FENCE",
+    "REVIVE_EXPOSURE_WAIT",
+    "REVIVE_TEST_EXPOSURE_EMPTY",
+    "REVIVE_OWN_THREADS",
+    "REVIVE_REFLECTION_ORDER",
     // The CPU water pass order has no effect on a pipeline description.
-    "VICTORYX_WATER_DISTURBER_ORDER",
-    "VICTORYX_SCOPED_BARRIERS",
-    "VICTORYX_SCOPED_TEXTURE_SYNC",
-    "VICTORYX_TRANSITION_RUNS",
-    "VICTORYX_COALESCE_LIST_BARRIERS",
-    "VICTORYX_READ_ONLY_DSV",
-    "VICTORYX_PROMOTED_STAGE_CACHE",
-    "VICTORYX_ARRAY_VIEWS",
-    "VICTORYX_BUNDLE_RUNS",
-    "VICTORYX_BUNDLE_SUBRANGES",
-    "VICTORYX_FSR_VERSION",
-    "VICTORYX_UPLOAD_TAILS",
-    "VICTORYX_THIN_EARLY_PRIORITY",
-    "VICTORYX_THIN_LARGEST_FIRST",
-    "VICTORYX_THIN_STEAL_SMALLEST",
-    "VICTORYX_THIN_PREFIX_SEND",
-    "VICTORYX_STAGING_CARD_MAPPED",
-    "VICTORYX_MIP_BIAS",
-    "VICTORYX_PHASE_SPLIT",
-    "VICTORYX_P11_SPLIT",
-    "VICTORYX_RT_PHASE_BOOST",
-    "VICTORYX_PHASE_QUEUE_WAIT",
-    "VICTORYX_LIGHTING_FIRST",
-    "VICTORYX_ASYNC_LOADED_DETILE",
-    "VICTORYX_XMA_SIMD",
-    "VICTORYX_PRELOAD",
-    "VICTORYX_KEEP_GRAPHICS_PIPELINES",
-    "VICTORYX_KEEP_DRAWN_PIPELINES",
-    "VICTORYX_KEEP_WORLD_LOAD",
-    "VICTORYX_QUAD_PREWARM",
-    "VICTORYX_QUAD_VARIANT_WAIT",
-    "VICTORYX_PIPELINE_WAIT_MS",
-    "VICTORYX_PIPELINE_WAIT_MOST_S",
-    "VICTORYX_COMPILE_ROOM",
-    "VICTORYX_PIPELINE_HOLD_PRIORITY",
-    "VICTORYX_WAIT_BOOST",
-    "VICTORYX_PIPELINE_BLOBS_MEMORY_MB",
-    "VICTORYX_PIPELINE_CACHE_DIR",
-    "VICTORYX_WORKER_STACK_MB",
-    "VICTORYX_LOG",
-    "VICTORYX_CARD_TIMES",
-    "VICTORYX_CARD_TIMES_FILE",
-    "VICTORYX_WARM_MANIFEST",
-    "VICTORYX_WARM_FROM_BLOBS",
-    "VICTORYX_WARM_BACKGROUND",
-    "VICTORYX_WARM_BAD",
-    "VICTORYX_COMPILER_GUARD",
-    "VICTORYX_SKIP_PIPELINES",
-    "VICTORYX_LEAVE_OUT",
-    "VICTORYX_DEFER_CACHED_COMPUTE",
-    "VICTORYX_HOLD_ALL_PIPELINES",
-    "VICTORYX_LAZY_PIPELINES",
-    "VICTORYX_PIPELINE_ASK_AHEAD",
-    "VICTORYX_BG_PROCESSING",
-    "VICTORYX_D3D_BG_WATCH",
-    "VICTORYX_GPU_DETILE",
-    "VICTORYX_TEX_BLOCK_MB",
-    "VICTORYX_BARRIERS_TITLE_SYNC_NONE",
-    "VICTORYX_PIECES_COPY_UNORDERED",
-    "VICTORYX_PIECES_COPY_CPU_WAIT",
-    "VICTORYX_PACK_COPIES",
-    "VICTORYX_FEED_DIRECT",
-    "VICTORYX_JOIN_WAKE",
-    "VICTORYX_WAIT_SPIN_US",
-    "VICTORYX_WAIT_POLL_MAX_US",
-    "VICTORYX_PRIORITY_BOOST",
-    "VICTORYX_BG_TAIL_CORES",
-    "VICTORYX_DSTORAGE_WORKERS",
-    "VICTORYX_DSTORAGE_STAGING_MB",
-    "VICTORYX_DSTORAGE_RANDOM_ACCESS",
-    "VICTORYX_DSTORAGE_CHARGE_PLAIN",
-    "VICTORYX_DSTORAGE_BOOST",
-    "VICTORYX_DSTORAGE_TARGETED_WAKE",
-    "VICTORYX_ECOQOS",
-    "VICTORYX_SWAPCHAIN_BUFFERS",
-    "VICTORYX_TEXEVENT_THREADS",
-    "VICTORYX_UPLOAD_ARENA_AHEAD",
-    "VICTORYX_STAGING_IDLE_MS",
-    "VICTORYX_RELAY_PRIORITY",
-    "VICTORYX_RT_FAST_TRACE",
-    "VICTORYX_RT_TLAS_FAST_BUILD",
-    "VICTORYX_RT_BLAS_CACHE",
-    "VICTORYX_COPY_ENHANCED_BARRIER",
-    "VICTORYX_ALIAS_SHARE",
-    "VICTORYX_UMA",
-    "VICTORYX_FSR_PROXY",
-    "VICTORYX_FSR_PROXY_UI",
-    "VICTORYX_FSR_PATH",
-    "VICTORYX_FSR_FG_VERSION",
-    "VICTORYX_FSR_AUTO_EXPOSURE",
-    "VICTORYX_FSR_PRE_EXPOSURE",
-    "VICTORYX_MOCHI_PATH", "VICTORYX_XESS_PATH", "VICTORYX_XESS_JITTER", "VICTORYX_XESS_FG",
-    "VICTORYX_FSR_VELOCITY_FACTOR", "VICTORYX_FSR_REACTIVE_SCALE",
-    "VICTORYX_FSR_SHADING_CHANGE_SCALE", "VICTORYX_FSR_ACCUMULATION_ADDED", "VICTORYX_FSR_MIN_DISOCCLUSION",
-    "VICTORYX_DEFER_UPSCALER_RESET",
-    "VICTORYX_DLSS_PATH",
-    "VICTORYX_NATIVE_DENOISER",
-    "VICTORYX_FG_HUDLESS",
-    "VICTORYX_FG_HUDLESS_SKIP_PLANES",
-    "VICTORYX_FG_CADENCE_GATE",
-    "VICTORYX_FG_GAP_CUT",
-    "VICTORYX_FG_CARRY_RESET",
-    "VICTORYX_FSR_FG_METERS",
+    "REVIVE_WATER_DISTURBER_ORDER",
+    "REVIVE_SCOPED_BARRIERS",
+    "REVIVE_SCOPED_TEXTURE_SYNC",
+    "REVIVE_TRANSITION_RUNS",
+    "REVIVE_COALESCE_LIST_BARRIERS",
+    "REVIVE_READ_ONLY_DSV",
+    "REVIVE_PROMOTED_STAGE_CACHE",
+    "REVIVE_ARRAY_VIEWS",
+    "REVIVE_BUNDLE_RUNS",
+    "REVIVE_BUNDLE_SUBRANGES",
+    "REVIVE_FSR_VERSION",
+    "REVIVE_UPLOAD_TAILS",
+    "REVIVE_THIN_EARLY_PRIORITY",
+    "REVIVE_THIN_LARGEST_FIRST",
+    "REVIVE_THIN_STEAL_SMALLEST",
+    "REVIVE_THIN_PREFIX_SEND",
+    "REVIVE_STAGING_CARD_MAPPED",
+    "REVIVE_MIP_BIAS",
+    "REVIVE_PHASE_SPLIT",
+    "REVIVE_P11_SPLIT",
+    "REVIVE_RT_PHASE_BOOST",
+    "REVIVE_PHASE_QUEUE_WAIT",
+    "REVIVE_LIGHTING_FIRST",
+    "REVIVE_ASYNC_LOADED_DETILE",
+    "REVIVE_XMA_SIMD",
+    "REVIVE_PRELOAD",
+    "REVIVE_KEEP_GRAPHICS_PIPELINES",
+    "REVIVE_KEEP_DRAWN_PIPELINES",
+    "REVIVE_KEEP_WORLD_LOAD",
+    "REVIVE_QUAD_PREWARM",
+    "REVIVE_QUAD_VARIANT_WAIT",
+    "REVIVE_PIPELINE_WAIT_MS",
+    "REVIVE_PIPELINE_WAIT_MOST_S",
+    "REVIVE_COMPILE_ROOM",
+    "REVIVE_PIPELINE_HOLD_PRIORITY",
+    "REVIVE_WAIT_BOOST",
+    "REVIVE_PIPELINE_BLOBS_MEMORY_MB",
+    "REVIVE_PIPELINE_CACHE_DIR",
+    "REVIVE_WORKER_STACK_MB",
+    "REVIVE_LOG",
+    "REVIVE_CARD_TIMES",
+    "REVIVE_CARD_TIMES_FILE",
+    "REVIVE_WARM_MANIFEST",
+    "REVIVE_WARM_FROM_BLOBS",
+    "REVIVE_WARM_BACKGROUND",
+    "REVIVE_WARM_BAD",
+    "REVIVE_COMPILER_GUARD",
+    "REVIVE_SKIP_PIPELINES",
+    "REVIVE_LEAVE_OUT",
+    "REVIVE_DEFER_CACHED_COMPUTE",
+    "REVIVE_HOLD_ALL_PIPELINES",
+    "REVIVE_LAZY_PIPELINES",
+    "REVIVE_PIPELINE_ASK_AHEAD",
+    "REVIVE_BG_PROCESSING",
+    "REVIVE_D3D_BG_WATCH",
+    "REVIVE_GPU_DETILE",
+    "REVIVE_TEX_BLOCK_MB",
+    "REVIVE_BARRIERS_TITLE_SYNC_NONE",
+    "REVIVE_PIECES_COPY_UNORDERED",
+    "REVIVE_PIECES_COPY_CPU_WAIT",
+    "REVIVE_PACK_COPIES",
+    "REVIVE_FEED_DIRECT",
+    "REVIVE_JOIN_WAKE",
+    "REVIVE_WAIT_SPIN_US",
+    "REVIVE_WAIT_POLL_MAX_US",
+    "REVIVE_PRIORITY_BOOST",
+    "REVIVE_BG_TAIL_CORES",
+    "REVIVE_DSTORAGE_WORKERS",
+    "REVIVE_DSTORAGE_STAGING_MB",
+    "REVIVE_DSTORAGE_RANDOM_ACCESS",
+    "REVIVE_DSTORAGE_CHARGE_PLAIN",
+    "REVIVE_DSTORAGE_BOOST",
+    "REVIVE_DSTORAGE_TARGETED_WAKE",
+    "REVIVE_ECOQOS",
+    "REVIVE_SWAPCHAIN_BUFFERS",
+    "REVIVE_TEXEVENT_THREADS",
+    "REVIVE_UPLOAD_ARENA_AHEAD",
+    "REVIVE_STAGING_IDLE_MS",
+    "REVIVE_RELAY_PRIORITY",
+    "REVIVE_RT_FAST_TRACE",
+    "REVIVE_RT_TLAS_FAST_BUILD",
+    "REVIVE_RT_BLAS_CACHE",
+    "REVIVE_COPY_ENHANCED_BARRIER",
+    "REVIVE_ALIAS_SHARE",
+    "REVIVE_UMA",
+    "REVIVE_FSR_PROXY",
+    "REVIVE_FSR_PROXY_UI",
+    "REVIVE_FSR_PATH",
+    "REVIVE_FSR_FG_VERSION",
+    "REVIVE_FSR_AUTO_EXPOSURE",
+    "REVIVE_FSR_PRE_EXPOSURE",
+    "REVIVE_MOCHI_PATH", "REVIVE_XESS_PATH", "REVIVE_XESS_JITTER", "REVIVE_XESS_FG",
+    "REVIVE_FSR_VELOCITY_FACTOR", "REVIVE_FSR_REACTIVE_SCALE",
+    "REVIVE_FSR_SHADING_CHANGE_SCALE", "REVIVE_FSR_ACCUMULATION_ADDED", "REVIVE_FSR_MIN_DISOCCLUSION",
+    "REVIVE_DEFER_UPSCALER_RESET",
+    "REVIVE_DLSS_PATH",
+    "REVIVE_NATIVE_DENOISER",
+    "REVIVE_FG_HUDLESS",
+    "REVIVE_FG_HUDLESS_SKIP_PLANES",
+    "REVIVE_FG_CADENCE_GATE",
+    "REVIVE_FG_GAP_CUT",
+    "REVIVE_FG_CARRY_RESET",
+    "REVIVE_FSR_FG_METERS",
     // AMD frame generation's picture texture and its depth and motion made
     // anew (`fsrfg`, `fsrfg::earlier`): our own textures and pass, made
     // when the generator is, never the title's pipelines.
-    "VICTORYX_FSR_FG_PLAIN_PICTURE",
-    "VICTORYX_FSR_FG_CAR_GHOSTS",
+    "REVIVE_FSR_FG_PLAIN_PICTURE",
+    "REVIVE_FSR_FG_CAR_GHOSTS",
     // The rest of a present without a world (`loading_rest`): a sleep on
     // the title's present thread.
-    "VICTORYX_LOADING_REST",
-    "VICTORYX_ANTILAG2",
-    "VICTORYX_EVEN_PACING",
-    "VICTORYX_SECONDARY_BIAS",
-    "VICTORYX_ANISOTROPY",
-    "VICTORYX_KEEP_DISPLAY_ON",
-    "VICTORYX_PASS_ECHO",
-    "VICTORYX_DROP_UNBUILT_RT",
-    "VICTORYX_INFLATE_CACHE_MB",
-    "VICTORYX_INFLATE_STATS",
-    "VICTORYX_COLD_SKIP",
-    "VICTORYX_CULL_FIRST",
-    "VICTORYX_SEND_AS_PREPARED",
-    "VICTORYX_SENDS_WITH",
-    "VICTORYX_SEND_AS_PREPARED_PARTS",
-    "VICTORYX_SEND_AS_PREPARED_MIN_WEIGHT",
-    "VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT",
-    "VICTORYX_SEND_AS_PREPARED_REFILL",
-    "VICTORYX_SUBMIT_AHEAD",
-    "VICTORYX_DEFER_LISTS",
-    "VICTORYX_THIN_THREADS",
-    "VICTORYX_THIN_PRIORITY",
-    "VICTORYX_THIN_BOOST",
-    "VICTORYX_THIN_REWRITE_BOOST",
-    "VICTORYX_THIN_CORES",
-    "VICTORYX_CACHE_DIR",
-    "VICTORYX_DATA_DIR",
-    "VICTORYX_GAME_DIR",
-    "VICTORYX_HOST_NAME",
-    "VICTORYX_FRAME_RATE",
-    "VICTORYX_DISPLAY_MODE",
-    "VICTORYX_CORES",
-    "VICTORYX_LANGUAGE",
-    "VICTORYX_NO_MODS",
-    "VICTORYX_NO_ADVISOR",
-    "VICTORYX_SKIP_BINK",
-    "VICTORYX_SKIP_INTRO",
-    "VICTORYX_TITLE_WATCHDOG",
-    "VICTORYX_STACKS_AT_KILL",
-    "VICTORYX_CPU_SAMPLES",
-    "VICTORYX_TITLE_MEMORY",
-    "VICTORYX_PHYSICAL_SEC_RESERVE",
-    "VICTORYX_HOST_RAM_FLOOR_MB",
-    "VICTORYX_PLACE_LIMIT",
-    "VICTORYX_PLACE_AT_RESET",
-    "VICTORYX_VRAM_WATERMARK_PCT",
-    "VICTORYX_TEXTURES_FOR_SCREEN",
-    "VICTORYX_RAY_SCENE_REST",
-    "VICTORYX_MEMORY_ORPHANS",
-    "VICTORYX_DS_TRIGGERS",
-    "VICTORYX_DS_HAPTICS",
-    "VICTORYX_PROMPTS",
-    "VICTORYX_TRAINER",
-    "VICTORYX_PERF_OVERLAY",
-    "VICTORYX_HUD",
-    "VICTORYX_CONTROLS_INI",
-    "VICTORYX_MOUSE_CAMERA",
-    "VICTORYX_PRESENT_QUEUE",
-    "VICTORYX_ONE_QUEUE",
-    "VICTORYX_SINGLE_QUEUE",
-    "VICTORYX_ASYNC_COMPUTE_QUEUE",
-    "VICTORYX_AUDIO_LOCK",
-    "VICTORYX_OWNERLESS_VIEWS",
-    "VICTORYX_KEPT_MIPS_MB",
-    "VICTORYX_TEX_KEEP_HOT",
-    "VICTORYX_FAST_HEAP_TABLES",
-    "VICTORYX_TEXHEAP_FAST_SEARCH",
-    "VICTORYX_OPT_COPY_BATCH",
-    "VICTORYX_OPT_VIEW_MIRROR",
-    "VICTORYX_OPT_LIST_REUSE",
-    "VICTORYX_OPT_RELEASE_HELD",
-    "VICTORYX_DESCRIPTOR_STRIPES",
-    "VICTORYX_DESCRIPTOR_PARK",
-    "VICTORYX_RESIDENCY_PRIORITY",
-    "VICTORYX_TEXTURE_AT_CACHE",
-    "VICTORYX_COPY_MEMO",
-    "VICTORYX_REBAR_OBJECTS",
-    "VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS",
-    "VICTORYX_CLAMP_INDIRECT",
-    "VICTORYX_D3D12_DRED",
-    "VICTORYX_NAME_OBJECTS",
-    "VICTORYX_GUARD_HOT",
-    "VICTORYX_WINE_NO_SPARSE",
-    "VICTORYX_RT_WHOLE",
-    "VICTORYX_PIX_MARKERS",
-    "VICTORYX_CAPTURE",
-    "VICTORYX_CAPTURE_WORLD",
-    "VICTORYX_CAPTURE_WORLD_EVERY",
-    "VICTORYX_CAPTURE_FRAMES",
-    "VICTORYX_DUMP_TARGETS",
-    "VICTORYX_GPU_TIMING",
-    "VICTORYX_BENCH",
-    "VICTORYX_BENCH_COORDS",
+    "REVIVE_LOADING_REST",
+    "REVIVE_ANTILAG2",
+    "REVIVE_EVEN_PACING",
+    "REVIVE_SECONDARY_BIAS",
+    "REVIVE_ANISOTROPY",
+    "REVIVE_KEEP_DISPLAY_ON",
+    "REVIVE_PASS_ECHO",
+    "REVIVE_DROP_UNBUILT_RT",
+    "REVIVE_INFLATE_CACHE_MB",
+    "REVIVE_INFLATE_STATS",
+    "REVIVE_COLD_SKIP",
+    "REVIVE_CULL_FIRST",
+    "REVIVE_SEND_AS_PREPARED",
+    "REVIVE_SENDS_WITH",
+    "REVIVE_SEND_AS_PREPARED_PARTS",
+    "REVIVE_SEND_AS_PREPARED_MIN_WEIGHT",
+    "REVIVE_SEND_AS_PREPARED_MAX_INFLIGHT",
+    "REVIVE_SEND_AS_PREPARED_REFILL",
+    "REVIVE_SUBMIT_AHEAD",
+    "REVIVE_DEFER_LISTS",
+    "REVIVE_THIN_THREADS",
+    "REVIVE_THIN_PRIORITY",
+    "REVIVE_THIN_BOOST",
+    "REVIVE_THIN_REWRITE_BOOST",
+    "REVIVE_THIN_CORES",
+    "REVIVE_CACHE_DIR",
+    "REVIVE_DATA_DIR",
+    "REVIVE_GAME_DIR",
+    "REVIVE_HOST_NAME",
+    "REVIVE_FRAME_RATE",
+    "REVIVE_DISPLAY_MODE",
+    "REVIVE_CORES",
+    "REVIVE_LANGUAGE",
+    "REVIVE_NO_MODS",
+    "REVIVE_NO_ADVISOR",
+    "REVIVE_SKIP_BINK",
+    "REVIVE_SKIP_INTRO",
+    "REVIVE_TITLE_WATCHDOG",
+    "REVIVE_STACKS_AT_KILL",
+    "REVIVE_CPU_SAMPLES",
+    "REVIVE_TITLE_MEMORY",
+    "REVIVE_PHYSICAL_SEC_RESERVE",
+    "REVIVE_HOST_RAM_FLOOR_MB",
+    "REVIVE_PLACE_LIMIT",
+    "REVIVE_PLACE_AT_RESET",
+    "REVIVE_VRAM_WATERMARK_PCT",
+    "REVIVE_TEXTURES_FOR_SCREEN",
+    "REVIVE_RAY_SCENE_REST",
+    "REVIVE_MEMORY_ORPHANS",
+    "REVIVE_DS_TRIGGERS",
+    "REVIVE_DS_HAPTICS",
+    "REVIVE_PROMPTS",
+    "REVIVE_TRAINER",
+    "REVIVE_PERF_OVERLAY",
+    "REVIVE_HUD",
+    "REVIVE_CONTROLS_INI",
+    "REVIVE_MOUSE_CAMERA",
+    "REVIVE_PRESENT_QUEUE",
+    "REVIVE_ONE_QUEUE",
+    "REVIVE_SINGLE_QUEUE",
+    "REVIVE_ASYNC_COMPUTE_QUEUE",
+    "REVIVE_AUDIO_LOCK",
+    "REVIVE_OWNERLESS_VIEWS",
+    "REVIVE_KEPT_MIPS_MB",
+    "REVIVE_TEX_KEEP_HOT",
+    "REVIVE_FAST_HEAP_TABLES",
+    "REVIVE_TEXHEAP_FAST_SEARCH",
+    "REVIVE_OPT_COPY_BATCH",
+    "REVIVE_OPT_VIEW_MIRROR",
+    "REVIVE_OPT_LIST_REUSE",
+    "REVIVE_OPT_RELEASE_HELD",
+    "REVIVE_DESCRIPTOR_STRIPES",
+    "REVIVE_DESCRIPTOR_PARK",
+    "REVIVE_RESIDENCY_PRIORITY",
+    "REVIVE_TEXTURE_AT_CACHE",
+    "REVIVE_COPY_MEMO",
+    "REVIVE_REBAR_OBJECTS",
+    "REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS",
+    "REVIVE_CLAMP_INDIRECT",
+    "REVIVE_D3D12_DRED",
+    "REVIVE_NAME_OBJECTS",
+    "REVIVE_GUARD_HOT",
+    "REVIVE_WINE_NO_SPARSE",
+    "REVIVE_RT_WHOLE",
+    "REVIVE_PIX_MARKERS",
+    "REVIVE_CAPTURE",
+    "REVIVE_CAPTURE_WORLD",
+    "REVIVE_CAPTURE_WORLD_EVERY",
+    "REVIVE_CAPTURE_FRAMES",
+    "REVIVE_DUMP_TARGETS",
+    "REVIVE_GPU_TIMING",
+    "REVIVE_BENCH",
+    "REVIVE_BENCH_COORDS",
     // Recording a run to a different file changes instrumentation only.
     // Keep the same pipeline mappings across repeated captures.
-    "VICTORYX_BENCH_CSV",
+    "REVIVE_BENCH_CSV",
     // The view-age switch (`texevents`, larpcity/larp#5655): whether a streamed
     // texture's view is made ahead and its slot held, or young ones only
     // counted. Read at record time and reaches no pipeline description, so an
     // A/B of it keeps the warm manifest.
-    "VICTORYX_VIEW_AGE",
+    "REVIVE_VIEW_AGE",
     // batch B1: the lighting split's tiers and Part C's wait (`subrender`),
     // read once when the hooks go in; they decide which recording thread runs
     // a part of a phase, never what a pipeline is.
-    "VICTORYX_LIGHTING_SPLIT",
-    "VICTORYX_LIGHTING_SPLIT_3WAY",
-    "VICTORYX_LIGHTING_SPLIT_4WAY",
-    "VICTORYX_LIGHTING_3WAY_SYNC",
-    "VICTORYX_SPLIT_FIXES",
+    "REVIVE_LIGHTING_SPLIT",
+    "REVIVE_LIGHTING_SPLIT_3WAY",
+    "REVIVE_LIGHTING_SPLIT_4WAY",
+    "REVIVE_LIGHTING_3WAY_SYNC",
+    "REVIVE_SPLIT_FIXES",
     // batch B5
-    "VICTORYX_SPARSE_COALESCE",
-    "VICTORYX_SPARSE_GEOM_SYNC",
-    "VICTORYX_PAGER_SLOT_REST",
-    "VICTORYX_HEAP_GROW_ONE",
-    "VICTORYX_HEAP_HOLD_S",
-    "VICTORYX_HEAP_ROOM_WAKES",
-    "VICTORYX_LOOSE_UNLOCKED_MAKE",
-    "VICTORYX_ONE_MAKER",
-    "VICTORYX_MIRROR_SLABS",
+    "REVIVE_SPARSE_COALESCE",
+    "REVIVE_SPARSE_GEOM_SYNC",
+    "REVIVE_PAGER_SLOT_REST",
+    "REVIVE_HEAP_GROW_ONE",
+    "REVIVE_HEAP_HOLD_S",
+    "REVIVE_HEAP_ROOM_WAKES",
+    "REVIVE_LOOSE_UNLOCKED_MAKE",
+    "REVIVE_ONE_MAKER",
+    "REVIVE_MIRROR_SLABS",
     // batch B6: texture streaming. Which upload memory is cut, who reads a
     // fill and when, which lock a slot's teardown takes, where a read
     // buffer's memory comes from: none reaches a pipeline description.
-    "VICTORYX_UPLOAD_HEAP_HOLD",
-    "VICTORYX_UPLOAD_HOLD_S",
-    "VICTORYX_TEXEVENTS_SHOWN_BIT",
-    "VICTORYX_STORAGE_WRITES_AHEAD",
-    "VICTORYX_MIPS_READ_POOL",
-    "VICTORYX_MIPS_SENT_BATCH",
+    "REVIVE_UPLOAD_HEAP_HOLD",
+    "REVIVE_UPLOAD_HOLD_S",
+    "REVIVE_TEXEVENTS_SHOWN_BIT",
+    "REVIVE_STORAGE_WRITES_AHEAD",
+    "REVIVE_MIPS_READ_POOL",
+    "REVIVE_MIPS_SENT_BATCH",
     // batch B8
     // The launcher's start options and every switch read only by the HLE and
     // core crates (input, mouse and map, DualSense, audio and XMA, the title's
@@ -306,78 +306,78 @@ const RUNTIME_ONLY: &[&str] = &[
     // `hle_and_core_switches_are_runtime_only` keeps this list whole.
     // Ported from skuza-oss/vodka 60e4ffd (GPL-3.0-or-later), whose list names
     // its own; the names here are ours.
-    "VICTORYX_ADS_SENS",
-    "VICTORYX_AUDIO_ASYNC",
-    "VICTORYX_AUDIO_LOGICAL_CAP",
-    "VICTORYX_AUDIO_TIMING",
-    "VICTORYX_CONTROLS",
-    "VICTORYX_DARK_TITLE",
-    "VICTORYX_DENORMALS",
-    "VICTORYX_DSTORAGE_CACHE_CHECK",
-    "VICTORYX_DSTORAGE_CACHE_GB",
-    "VICTORYX_DS_BT_SPEAKER_VOLUME",
-    "VICTORYX_DS_LIGHTBAR",
-    "VICTORYX_DS_SPEAKER",
-    "VICTORYX_DS_SPEAKER_GAIN_DB",
-    "VICTORYX_DS_TOUCHPAD",
-    "VICTORYX_DS_TRIGGER_RUMBLE",
-    "VICTORYX_DS_TRIGGER_STRENGTH",
-    "VICTORYX_DUALSENSE",
-    "VICTORYX_FLIGHT_MOUSE",
-    "VICTORYX_HAPTICS_GAIN_DB",
-    "VICTORYX_HAPTICS_LOG",
-    "VICTORYX_IME_DETACH",
-    "VICTORYX_INPUT_SCRIPT",
-    "VICTORYX_KEYBOARD_DRIVING",
-    "VICTORYX_LMB_MELEE",
-    "VICTORYX_MAP_DRAG_INVERT",
-    "VICTORYX_MAP_DRAG_SENS",
-    "VICTORYX_MAP_MOUSE",
-    "VICTORYX_MAP_WHEEL_INVERT",
-    "VICTORYX_MENU_PREVIEWS",
-    "VICTORYX_MENU_SHOT",
-    "VICTORYX_MOUSE_CAMERA_SENS",
-    "VICTORYX_MOUSE_INVERT_Y",
-    "VICTORYX_MOUSE_RAW_THREAD",
-    "VICTORYX_MOUSE_BUTTON_POLL",
-    "VICTORYX_MOUSE_HITCH_KEEP",
-    "VICTORYX_FG_HITCH_RESET",
-    "VICTORYX_MOUSE_SENS",
-    "VICTORYX_NATIVE_OUTPUT",
-    "VICTORYX_NATIVE_SIZE",
-    "VICTORYX_PAD_EFFECTS_LOG",
-    "VICTORYX_PAD_SECONDS",
-    "VICTORYX_RELAUNCHED_FROM",
-    "VICTORYX_RESOLUTION",
-    "VICTORYX_SDL_PATH",
-    "VICTORYX_STICK_DRAG_RANGE",
-    "VICTORYX_TEST",
-    "VICTORYX_TEST_663_UPSCALER_SCALE",
-    "VICTORYX_TEST_GAME_EXE",
-    "VICTORYX_VEHICLE_AUTO_CENTER",
-    "VICTORYX_VOICE_LOG",
-    "VICTORYX_WALK_KEY",
-    "VICTORYX_WALK_SCALE",
-    "VICTORYX_WHEEL_SCROLL_INVERT",
-    "VICTORYX_WHEEL_SENS",
-    "VICTORYX_XMA_DUMP",
-    "VICTORYX_XMA_MMCSS",
-    "VICTORYX_XMA_PRIORITY",
+    "REVIVE_ADS_SENS",
+    "REVIVE_AUDIO_ASYNC",
+    "REVIVE_AUDIO_LOGICAL_CAP",
+    "REVIVE_AUDIO_TIMING",
+    "REVIVE_CONTROLS",
+    "REVIVE_DARK_TITLE",
+    "REVIVE_DENORMALS",
+    "REVIVE_DSTORAGE_CACHE_CHECK",
+    "REVIVE_DSTORAGE_CACHE_GB",
+    "REVIVE_DS_BT_SPEAKER_VOLUME",
+    "REVIVE_DS_LIGHTBAR",
+    "REVIVE_DS_SPEAKER",
+    "REVIVE_DS_SPEAKER_GAIN_DB",
+    "REVIVE_DS_TOUCHPAD",
+    "REVIVE_DS_TRIGGER_RUMBLE",
+    "REVIVE_DS_TRIGGER_STRENGTH",
+    "REVIVE_DUALSENSE",
+    "REVIVE_FLIGHT_MOUSE",
+    "REVIVE_HAPTICS_GAIN_DB",
+    "REVIVE_HAPTICS_LOG",
+    "REVIVE_IME_DETACH",
+    "REVIVE_INPUT_SCRIPT",
+    "REVIVE_KEYBOARD_DRIVING",
+    "REVIVE_LMB_MELEE",
+    "REVIVE_MAP_DRAG_INVERT",
+    "REVIVE_MAP_DRAG_SENS",
+    "REVIVE_MAP_MOUSE",
+    "REVIVE_MAP_WHEEL_INVERT",
+    "REVIVE_MENU_PREVIEWS",
+    "REVIVE_MENU_SHOT",
+    "REVIVE_MOUSE_CAMERA_SENS",
+    "REVIVE_MOUSE_INVERT_Y",
+    "REVIVE_MOUSE_RAW_THREAD",
+    "REVIVE_MOUSE_BUTTON_POLL",
+    "REVIVE_MOUSE_HITCH_KEEP",
+    "REVIVE_FG_HITCH_RESET",
+    "REVIVE_MOUSE_SENS",
+    "REVIVE_NATIVE_OUTPUT",
+    "REVIVE_NATIVE_SIZE",
+    "REVIVE_PAD_EFFECTS_LOG",
+    "REVIVE_PAD_SECONDS",
+    "REVIVE_RELAUNCHED_FROM",
+    "REVIVE_RESOLUTION",
+    "REVIVE_SDL_PATH",
+    "REVIVE_STICK_DRAG_RANGE",
+    "REVIVE_TEST",
+    "REVIVE_TEST_663_UPSCALER_SCALE",
+    "REVIVE_TEST_GAME_EXE",
+    "REVIVE_VEHICLE_AUTO_CENTER",
+    "REVIVE_VOICE_LOG",
+    "REVIVE_WALK_KEY",
+    "REVIVE_WALK_SCALE",
+    "REVIVE_WHEEL_SCROLL_INVERT",
+    "REVIVE_WHEEL_SENS",
+    "REVIVE_XMA_DUMP",
+    "REVIVE_XMA_MMCSS",
+    "REVIVE_XMA_PRIORITY",
     // Read in this crate, but on the present path only: the letterbox of
     // the shown picture (`planes::aspect_viewport`) and the frame
     // generation backend (`slfg`), which proxies the device and leaves
     // every title pipeline's description as it was.
-    "VICTORYX_STRETCH",
-    "VICTORYX_FG_BACKEND",
+    "REVIVE_STRETCH",
+    "REVIVE_FG_BACKEND",
     // When the pipelines made in play are taken (`make::warm_backoff`).
-    "VICTORYX_WARM_BACKOFF_MS",
+    "REVIVE_WARM_BACKOFF_MS",
     // The order queued pipelines are taken in (`make::compile_lookahead`).
-    "VICTORYX_COMPILE_DEDUP",
-    "VICTORYX_COMPILE_LOOKAHEAD",
+    "REVIVE_COMPILE_DEDUP",
+    "REVIVE_COMPILE_LOOKAHEAD",
     // The warm order by the waits of earlier runs (`super::waited`).
-    "VICTORYX_WARM_BY_WAITS",
+    "REVIVE_WARM_BY_WAITS",
     // Whether a draw waits for its pipeline (`make::async_geometry`).
-    "VICTORYX_ASYNC_GEOMETRY",
+    "REVIVE_ASYNC_GEOMETRY",
     // The rest of the launcher's start options (`menu_choices` in the app's
     // `run.rs`): the HUD panel's look (`overlay::hud`, drawn by its own
     // pipeline on the shown picture), the frame generation unlocker
@@ -385,132 +385,132 @@ const RUNTIME_ONLY: &[&str] = &[
     // queue XeFG runs on (`xefg`). None reaches a title pipeline's
     // description; `launcher_start_options_are_runtime_only` keeps the
     // launcher's whole table here.
-    "VICTORYX_PANEL_CORNER",
-    "VICTORYX_PANEL_OPACITY",
-    "VICTORYX_PANEL_SCALE",
-    "VICTORYX_PANEL_COLOR",
-    "VICTORYX_PANEL_SMALL_DETAIL",
-    "VICTORYX_MFG_UNLOCKER",
-    "VICTORYX_MFG_UNLOCKER_DLL",
-    "VICTORYX_XEFG_QUEUE",
+    "REVIVE_PANEL_CORNER",
+    "REVIVE_PANEL_OPACITY",
+    "REVIVE_PANEL_SCALE",
+    "REVIVE_PANEL_COLOR",
+    "REVIVE_PANEL_SMALL_DETAIL",
+    "REVIVE_MFG_UNLOCKER",
+    "REVIVE_MFG_UNLOCKER_DLL",
+    "REVIVE_XEFG_QUEUE",
     // batch B3: the title's crash guards and its lock's spin, patched in the title's code
     // before it runs; none reaches a pipeline description.
-    "VICTORYX_RECORD_POOL",
-    "VICTORYX_POOL_EMPTY_SOFT",
-    "VICTORYX_CHILD_GUARD",
-    "VICTORYX_SR_DESTROY_GUARD",
-    "VICTORYX_JOBPOOL_SCALE",
-    "VICTORYX_RECSET_GUARD",
-    "VICTORYX_CONSTANT_HEAP_WATCH",
-    "VICTORYX_VEHICLE_POOL_LOCK",
-    "VICTORYX_GLOBAL_TABLE_RECHECK",
-    "VICTORYX_TTAS_SPINFIX",
+    "REVIVE_RECORD_POOL",
+    "REVIVE_POOL_EMPTY_SOFT",
+    "REVIVE_CHILD_GUARD",
+    "REVIVE_SR_DESTROY_GUARD",
+    "REVIVE_JOBPOOL_SCALE",
+    "REVIVE_RECSET_GUARD",
+    "REVIVE_CONSTANT_HEAP_WATCH",
+    "REVIVE_VEHICLE_POOL_LOCK",
+    "REVIVE_GLOBAL_TABLE_RECHECK",
+    "REVIVE_TTAS_SPINFIX",
     // The pool of the world's things made larger, the places where the title ends over
     // what it does not look at, and the limit for a crashed process: title code and the
     // loader alone, none reaches a pipeline description.
-    "VICTORYX_OBJECT_ROOM",
-    "VICTORYX_TITLE_ENDS",
-    "VICTORYX_CRASH_EXIT_S",
+    "REVIVE_OBJECT_ROOM",
+    "REVIVE_TITLE_ENDS",
+    "REVIVE_CRASH_EXIT_S",
     // batch B4
-    "VICTORYX_SMART_SPLIT",
-    "VICTORYX_SLOT_TWO_PHASE",
-    "VICTORYX_ALIAS_COPY_BARRIERS",
-    "VICTORYX_ALIAS_DIRECT",
-    "VICTORYX_RT_VISIBLE_READERS",
-    "VICTORYX_UNMAP_AFTER_COPIES",
+    "REVIVE_SMART_SPLIT",
+    "REVIVE_SLOT_TWO_PHASE",
+    "REVIVE_ALIAS_COPY_BARRIERS",
+    "REVIVE_ALIAS_DIRECT",
+    "REVIVE_RT_VISIBLE_READERS",
+    "REVIVE_UNMAP_AFTER_COPIES",
     // batch B7
     // Which count the buffer memos of the bind path stand under; read at
     // record time, reaches no pipeline description.
-    "VICTORYX_BUFFER_SEQ_ISOLATE",
+    "REVIVE_BUFFER_SEQ_ISOLATE",
     // How a mip handle's exchange is told to staged views; record time only.
-    "VICTORYX_MIP_VERSIONS",
+    "REVIVE_MIP_VERSIONS",
     // Host copies of buffers made ahead on a worker; record time only.
-    "VICTORYX_BUFFER_AHEAD",
+    "REVIVE_BUFFER_AHEAD",
     // batch B9: HLE and CPU scheduling; none reaches a pipeline description.
-    "VICTORYX_CARD_WAIT_BOUND_S",
-    "VICTORYX_FILES_BUFFERED",
-    "VICTORYX_JOINWAKE_SPILL",
-    "VICTORYX_JOINWAKE_5DF640",
-    "VICTORYX_MAIN_PRIO",
-    "VICTORYX_TITLE_PRIO",
-    "VICTORYX_DSP_ASYNC",
-    "VICTORYX_FENCE_POLL_SLEEP",
-    "VICTORYX_SAVE_BACKGROUND",
+    "REVIVE_CARD_WAIT_BOUND_S",
+    "REVIVE_FILES_BUFFERED",
+    "REVIVE_JOINWAKE_SPILL",
+    "REVIVE_JOINWAKE_5DF640",
+    "REVIVE_MAIN_PRIO",
+    "REVIVE_TITLE_PRIO",
+    "REVIVE_DSP_ASYNC",
+    "REVIVE_FENCE_POLL_SLEEP",
+    "REVIVE_SAVE_BACKGROUND",
     // batch B10: submission and list CPU switches (`submitcpu`), read at
     // record and submit time; no pipeline description sees them.
-    "VICTORYX_BUDGET_ZERO_AT_CLOSE",
-    "VICTORYX_CARD_CLOCK_OWN_FENCES",
-    "VICTORYX_THIN_EMPTY_ELIDE",
-    "VICTORYX_MERGE_PRELUDES",
-    "VICTORYX_FOLD_PRELUDES",
-    "VICTORYX_GROUP_MARK_REUSE",
+    "REVIVE_BUDGET_ZERO_AT_CLOSE",
+    "REVIVE_CARD_CLOCK_OWN_FENCES",
+    "REVIVE_THIN_EMPTY_ELIDE",
+    "REVIVE_MERGE_PRELUDES",
+    "REVIVE_FOLD_PRELUDES",
+    "REVIVE_GROUP_MARK_REUSE",
     // A meter of the list waits of calls outside the stream (`list::thin`).
-    "VICTORYX_THIN_EXTERNAL_METER",
+    "REVIVE_THIN_EXTERNAL_METER",
     // When the card's clock runs, and the occlusion query chunks' pool: read
     // at submit and record time; no pipeline description sees them.
-    "VICTORYX_CARD_CLOCK",
-    "VICTORYX_QUERY_CHUNK_POOL",
+    "REVIVE_CARD_CLOCK",
+    "REVIVE_QUERY_CHUNK_POOL",
     // Where stdout and stderr go (the app's `pipe_relay`); read before
     // anything else, reaches no pipeline description.
-    "VICTORYX_PIPE_RELAY",
+    "REVIVE_PIPE_RELAY",
     // Depth twins (`crate::resource::twin_trim`, `twin_sync`, `twin_predicate`)
-    // and read-only title texture placement (`VICTORYX_PLACE_TITLE_TEXTURES`):
+    // and read-only title texture placement (`REVIVE_PLACE_TITLE_TEXTURES`):
     // read at texture making, record, and submit time; no pipeline description
     // sees them.
-    "VICTORYX_TWIN_TRIM",
-    "VICTORYX_TWIN_SYNC",
-    "VICTORYX_TWIN_PREDICATE",
-    "VICTORYX_TWIN_OVERWRITE_SKIP",
-    "VICTORYX_PLACE_TITLE_TEXTURES",
+    "REVIVE_TWIN_TRIM",
+    "REVIVE_TWIN_SYNC",
+    "REVIVE_TWIN_PREDICATE",
+    "REVIVE_TWIN_OVERWRITE_SKIP",
+    "REVIVE_PLACE_TITLE_TEXTURES",
     // WDDM kernel VRAM eviction observability (`crate::moved_out`) and
-    // old-before-new alias-pool tear-down ordering (`VICTORYX_POOL_GO_FIRST`):
+    // old-before-new alias-pool tear-down ordering (`REVIVE_POOL_GO_FIRST`):
     // read on present and frame-reset paths only; no pipeline description sees them.
-    "VICTORYX_MOVED_OUT",
-    "VICTORYX_POOL_GO_FIRST",
+    "REVIVE_MOVED_OUT",
+    "REVIVE_POOL_GO_FIRST",
     // Community rollup verified runtime-only switches: sharded placed-texture
     // tables, unmap/drop eviction, depth-plane slot leasing, RT slab sizing and
     // segregation, split alias-pool heap caps and retired-heap low residency,
     // geometry tile chunk sizing, adaptive VRAM band mip dropping, shadow
     // pipeline compile waits, parallel heap pass, Intel AVX2 SIMD, and loader
-    // SSE4a `insertq` thunk / decode caching. (`VICTORYX_D16_BIAS` and
-    // `VICTORYX_CUBE_ARRAYS` intentionally stay out because they alter PSOs/DXIL.)
-    "VICTORYX_ALIAS_HEAP_MAX_MB",
-    "VICTORYX_ALIAS_OLD_HEAPS_LOW",
-    "VICTORYX_DEPTH_PLANE_LEASE",
-    "VICTORYX_GEOMETRY_CHUNK_MB",
-    "VICTORYX_INSN_CACHE",
-    "VICTORYX_INTEL_SIMD",
-    "VICTORYX_PARALLEL_HEAP_PASS",
-    "VICTORYX_PATCH_INSERTQ",
-    "VICTORYX_PLACED_DROP_EVICT",
-    "VICTORYX_PLACED_UNMAP_EVICT",
-    "VICTORYX_RT_COMPACT_SEGREGATE",
-    "VICTORYX_RT_SLAB_MB",
-    "VICTORYX_SHADOW_WAIT",
-    "VICTORYX_SHARDED_TEX_TABLES",
-    "VICTORYX_VRAM_ADAPTIVE",
+    // SSE4a `insertq` thunk / decode caching. (`REVIVE_D16_BIAS` and
+    // `REVIVE_CUBE_ARRAYS` intentionally stay out because they alter PSOs/DXIL.)
+    "REVIVE_ALIAS_HEAP_MAX_MB",
+    "REVIVE_ALIAS_OLD_HEAPS_LOW",
+    "REVIVE_DEPTH_PLANE_LEASE",
+    "REVIVE_GEOMETRY_CHUNK_MB",
+    "REVIVE_INSN_CACHE",
+    "REVIVE_INTEL_SIMD",
+    "REVIVE_PARALLEL_HEAP_PASS",
+    "REVIVE_PATCH_INSERTQ",
+    "REVIVE_PLACED_DROP_EVICT",
+    "REVIVE_PLACED_UNMAP_EVICT",
+    "REVIVE_RT_COMPACT_SEGREGATE",
+    "REVIVE_RT_SLAB_MB",
+    "REVIVE_SHADOW_WAIT",
+    "REVIVE_SHARDED_TEX_TABLES",
+    "REVIVE_VRAM_ADAPTIVE",
     // Native engine hooks & PC integrations (Wave 2): upscaler camera-cut
     // temporal reset, cross-thread global descriptor table shadow cache,
     // PieceToken standing static RT BLAS reuse, Intel MONITORX/MWAITX atomic
     // patching, and DirectStorage registered IoRing buffers / 2-hit zlib
     // admission. None alters shader translation or D3D12 PSO descriptions.
-    "VICTORYX_CAMERA_CUT_RESET",
-    "VICTORYX_TEST_CAMERA_CUT_RESET_SWITCH",
-    "VICTORYX_GLOBAL_TABLE_SHADOW",
-    "VICTORYX_RT_STATIC_REUSE",
-    "VICTORYX_PATCH_MWAITX",
-    "VICTORYX_DSTORAGE_IORING_REG",
-    "VICTORYX_INFLATE_ADMISSION",
+    "REVIVE_CAMERA_CUT_RESET",
+    "REVIVE_TEST_CAMERA_CUT_RESET_SWITCH",
+    "REVIVE_GLOBAL_TABLE_SHADOW",
+    "REVIVE_RT_STATIC_REUSE",
+    "REVIVE_PATCH_MWAITX",
+    "REVIVE_DSTORAGE_IORING_REG",
+    "REVIVE_INFLATE_ADMISSION",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
-    "VICTORYX_PRELOAD_",
-    "VICTORYX_LOG_",
-    "VICTORYX_SUBRENDER_",
-    "VICTORYX_LPT_",
+    "REVIVE_PRELOAD_",
+    "REVIVE_LOG_",
+    "REVIVE_SUBRENDER_",
+    "REVIVE_LPT_",
 ];
 
-/// `VICTORYX_WARM_MANIFEST`.
+/// `REVIVE_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Off,
@@ -518,13 +518,13 @@ pub(crate) enum Mode {
     Verify,
 }
 
-/// The words `VICTORYX_WARM_MANIFEST` takes.
+/// The words `REVIVE_WARM_MANIFEST` takes.
 const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "verify"];
 
-/// `VICTORYX_WARM_MANIFEST`'s mode: on unless an off word or `verify`; a value
+/// `REVIVE_WARM_MANIFEST`'s mode: on unless an off word or `verify`; a value
 /// that is none of [`WORDS`] warns (`vx_core::switch::word_in`) and is on.
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    match vx_core::switch::word_in("VICTORYX_WARM_MANIFEST", value, &WORDS) {
+    match vx_core::switch::word_in("REVIVE_WARM_MANIFEST", value, &WORDS) {
         Some("0" | "off" | "false" | "no") => Mode::Off,
         Some("verify") => Mode::Verify,
         _ => Mode::On,
@@ -594,9 +594,9 @@ pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
     }
-    let mode = parse_mode(std::env::var_os("VICTORYX_WARM_MANIFEST").as_deref());
+    let mode = parse_mode(std::env::var_os("REVIVE_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
-        tracing::info!("pipeline warm manifest: off (VICTORYX_WARM_MANIFEST)");
+        tracing::info!("pipeline warm manifest: off (REVIVE_WARM_MANIFEST)");
         return;
     }
     let Some(dir) = super::blobs::entries_dir() else {
@@ -700,7 +700,7 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
             pipeline = key,
             expected,
             actual = actual.unwrap_or("none"),
-            "pipeline warm manifest: an entry names another blob than the pipeline's (VICTORYX_WARM_MANIFEST=verify), it is replaced"
+            "pipeline warm manifest: an entry names another blob than the pipeline's (REVIVE_WARM_MANIFEST=verify), it is replaced"
         );
     }
     false
@@ -898,7 +898,7 @@ struct Parts {
     /// Digest of `vx-shader` translator/data sources, `PIPELINE_SOURCES`,
     /// `Cargo.lock`, the package version, and the `rustc` version.
     sources: [u8; 32],
-    /// Build configuration (`VICTORYX_BUILD_CONFIG`, from `build.rs`): active
+    /// Build configuration (`REVIVE_BUILD_CONFIG`, from `build.rs`): active
     /// features, target/target-features, profile, opt-level, and rustflags digest.
     build_config: &'static str,
     /// The translation's settings ([`translation_settings`]); its sources
@@ -920,7 +920,7 @@ struct Parts {
     samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
-    /// The `VICTORYX_` and `VKD3D_` variables that may change a description.
+    /// The `REVIVE_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -964,7 +964,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         sources: *source_digest(),
-        build_config: env!("VICTORYX_BUILD_CONFIG"),
+        build_config: env!("REVIVE_BUILD_CONFIG"),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
@@ -1022,7 +1022,7 @@ fn translation_settings() -> [u8; 32] {
     feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());
     hash.update(&vx_shader::emit::shader_opt().to_le_bytes());
     // Resolved IDxcOptimizer effective mode + loaded dxcompiler.dll fingerprint:
-    // unset VICTORYX_DXC_OPT defaults to `auto`, whose output depends on whether
+    // unset REVIVE_DXC_OPT defaults to `auto`, whose output depends on whether
     // dxcompiler.dll is present on the host (absent in the portable zip).
     hash.update(&vx_shader::emit::dxc_opt_cache_key());
     // The raw switch below can be a stable @path with changing contents.
@@ -1106,7 +1106,7 @@ fn source_digest() -> &'static [u8; 32] {
     DIGEST.get_or_init(|| {
         source_digest_from(
             env!("CARGO_PKG_VERSION"),
-            env!("VICTORYX_RUSTC_VERSION"),
+            env!("REVIVE_RUSTC_VERSION"),
             include_bytes!("../../../../Cargo.lock"),
             vx_shader::sources(),
             SHADER_DATA_SOURCES,
@@ -1154,7 +1154,7 @@ fn module(name: &str) -> Vec<u8> {
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    (key.starts_with("VICTORYX_") || key.starts_with("VKD3D_"))
+    (key.starts_with("REVIVE_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
@@ -1188,7 +1188,7 @@ mod tests {
             is_amd: false,
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
-            env: vec![(b"VICTORYX_X".to_vec(), b"1".to_vec())],
+            env: vec![(b"REVIVE_X".to_vec(), b"1".to_vec())],
         }
     }
 
@@ -1216,7 +1216,7 @@ mod tests {
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
             ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
             // Length prefixes: moving a byte between parts is a change.
-            ("env split", |p| p.env[0] = (b"VICTORYX_X1".to_vec(), Vec::new())),
+            ("env split", |p| p.env[0] = (b"REVIVE_X1".to_vec(), Vec::new())),
         ];
         let base = parts().identity();
         assert_eq!(base, parts().identity(), "deterministic");
@@ -1231,22 +1231,22 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
-            "VICTORYX_BENCH", "VICTORYX_BENCH_COORDS", "VICTORYX_BENCH_CSV",
-            "VICTORYX_WATER_DISTURBER_ORDER",
-            "VICTORYX_MOCHI_PATH", "VICTORYX_XESS_PATH", "VICTORYX_XESS_JITTER", "VICTORYX_XESS_FG",
-            "VICTORYX_FSR_VELOCITY_FACTOR", "VICTORYX_FSR_REACTIVE_SCALE",
-            "VICTORYX_FSR_SHADING_CHANGE_SCALE", "VICTORYX_FSR_ACCUMULATION_ADDED", "VICTORYX_FSR_MIN_DISOCCLUSION",
-            "VICTORYX_WINDOW_FENCE",
-            "VICTORYX_REFLECTION_ORDER",
-            "VICTORYX_PRELOAD", "VICTORYX_PRELOAD_FLUSH_S", "VICTORYX_KEEP_GRAPHICS_PIPELINES", "VICTORYX_KEEP_DRAWN_PIPELINES",
-            "VICTORYX_KEEP_WORLD_LOAD", "VICTORYX_QUAD_PREWARM", "VICTORYX_QUAD_VARIANT_WAIT", "VICTORYX_PIPELINE_BLOBS_MEMORY_MB",
-            "VICTORYX_PIPELINE_WAIT_MS", "VICTORYX_PIPELINE_HOLD_PRIORITY", "VICTORYX_WORKER_STACK_MB", "VICTORYX_LOG",
-            "VICTORYX_LOG_FILE", "VICTORYX_CARD_TIMES", "VICTORYX_WARM_MANIFEST", "victoryx_log", "PATH", "VICTORYXX",
-            "VICTORYX_SHADER_REPLACE", "VKD3D_CONFIG", "VICTORYX_PRELOADX", "Victoryx_Pipeline_Blobs",
+            "REVIVE_BENCH", "REVIVE_BENCH_COORDS", "REVIVE_BENCH_CSV",
+            "REVIVE_WATER_DISTURBER_ORDER",
+            "REVIVE_MOCHI_PATH", "REVIVE_XESS_PATH", "REVIVE_XESS_JITTER", "REVIVE_XESS_FG",
+            "REVIVE_FSR_VELOCITY_FACTOR", "REVIVE_FSR_REACTIVE_SCALE",
+            "REVIVE_FSR_SHADING_CHANGE_SCALE", "REVIVE_FSR_ACCUMULATION_ADDED", "REVIVE_FSR_MIN_DISOCCLUSION",
+            "REVIVE_WINDOW_FENCE",
+            "REVIVE_REFLECTION_ORDER",
+            "REVIVE_PRELOAD", "REVIVE_PRELOAD_FLUSH_S", "REVIVE_KEEP_GRAPHICS_PIPELINES", "REVIVE_KEEP_DRAWN_PIPELINES",
+            "REVIVE_KEEP_WORLD_LOAD", "REVIVE_QUAD_PREWARM", "REVIVE_QUAD_VARIANT_WAIT", "REVIVE_PIPELINE_BLOBS_MEMORY_MB",
+            "REVIVE_PIPELINE_WAIT_MS", "REVIVE_PIPELINE_HOLD_PRIORITY", "REVIVE_WORKER_STACK_MB", "REVIVE_LOG",
+            "REVIVE_LOG_FILE", "REVIVE_CARD_TIMES", "REVIVE_WARM_MANIFEST", "victoryx_log", "PATH", "VICTORYXX",
+            "REVIVE_SHADER_REPLACE", "VKD3D_CONFIG", "REVIVE_PRELOADX", "Victoryx_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"VICTORYX_PRELOADX"[..], b"VICTORYX_SHADER_REPLACE", b"VKD3D_CONFIG", b"Victoryx_Pipeline_Blobs"]);
+        assert_eq!(names, [&b"REVIVE_PRELOADX"[..], b"REVIVE_SHADER_REPLACE", b"VKD3D_CONFIG", b"Victoryx_Pipeline_Blobs"]);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
@@ -1255,14 +1255,14 @@ mod tests {
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
         let inputs = vx_shader::SWITCHES.iter().copied().chain([
-            "VICTORYX_SHADER_REPLACE",
-            "VICTORYX_RETIRED_REPLACEMENTS",
-            "VICTORYX_RADEON_FUSED_REPLACE",
+            "REVIVE_SHADER_REPLACE",
+            "REVIVE_RETIRED_REPLACEMENTS",
+            "REVIVE_RADEON_FUSED_REPLACE",
             // Names the shader pack or turns it off (`shader_replace::pack`): its programs
             // stand in for translations, so it is no runtime knob.
-            "VICTORYX_SHADER_PACK",
-            "VICTORYX_PIPELINE_BLOBS",
-            "VICTORYX_MESH_TRIM",
+            "REVIVE_SHADER_PACK",
+            "REVIVE_PIPELINE_BLOBS",
+            "REVIVE_MESH_TRIM",
         ]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
@@ -1273,9 +1273,9 @@ mod tests {
         }
     }
 
-    /// The `VICTORYX_` names written in the `.rs` files under `dir`.
+    /// The `REVIVE_` names written in the `.rs` files under `dir`.
     fn switch_names_under(dir: &Path, names: &mut std::collections::BTreeSet<String>) {
-        const PREFIX: &str = "VICTORYX_";
+        const PREFIX: &str = "REVIVE_";
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1294,7 +1294,7 @@ mod tests {
                     .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
                     .unwrap_or(tail.len());
                 let name = &tail[..len];
-                // A name cut short to be completed at run time (`VICTORYX_DS_`)
+                // A name cut short to be completed at run time (`REVIVE_DS_`)
                 // is no switch of its own.
                 if !name.is_empty() && !name.ends_with('_') {
                     names.insert(format!("{PREFIX}{name}"));
@@ -1339,7 +1339,7 @@ mod tests {
                 .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
                 .unwrap_or(tail.len());
             if len > 0 && tail[len..].starts_with('"') && !tail[..len].ends_with('_') {
-                names.push(format!("VICTORYX_{}", &tail[..len]));
+                names.push(format!("REVIVE_{}", &tail[..len]));
             }
             rest = &tail[len..];
         }
@@ -1347,9 +1347,9 @@ mod tests {
     }
 
     /// Every switch the launcher's start options set is runtime-only: the
-    /// table in the app's `menu_choices` (`("key", "VICTORYX_…", …)`), the
-    /// variables it sets by name (`VICTORYX_HUD`), and the start rows of the
-    /// title's settings menu (`first: Some("VICTORYX_…")`). Changing any of
+    /// table in the app's `menu_choices` (`("key", "REVIVE_…", …)`), the
+    /// variables it sets by name (`REVIVE_HUD`), and the start rows of the
+    /// title's settings menu (`first: Some("REVIVE_…")`). Changing any of
     /// them in the launcher must keep the warm manifest. The HLE test above
     /// leaves out the names the GPU crate also reads (the HUD panel, frame
     /// generation); this one does not, so a new launcher option cannot bring
@@ -1363,13 +1363,13 @@ mod tests {
         };
         let run = read("apps/victory/src/run.rs");
         let rows = read("crates/vx-hle/src/settings/extra.rs");
-        let table = names_after(&run, "\", \"VICTORYX_");
-        let set = names_after(&run, "set_var(\"VICTORYX_");
-        let start = names_after(&rows, "first: Some(\"VICTORYX_");
+        let table = names_after(&run, "\", \"REVIVE_");
+        let set = names_after(&run, "set_var(\"REVIVE_");
+        let start = names_after(&rows, "first: Some(\"REVIVE_");
         // The scan still finds the tables it is about.
-        assert!(table.len() >= 20 && table.iter().any(|n| n == "VICTORYX_PANEL_COLOR"), "{table:?}");
-        assert!(set.iter().any(|n| n == "VICTORYX_HUD"), "{set:?}");
-        assert!(start.len() >= 20 && start.iter().any(|n| n == "VICTORYX_CONTROLS"), "{start:?}");
+        assert!(table.len() >= 20 && table.iter().any(|n| n == "REVIVE_PANEL_COLOR"), "{table:?}");
+        assert!(set.iter().any(|n| n == "REVIVE_HUD"), "{set:?}");
+        assert!(start.len() >= 20 && start.iter().any(|n| n == "REVIVE_CONTROLS"), "{start:?}");
         let mut missing: Vec<_> = table
             .iter()
             .chain(&set)
@@ -1383,8 +1383,8 @@ mod tests {
 
     #[test]
     fn names_after_takes_whole_quoted_names_only() {
-        let text = r#"("a", "VICTORYX_A_1", x) ("b", "VICTORYX_DS_" + k) ("c", "VICTORYX_B")"#;
-        assert_eq!(names_after(text, "\", \"VICTORYX_"), ["VICTORYX_A_1", "VICTORYX_B"]);
+        let text = r#"("a", "REVIVE_A_1", x) ("b", "REVIVE_DS_" + k) ("c", "REVIVE_B")"#;
+        assert_eq!(names_after(text, "\", \"REVIVE_"), ["REVIVE_A_1", "REVIVE_B"]);
     }
 
     fn name(n: u8) -> [u8; 16] {
@@ -1540,7 +1540,7 @@ mod tests {
     fn the_view_age_switch_keeps_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["VICTORYX_VIEW_AGE", "VictoryX_View_Age"] {
+        for key in ["REVIVE_VIEW_AGE", "VictoryX_View_Age"] {
             assert!(!affects_blobs(OsStr::new(key)), "{key}");
             for value in ["0", "1", "off", "on", ""] {
                 let mut switched = base.clone();
@@ -1557,7 +1557,7 @@ mod tests {
     fn changing_mesh_trim_invalidates_a_warm_manifest() {
         let identity = |value: &str| {
             let mut p = parts();
-            p.env.extend(blob_env([(OsString::from("VICTORYX_MESH_TRIM"), OsString::from(value))].into_iter()));
+            p.env.extend(blob_env([(OsString::from("REVIVE_MESH_TRIM"), OsString::from(value))].into_iter()));
             p.identity()
         };
         let bytes = encode(&identity("1"), vec![(name(1), name(2))]);
@@ -1568,26 +1568,26 @@ mod tests {
     #[test]
     fn launcher_and_ui_runtime_knobs_keep_the_warm_manifest() {
         for key in [
-            "VICTORYX_FRAME_RATE",
-            "VICTORYX_DISPLAY_MODE",
-            "VICTORYX_HUD",
-            "VICTORYX_PERF_OVERLAY",
-            "VICTORYX_CORES",
-            "VICTORYX_CACHE_DIR",
-            "VICTORYX_DATA_DIR",
-            "VICTORYX_DSTORAGE_WORKERS",
-            "VICTORYX_WARM_BACKGROUND",
-            "VICTORYX_HOLD_ALL_PIPELINES",
-            "VICTORYX_LAZY_PIPELINES",
-            "VICTORYX_PIPELINE_ASK_AHEAD",
-            "VICTORYX_TRAINER",
-            "VICTORYX_TWIN_PREDICATE",
-            "VICTORYX_CLAMP_INDIRECT",
+            "REVIVE_FRAME_RATE",
+            "REVIVE_DISPLAY_MODE",
+            "REVIVE_HUD",
+            "REVIVE_PERF_OVERLAY",
+            "REVIVE_CORES",
+            "REVIVE_CACHE_DIR",
+            "REVIVE_DATA_DIR",
+            "REVIVE_DSTORAGE_WORKERS",
+            "REVIVE_WARM_BACKGROUND",
+            "REVIVE_HOLD_ALL_PIPELINES",
+            "REVIVE_LAZY_PIPELINES",
+            "REVIVE_PIPELINE_ASK_AHEAD",
+            "REVIVE_TRAINER",
+            "REVIVE_TWIN_PREDICATE",
+            "REVIVE_CLAMP_INDIRECT",
         ] {
             assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");
         }
         // Switches that DO change host pipeline descriptions must still invalidate it.
-        for key in ["VICTORYX_RT", "VICTORYX_PIX", "VICTORYX_D3D12_DEBUG", "VICTORYX_AMD_GLASS_PREPASS"] {
+        for key in ["REVIVE_RT", "REVIVE_PIX", "REVIVE_D3D12_DEBUG", "REVIVE_AMD_GLASS_PREPASS"] {
             assert!(affects_blobs(OsStr::new(key)), "{key} must stay part of the manifest identity");
         }
     }
@@ -1596,7 +1596,7 @@ mod tests {
     fn source_digest_is_deterministic_crlf_normalized_and_sensitive_to_inputs() {
         let live = source_digest_from(
             env!("CARGO_PKG_VERSION"),
-            env!("VICTORYX_RUSTC_VERSION"),
+            env!("REVIVE_RUSTC_VERSION"),
             include_bytes!("../../../../Cargo.lock"),
             vx_shader::sources(),
             SHADER_DATA_SOURCES,
@@ -1611,11 +1611,11 @@ mod tests {
         feed_normalized_lf(&mut h_crlf, b"fn f() {\r\n    let x = 1;\r\n}\r\n");
         assert_eq!(h_lf.finalize().as_bytes(), h_crlf.finalize().as_bytes());
 
-        let own = env!("VICTORYX_BUILD_CONFIG");
+        let own = env!("REVIVE_BUILD_CONFIG");
         for key in ["features=", ";target=", ";profile=", ";opt-level=", ";target-features=", ";rustflags="] {
-            assert!(own.contains(key), "`VICTORYX_BUILD_CONFIG` lacks {key}: {own}");
+            assert!(own.contains(key), "`REVIVE_BUILD_CONFIG` lacks {key}: {own}");
         }
-        assert_ne!(env!("VICTORYX_RUSTC_VERSION"), "unknown");
+        assert_ne!(env!("REVIVE_RUSTC_VERSION"), "unknown");
 
         // Mutating any included input invalidates an encoded manifest, while
         // keeping all inputs identical (unrelated crate edits) preserves it.

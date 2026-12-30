@@ -1,5 +1,5 @@
 //! Selective LLVM optimization pass over emitted DXIL bitcode via
-//! `dxcompiler.dll`'s `IDxcOptimizer` (`VICTORYX_DXC_OPT`).
+//! `dxcompiler.dll`'s `IDxcOptimizer` (`REVIVE_DXC_OPT`).
 //!
 //! `vx-shader` lifts console GFX10 ISA one instruction at a time and runs its
 //! own exact clean-up passes (`emit::bitcode::opt`). Feeding complex multi-block
@@ -9,7 +9,7 @@
 //! (`-6.8%` to `-16.5%` bitcode shrinkage on heavy shaders) before container
 //! assembly and caching in `shaders.data`.
 //!
-//! Four-mode `VICTORYX_DXC_OPT` policy:
+//! Four-mode `REVIVE_DXC_OPT` policy:
 //! - `0` / `off` / `false` / `no`: completely disabled (`dxcompiler.dll` is not
 //!   probed or loaded).
 //! - Unset / empty / `auto` (default): run across all shaders whenever
@@ -39,7 +39,7 @@
 //! and `pipeline::manifest`.
 //!
 //! `dxcompiler.dll` lookup order:
-//! 1. `VICTORYX_DXCOMPILER` if set and non-empty,
+//! 1. `REVIVE_DXCOMPILER` if set and non-empty,
 //! 2. beside the current executable,
 //! 3. newest Windows Kits `bin\<version>\x64\dxcompiler.dll`,
 //! 4. standard DLL search path (`dxcompiler.dll`).
@@ -342,7 +342,7 @@ mod win {
     impl DxcOptimizer {
         /// Where `dxcompiler.dll` is searched for by default.
         pub fn default_path() -> Option<PathBuf> {
-            if let Some(p) = std::env::var_os("VICTORYX_DXCOMPILER")
+            if let Some(p) = std::env::var_os("REVIVE_DXCOMPILER")
                 && !p.is_empty()
             {
                 return Some(p.into());
@@ -526,27 +526,27 @@ pub fn optimize_bitcode_for_pressure(
     None
 }
 
-/// Mode for `VICTORYX_DXC_OPT`.
+/// Mode for `REVIVE_DXC_OPT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum DxcOptMode {
-    /// `VICTORYX_DXC_OPT=0` / `off` / `false` / `no`: completely disabled.
+    /// `REVIVE_DXC_OPT=0` / `off` / `false` / `no`: completely disabled.
     Off = 0,
     /// Unset / empty / `auto` (default): run across all shaders whenever
     /// `dxcompiler.dll` is available (selecting `PRESSURE_SAFE_PASSES` without
     /// `-licm` whenever `native_vgprs >= 80`, `preserve_vgpr_pressure`, or
     /// `forbid_cross_block_cse` holds), degrading silently when absent.
     Auto = 1,
-    /// `VICTORYX_DXC_OPT=1` / `all` / `on` / `true` / `yes`: force optimization
+    /// `REVIVE_DXC_OPT=1` / `all` / `on` / `true` / `yes`: force optimization
     /// across all shaders (`DEFAULT_PASSES` unless `preserve_vgpr_pressure` is set).
     All = 2,
-    /// `VICTORYX_DXC_OPT=selective`: selective optimization on heavy
+    /// `REVIVE_DXC_OPT=selective`: selective optimization on heavy
     /// multi-block, low/moderate-VGPR modules with a strict bitcode-shrink guard.
     Selective = 3,
 }
 
 impl DxcOptMode {
-    /// Parses `VICTORYX_DXC_OPT`. Unset, empty, `"auto"`, or unknown values
+    /// Parses `REVIVE_DXC_OPT`. Unset, empty, `"auto"`, or unknown values
     /// select [`Self::Auto`].
     pub fn parse(raw: Option<&str>) -> Self {
         let Some(s) = raw else {
@@ -676,7 +676,7 @@ pub struct DxcOptCacheIdentity {
 }
 
 impl DxcOptCacheIdentity {
-    /// Canonical identity when `VICTORYX_DXC_OPT=0` or `dxcompiler.dll` is absent.
+    /// Canonical identity when `REVIVE_DXC_OPT=0` or `dxcompiler.dll` is absent.
     pub const OFF: Self = Self {
         effective_mode: DxcOptMode::Off,
         dll_size: 0,
@@ -707,7 +707,7 @@ pub(crate) fn with_test_dxc_opt_mode<R>(mode: DxcOptMode, f: impl FnOnce() -> R)
     crate::with_translation_setting(&TEST_DXC_OPT_MODE, Some(mode), f)
 }
 
-/// Configured `VICTORYX_DXC_OPT` mode (before probing `dxcompiler.dll`).
+/// Configured `REVIVE_DXC_OPT` mode (before probing `dxcompiler.dll`).
 ///
 /// Under `#[cfg(test)]`, defaults to [`DxcOptMode::Off`] unless overridden via
 /// [`with_test_dxc_opt_mode`] so unit tests inspecting raw unabbreviated
@@ -721,7 +721,7 @@ pub fn dxc_opt_mode() -> DxcOptMode {
     {
         static MODE: std::sync::OnceLock<DxcOptMode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
-            let raw = std::env::var_os("VICTORYX_DXC_OPT");
+            let raw = std::env::var_os("REVIVE_DXC_OPT");
             let lossy = raw.as_ref().map(|v| v.to_string_lossy());
             DxcOptMode::parse(lossy.as_deref())
         })
@@ -742,7 +742,7 @@ pub fn dxc_opt_available() -> bool {
 
 /// Effective `IDxcOptimizer` mode for this process (`Off` when explicitly disabled
 /// or when `dxcompiler.dll` is unavailable). Never loads `dxcompiler.dll` when
-/// `VICTORYX_DXC_OPT` is `Off`.
+/// `REVIVE_DXC_OPT` is `Off`.
 pub fn dxc_opt_effective_mode() -> DxcOptMode {
     let mode = dxc_opt_mode();
     if mode == DxcOptMode::Off {

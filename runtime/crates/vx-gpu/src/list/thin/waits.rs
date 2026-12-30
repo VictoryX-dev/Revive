@@ -54,7 +54,7 @@ pub(super) enum Count {
     /// Calls made outside the stream on a list written down
     /// (`super::for_external`: a method not written down, an upscaler's or a
     /// ray tracing build's recording), and the time they waited for the
-    /// list's earlier calls to be translated (`VICTORYX_THIN_EXTERNAL_METER`).
+    /// list's earlier calls to be translated (`REVIVE_THIN_EXTERNAL_METER`).
     /// They wait the same with the meter off.
     Externals,
     External,
@@ -98,11 +98,11 @@ pub(super) fn waited(time: Duration) {
 }
 
 /// Whether calls made outside the stream time their wait for the list's
-/// earlier calls ([`external`]; `VICTORYX_THIN_EXTERNAL_METER`, on unless `0`).
+/// earlier calls ([`external`]; `REVIVE_THIN_EXTERNAL_METER`, on unless `0`).
 /// Only the reading of the clock: the wait itself is the same either way.
 pub(super) fn external_metered() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::default_on_flag(std::env::var("VICTORYX_THIN_EXTERNAL_METER").ok().as_deref()))
+    *ON.get_or_init(|| super::default_on_flag(std::env::var("REVIVE_THIN_EXTERNAL_METER").ok().as_deref()))
 }
 
 /// One call outside the stream waited `time` for its list's earlier calls.

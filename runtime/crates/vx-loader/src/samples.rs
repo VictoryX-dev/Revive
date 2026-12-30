@@ -1,4 +1,4 @@
-//! Where the processor's time goes: `VICTORYX_CPU_SAMPLES=<file>` looks about a
+//! Where the processor's time goes: `REVIVE_CPU_SAMPLES=<file>` looks about a
 //! hundred times a second which threads have run since, stops each for some
 //! microseconds, notes its stack, and writes the stacks with their counts to
 //! the file, in sections of ten seconds (the last one, not full when the game
@@ -48,23 +48,23 @@ const RAN_AFTER_A_STOP: u64 = 200_000;
 /// About what a stop costs a thread that waits, taken off its share.
 const STOP_COST: u64 = 37_000;
 
-/// Reads `VICTORYX_CPU_SAMPLES` and, if it names a file, starts the thread
+/// Reads `REVIVE_CPU_SAMPLES` and, if it names a file, starts the thread
 /// that fills it.
 pub fn sample_cpu() {
-    let Some(file) = std::env::var_os("VICTORYX_CPU_SAMPLES").filter(|f| !f.is_empty()) else {
+    let Some(file) = std::env::var_os("REVIVE_CPU_SAMPLES").filter(|f| !f.is_empty()) else {
         return;
     };
     let out = match std::fs::File::create(&file) {
         Ok(f) => std::io::BufWriter::with_capacity(1 << 20, f),
         Err(error) => {
-            tracing::warn!(%error, "VICTORYX_CPU_SAMPLES: the file cannot be written; no samples");
+            tracing::warn!(%error, "REVIVE_CPU_SAMPLES: the file cannot be written; no samples");
             return;
         }
     };
     let started = std::thread::Builder::new().name("vx-cpu-samples".into()).spawn(move || run(out));
     match started {
-        Ok(_) => tracing::info!("VICTORYX_CPU_SAMPLES: threads' stacks are sampled; the game runs somewhat slower"),
-        Err(error) => tracing::warn!(%error, "VICTORYX_CPU_SAMPLES: no thread; no samples"),
+        Ok(_) => tracing::info!("REVIVE_CPU_SAMPLES: threads' stacks are sampled; the game runs somewhat slower"),
+        Err(error) => tracing::warn!(%error, "REVIVE_CPU_SAMPLES: no thread; no samples"),
     }
 }
 
@@ -208,7 +208,7 @@ fn run(mut out: std::io::BufWriter<std::fs::File>) {
         }
         let passed = clock().saturating_sub(at).max(1);
         if let Err(error) = write(&mut out, (from, utc_ms(), looks), passed, &threads, &stacks, &mut names) {
-            tracing::warn!(%error, "VICTORYX_CPU_SAMPLES: the file cannot be written further");
+            tracing::warn!(%error, "REVIVE_CPU_SAMPLES: the file cannot be written further");
             return;
         }
     }

@@ -48,7 +48,7 @@
 //!   diagnostics pass recorder), with no barrier of the layer's. A list
 //!   cannot bracket such a read unless this list itself transitioned every
 //!   subresource: otherwise it does not know the layout a texture has at its
-//!   start. Under opt-in `VICTORYX_KEEP_SRV_LAYOUT=1`, `SHADER_RESOURCE` is
+//!   start. Under opt-in `REVIVE_KEEP_SRV_LAYOUT=1`, `SHADER_RESOURCE` is
 //!   preserved and in-list copies (including the pass recorder) bracket only
 //!   when the layout is known from the list's own entries, skipping/refusing
 //!   the copy otherwise; any other unbracketed layer reader is not covered.
@@ -379,7 +379,7 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
-/// Whether `VICTORYX_KEEP_SRV_LAYOUT=1` is enabled (opt-in, default off).
+/// Whether `REVIVE_KEEP_SRV_LAYOUT=1` is enabled (opt-in, default off).
 /// When on, `LAYOUT_SHADER_RESOURCE` is preserved instead of widened to
 /// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`, keeping DCC/HTILE intact on
 /// RDNA while in-list layer copies bracket explicitly via [`bracket_in_list`]
@@ -389,7 +389,7 @@ fn written_layout(layout: u32) -> bool {
 pub(crate) fn keep_srv_layout() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_KEEP_SRV_LAYOUT")
+        std::env::var("REVIVE_KEEP_SRV_LAYOUT")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
@@ -398,7 +398,7 @@ pub(crate) fn keep_srv_layout() -> bool {
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)`. By default
 /// `LAYOUT_SHADER_RESOURCE` widens to `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`;
-/// when `VICTORYX_KEEP_SRV_LAYOUT=1` is set, the title's exact layout is kept
+/// when `REVIVE_KEEP_SRV_LAYOUT=1` is set, the title's exact layout is kept
 /// (preserving GPU DCC/HTILE compression) and in-list layer copy readers
 /// bracket explicitly via [`bracket_in_list`] (`larpcity/larp` #5502).
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
@@ -548,13 +548,13 @@ pub(crate) fn bracket_readback(
     (there, back)
 }
 
-/// Whether scoped bracket & copy barriers are enabled (`VICTORYX_SCOPED_BARRIERS`,
+/// Whether scoped bracket & copy barriers are enabled (`REVIVE_SCOPED_BARRIERS`,
 /// default ON; `=0` falls back to `SYNC_ALL / ACCESS_COMMON`). Runtime-only
 /// switch (excluded from pipeline manifest identity).
 /// Ported from `skuza-oss/vodka` `8ae22b0` (GPL-3.0-or-later).
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_enabled_by_default("VICTORYX_SCOPED_BARRIERS"))
+    *ON.get_or_init(|| env_enabled_by_default("REVIVE_SCOPED_BARRIERS"))
 }
 
 /// Appends Direct-queue bracket transitions for `texture` directly into
@@ -798,12 +798,12 @@ pub(crate) fn bracket_title_copy(
 
 /// The texture barriers that bracket an in-list layer read/copy on `texture`
 /// inside a title command list `list` (`dlssfg::dispatched` or `texture::alias`)
-/// when `VICTORYX_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`
+/// when `REVIVE_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`
 /// (`larpcity/larp` #5502 / `VGLALALA/vodka-rdna` `098203d`, GPL-3.0-or-later).
 ///
 /// Returns `Some((there, back, depth_read))` where `depth_read` is true when
 /// any subresource is in `LAYOUT_DEPTH_STENCIL_READ`. Returns `None` when
-/// `VICTORYX_KEEP_SRV_LAYOUT=1` is active and this command list has not
+/// `REVIVE_KEEP_SRV_LAYOUT=1` is active and this command list has not
 /// established the layout of every subresource of `texture` — callers must
 /// skip the copy rather than emit a guessed `LayoutBefore`.
 pub(crate) fn bracket_in_list(
@@ -857,11 +857,11 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 }
 
 /// Like [`read_first`], also bracketing subresource 0 from its exact in-list
-/// layout when `VICTORYX_KEEP_SRV_LAYOUT=1` keeps it in a non-copy-source read
+/// layout when `REVIVE_KEEP_SRV_LAYOUT=1` keeps it in a non-copy-source read
 /// layout.
 ///
 /// Returns `Some(Some(pair))` when a bracket is needed, `Some(None)` when no
-/// bracket is needed, and `None` when `VICTORYX_KEEP_SRV_LAYOUT=1` is active and
+/// bracket is needed, and `None` when `REVIVE_KEEP_SRV_LAYOUT=1` is active and
 /// subresource 0's layout is not known from `list` (caller must refuse/skip
 /// the copy rather than copy without a valid barrier).
 #[cfg(feature = "diagnostics")]
@@ -1539,7 +1539,7 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
     /// After a dispatch of `CS_DistanceWindowEmissivesCulling`
-    /// (`VICTORYX_NIGHT_WINDOW_BARRIER`): its visibility list and draw
+    /// (`REVIVE_NIGHT_WINDOW_BARRIER`): its visibility list and draw
     /// arguments ordered before later work on this queue. Ported from
     /// victory-bogdy V2.7.0 (GPL-3.0-only), `BOGDY_AMD_NIGHT_BARRIER`, after the
     /// community's PR #72 to victory-bogdy.
@@ -1561,7 +1561,7 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
-    /// Before the byte dump's copies (`VICTORYX_DUMP_DRAW_BYTES`).
+    /// Before the byte dump's copies (`REVIVE_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
 }
@@ -1663,7 +1663,7 @@ impl Wait {
 const WINDOW_VISIBILITY_SHADER: &str = "a1f6cdf8874960a9";
 
 /// The switch of [`night_window_barrier_on`].
-pub(crate) const NIGHT_WINDOW_BARRIER_VAR: &str = "VICTORYX_NIGHT_WINDOW_BARRIER";
+pub(crate) const NIGHT_WINDOW_BARRIER_VAR: &str = "REVIVE_NIGHT_WINDOW_BARRIER";
 
 /// Both window waits default on and accept `0`/`off`/`false`/`no` independently.
 fn night_window_barrier_for(value: Option<&str>) -> bool {
@@ -1677,17 +1677,17 @@ fn night_window_barrier_for(value: Option<&str>) -> bool {
 pub(crate) fn window_fence_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let value = std::env::var("VICTORYX_WINDOW_FENCE").ok();
+        let value = std::env::var("REVIVE_WINDOW_FENCE").ok();
         let on = night_window_barrier_for(value.as_deref());
         tracing::info!(
             on,
-            "distant windows: barrier before indirect draws (VICTORYX_WINDOW_FENCE)"
+            "distant windows: barrier before indirect draws (REVIVE_WINDOW_FENCE)"
         );
         on
     })
 }
 
-/// `VICTORYX_NIGHT_WINDOW_BARRIER` (on by default; `0`/`off`/`false`/`no` =
+/// `REVIVE_NIGHT_WINDOW_BARRIER` (on by default; `0`/`off`/`false`/`no` =
 /// no wait): a global barrier after each dispatch of
 /// [`WINDOW_VISIBILITY_SHADER`], so its writes are ordered before the draws
 /// and executions that read them. Ordering only, so exact: it can only bring
@@ -1704,7 +1704,7 @@ pub(crate) fn night_window_barrier_on() -> bool {
             on,
             asked = value.is_some(),
             "night window barrier: a global barrier after each window visibility dispatch \
-             (VICTORYX_NIGHT_WINDOW_BARRIER; on by default, 0 = off)"
+             (REVIVE_NIGHT_WINDOW_BARRIER; on by default, 0 = off)"
         );
         on
     })
@@ -1766,7 +1766,7 @@ pub(crate) fn weighs_exposure(hash: &str) -> bool {
     sums_exposure(hash) || meters_exposure(hash)
 }
 
-/// Test-only helper (`VICTORYX_TEST_EXPOSURE_EMPTY=<seconds>`): alternates full
+/// Test-only helper (`REVIVE_TEST_EXPOSURE_EMPTY=<seconds>`): alternates full
 /// and empty stretches by dropping [`EXPOSURE_SUMS`] so histograms remain empty
 /// as when [`EXPOSURE_CLEARS`] races [`EXPOSURE_SUMS`].
 pub(crate) fn sums_left_out(hash: &str) -> bool {
@@ -1774,7 +1774,7 @@ pub(crate) fn sums_left_out(hash: &str) -> bool {
     static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(seconds) = *SECONDS.get_or_init(|| {
-        let seconds = std::env::var("VICTORYX_TEST_EXPOSURE_EMPTY")
+        let seconds = std::env::var("REVIVE_TEST_EXPOSURE_EMPTY")
             .ok()?
             .trim()
             .parse()
@@ -1782,7 +1782,7 @@ pub(crate) fn sums_left_out(hash: &str) -> bool {
             .filter(|s| *s > 0)?;
         tracing::warn!(
             seconds,
-            "exposure: its sums are left out by turns, a TEST (VICTORYX_TEST_EXPOSURE_EMPTY)"
+            "exposure: its sums are left out by turns, a TEST (REVIVE_TEST_EXPOSURE_EMPTY)"
         );
         Some(seconds)
     }) else {
@@ -1818,17 +1818,17 @@ pub(crate) const EXPOSURE_WAIT: Global = Global {
 };
 
 /// Wider flush ahead of [`EXPOSURE_SUMS`] / [`EXPOSURE_METERS`] on non-Xe-HPG
-/// Windows Intel GPUs (or when `VICTORYX_EXPOSURE_WAIT=1` forces the wide form).
+/// Windows Intel GPUs (or when `REVIVE_EXPOSURE_WAIT=1` forces the wide form).
 pub(crate) const EXPOSURE_FLUSH: Global = Global {
     sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
     access: [ACCESS_COMMON, ACCESS_COMMON],
 };
 
-/// `VICTORYX_EXPOSURE_WAIT`: `1` forces the wide flush on any card, `0` disables,
+/// `REVIVE_EXPOSURE_WAIT`: `1` forces the wide flush on any card, `0` disables,
 /// unset chooses per host ([`exposure_waits`] / [`exposure_flushes`]).
 fn exposure_wait_asked() -> Option<bool> {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| vx_core::switch::word("VICTORYX_EXPOSURE_WAIT", &["0", "1"]).map(|w| w == "1"))
+    *ASKED.get_or_init(|| vx_core::switch::word("REVIVE_EXPOSURE_WAIT", &["0", "1"]).map(|w| w == "1"))
 }
 
 fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
@@ -2056,7 +2056,7 @@ fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
 }
 
 /// Compacts runs of adjacent identical subresource transitions into single
-/// subresource-range barriers (`VICTORYX_TRANSITION_RUNS`, default ON).
+/// subresource-range barriers (`REVIVE_TRANSITION_RUNS`, default ON).
 fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, [Texture]> {
     use std::borrow::Cow;
     if !enabled {
@@ -2082,13 +2082,13 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (nothing if both are empty), a group of each kind
 /// there is. Adjacent identical subresource transitions are compacted via
-/// `transition_runs` (`VICTORYX_TRANSITION_RUNS`, default ON).
+/// `transition_runs` (`REVIVE_TRANSITION_RUNS`, default ON).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     if globals.is_empty() && textures.is_empty() {
         return;
     }
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = textures.len() > 1 && *RUNS.get_or_init(|| env_enabled_by_default("VICTORYX_TRANSITION_RUNS"));
+    let enabled = textures.len() > 1 && *RUNS.get_or_init(|| env_enabled_by_default("REVIVE_TRANSITION_RUNS"));
     let runs = transition_runs(textures, enabled);
     let textures = runs.as_ref();
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
@@ -2243,7 +2243,7 @@ pub(crate) fn card_copy_after(list: &HostList, src: Option<&ID3D12Resource>, dst
 }
 
 /// Finalized barriers from one or more consecutive title barrier calls on a
-/// single command list (`VICTORYX_COALESCE_LIST_BARRIERS`, default ON).
+/// single command list (`REVIVE_COALESCE_LIST_BARRIERS`, default ON).
 /// Ported from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
 #[derive(Clone, Default)]
 pub(crate) struct Batch {
@@ -2257,10 +2257,10 @@ unsafe impl Send for Batch {}
 
 /// Whether consecutive independent title barrier calls on a command list are
 /// coalesced into a single `ID3D12GraphicsCommandList7::Barrier` call
-/// (`VICTORYX_COALESCE_LIST_BARRIERS`, default ON).
+/// (`REVIVE_COALESCE_LIST_BARRIERS`, default ON).
 pub(crate) fn coalesce_list_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_enabled_by_default("VICTORYX_COALESCE_LIST_BARRIERS"))
+    *ON.get_or_init(|| env_enabled_by_default("REVIVE_COALESCE_LIST_BARRIERS"))
 }
 
 pub(crate) fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
@@ -2370,7 +2370,7 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
 }
 
 /// Title barrier calls taken out of a list that held nothing else
-/// (`VICTORYX_FOLD_PRELUDES`, `crate::host` `HostList::folded_barriers`),
+/// (`REVIVE_FOLD_PRELUDES`, `crate::host` `HostList::folded_barriers`),
 /// recorded into a list of ours in their order, coalesced as the title list
 /// itself coalesces them ([`coalesce_list_barriers`]). Ported from
 /// `skuza-oss/vodka` (`record_batches`, GPL-3.0-or-later).
@@ -2467,7 +2467,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // alias pool's zeros, a texture sharing memory taken into use),
         // may change what a texture holds without a command: no twin copy
         // recorded ahead of this call is taken as still holding
-        // (`VICTORYX_TWIN_TRIM`). The copies back above went first.
+        // (`REVIVE_TWIN_TRIM`). The copies back above went first.
         if read.textures.iter().any(|t| t.flags != 0 || t.layout.contains(&LAYOUT_UNDEFINED)) {
             list.twin_repeat_clear();
         }
@@ -2520,7 +2520,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::passes::by(stats::SITE_TITLE);
             if !has_side_commands && coalesce_list_barriers() {
                 // Kept for a fold into the submission's prelude while the
-                // list holds nothing else (`VICTORYX_FOLD_PRELUDES`).
+                // list holds nothing else (`REVIVE_FOLD_PRELUDES`).
                 list.note_barriers(&read.kept, &read.textures);
                 list.queue_barriers(&read.kept, &read.textures);
             } else if read.zeroed.is_empty() && read.copied.is_empty() {
@@ -2699,7 +2699,7 @@ fn layout_holds(layout: u32) -> u32 {
         4 => 0x10 | 0x20,
         5 => 0x20,
         // SHADER_RESOURCE widens to GENERIC_READ + COPY_SOURCE by default;
-        // with VICTORYX_KEEP_SRV_LAYOUT=1 it keeps DCC/HTILE intact and brackets
+        // with REVIVE_KEEP_SRV_LAYOUT=1 it keeps DCC/HTILE intact and brackets
         // layer copies explicitly via `bracket` / `bracket_in_list`.
         6 => if keep_srv_layout() { SHADER } else { SHADER | 0x800 },
         7 => 0x800,
@@ -3583,8 +3583,8 @@ mod tests {
             side_with(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true),
             (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY),
         );
-        // `keep_srv_layout()` defaults to false when VICTORYX_KEEP_SRV_LAYOUT is unset.
-        if std::env::var_os("VICTORYX_KEEP_SRV_LAYOUT").is_none() {
+        // `keep_srv_layout()` defaults to false when REVIVE_KEEP_SRV_LAYOUT is unset.
+        if std::env::var_os("REVIVE_KEEP_SRV_LAYOUT").is_none() {
             assert!(!keep_srv_layout());
         }
         #[cfg(feature = "diagnostics")]
@@ -4143,7 +4143,7 @@ mod tests {
             assert_eq!(texture_sync(SYNC_NONE, SYNC_NONE, layout, layout, false, false, false), [SYNC_ALL, SYNC_ALL]);
         }
         // Specific layouts upgrade SYNC_NONE to the exact stages legal in that layout
-        // when scoped=true, and fall back to SYNC_ALL when VICTORYX_SCOPED_TEXTURE_SYNC=0.
+        // when scoped=true, and fall back to SYNC_ALL when REVIVE_SCOPED_TEXTURE_SYNC=0.
         assert_eq!(
             texture_sync(SYNC_NONE, SYNC_NONE, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, false, false, true),
             [SYNC_RENDER_TARGET, SYNC_ALL_SHADING]
@@ -5851,12 +5851,12 @@ fn sync_for_none(layout: u32) -> u32 {
 /// depth texture with unordered access (a twin mapped by `side`), where the
 /// debug layer would otherwise lose the layout change (error 1334).
 ///
-/// When `scoped` is true (`VICTORYX_SCOPED_TEXTURE_SYNC`, default ON),
+/// When `scoped` is true (`REVIVE_SCOPED_TEXTURE_SYNC`, default ON),
 /// `LAYOUT_UNDEFINED` before keeps `SYNC_NONE` (discard/init needs no
 /// `SYNC_ALL` drain) and specific layouts (`RENDER_TARGET`, `DEPTH_STENCIL_*`,
 /// `SHADER_RESOURCE`, `UNORDERED_ACCESS`, `COPY_*`, `RESOLVE_*`) upgrade
 /// `SYNC_NONE` to the exact stages legal in that layout rather than full-GPU
-/// `SYNC_ALL`. When `scoped` is false (`VICTORYX_SCOPED_TEXTURE_SYNC=0`),
+/// `SYNC_ALL`. When `scoped` is false (`REVIVE_SCOPED_TEXTURE_SYNC=0`),
 /// upgrades fall back to `SYNC_ALL`.
 /// Ported from MrEikka/jaxe (`251ce4f5`, GPL-3.0-or-later) and refined for
 /// Enhanced Barriers stage scoping.
@@ -5903,25 +5903,25 @@ fn texture_access(access: u32, sync: u32, host_sync: u32, layout: u32, scoped: b
     }
 }
 
-/// `VICTORYX_SCOPED_TEXTURE_SYNC` (default ON; `=0` falls back to `SYNC_ALL`):
+/// `REVIVE_SCOPED_TEXTURE_SYNC` (default ON; `=0` falls back to `SYNC_ALL`):
 /// keeps `SYNC_NONE` on `LAYOUT_UNDEFINED` before-barriers and narrows
 /// `SYNC_NONE` upgrades to the layout's legal stages.
 fn scoped_texture_sync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_enabled_by_default("VICTORYX_SCOPED_TEXTURE_SYNC"))
+    *ON.get_or_init(|| env_enabled_by_default("REVIVE_SCOPED_TEXTURE_SYNC"))
 }
 
-/// `VICTORYX_BARRIERS_TITLE_SYNC_NONE=1`: a title texture barrier's
+/// `REVIVE_BARRIERS_TITLE_SYNC_NONE=1`: a title texture barrier's
 /// `SyncBefore` / `SyncAfter NONE` is passed as the title gives it, not
 /// upgraded to `SYNC_ALL` (error 1417, `Read::texture`).
 fn title_sync_none() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_BARRIERS_TITLE_SYNC_NONE")
+        let on = std::env::var("REVIVE_BARRIERS_TITLE_SYNC_NONE")
             .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
         if on {
             tracing::info!(
-                "VICTORYX_BARRIERS_TITLE_SYNC_NONE: the title's texture barriers keep their SyncBefore / SyncAfter NONE"
+                "REVIVE_BARRIERS_TITLE_SYNC_NONE: the title's texture barriers keep their SyncBefore / SyncAfter NONE"
             );
         }
         on

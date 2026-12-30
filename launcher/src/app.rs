@@ -520,10 +520,10 @@ impl LauncherApp {
             }
             self.rederive();
         }
-        // If game_exe was discovered only via VICTORYX_GAME_DIR in this shell, save it explicitly
+        // If game_exe was discovered only via REVIVE_GAME_DIR in this shell, save it explicitly
         // so the shortcut finds the game when launched from Explorer.
         if self.user.game_exe.is_none()
-            && std::env::var_os("VICTORYX_GAME_DIR").is_some()
+            && std::env::var_os("REVIVE_GAME_DIR").is_some()
             && let Some(exe) = self.d.facts.paths.game_exe.clone()
         {
             self.user.game_exe = Some(exe);
@@ -1286,7 +1286,7 @@ impl LauncherApp {
                     .code_editor()
                     .desired_rows(5)
                     .desired_width(f32::INFINITY)
-                    .hint_text("VICTORYX_HDR=1\n# VICTORYX_LOG=debug      (switched off)"),
+                    .hint_text("REVIVE_HDR=1\n# REVIVE_LOG=debug      (switched off)"),
             );
             if resp.changed() {
                 // A table pasted here is spread out, and the variable of the line it landed
@@ -1443,7 +1443,7 @@ impl LauncherApp {
         let disc_ffx = settings::discover_fidelityfx(beside.as_deref());
         path_row(
             ui,
-            "FidelityFX folder (VICTORYX_FSR_PATH)",
+            "FidelityFX folder (REVIVE_FSR_PATH)",
             &mut self.user.fidelityfx_dir,
             disc_ffx.as_ref(),
             true,
@@ -1456,7 +1456,7 @@ impl LauncherApp {
             let disc_dlss = settings::discover_dlss(beside.as_deref());
             path_row(
                 ui,
-                "DLSS folder (VICTORYX_DLSS_PATH)",
+                "DLSS folder (REVIVE_DLSS_PATH)",
                 &mut self.user.dlss_dir,
                 disc_dlss.as_ref(),
                 true,
@@ -1480,7 +1480,7 @@ impl LauncherApp {
         let disc_xess = settings::discover_xess(beside.as_deref());
         path_row(
             ui,
-            "XeSS folder (VICTORYX_XESS_PATH)",
+            "XeSS folder (REVIVE_XESS_PATH)",
             &mut self.user.xess_dir,
             disc_xess.as_ref(),
             true,
@@ -1503,7 +1503,7 @@ impl LauncherApp {
         let default_data = settings::default_data_dir();
         path_row(
             ui,
-            "Data folder: saves and settings (VICTORYX_DATA_DIR)",
+            "Data folder: saves and settings (REVIVE_DATA_DIR)",
             &mut self.user.game_data_dir,
             Some(&default_data),
             true,
@@ -1515,7 +1515,7 @@ impl LauncherApp {
         let default_cache = settings::default_cache_dir();
         path_row(
             ui,
-            "Cache folder (VICTORYX_CACHE_DIR)",
+            "Cache folder (REVIVE_CACHE_DIR)",
             &mut self.user.game_cache_dir,
             Some(&default_cache),
             true,
@@ -1532,7 +1532,7 @@ impl LauncherApp {
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("VICTORYX_LOG").monospace().color(MUTED));
+                    ui.label(RichText::new("REVIVE_LOG").monospace().color(MUTED));
                     let mut l = u.log_level.clone().unwrap_or_default();
                     if ui
                         .add(

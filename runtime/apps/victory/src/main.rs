@@ -132,13 +132,13 @@ enum Command {
     },
     /// Compile the recorded shaders that cost the GPU most into a shader pack (`shader-pack.bin`)
     /// for this machine, without running the title. The replacement layer reads the pack at the
-    /// next start (`VICTORYX_SHADER_PACK`).
+    /// next start (`REVIVE_SHADER_PACK`).
     CompileShaderPack {
         /// The cache folder: its `pipelines` catalogue is read and the pack is written into it
-        /// (default: the configured cache, `VICTORYX_CACHE_DIR`).
+        /// (default: the configured cache, `REVIVE_CACHE_DIR`).
         #[arg(long, value_name = "DIR")]
         cache_dir: Option<PathBuf>,
-        /// The pipelines folder holding the catalogue (default: `VICTORYX_PIPELINE_CACHE_DIR`,
+        /// The pipelines folder holding the catalogue (default: `REVIVE_PIPELINE_CACHE_DIR`,
         /// else `pipelines` in the cache folder).
         #[arg(long, value_name = "DIR")]
         pipelines_dir: Option<PathBuf>,
@@ -155,7 +155,7 @@ enum Command {
         /// Programs compiled at once (default: every logical core).
         #[arg(long, value_name = "N")]
         jobs: Option<std::num::NonZeroUsize>,
-        /// A card-times report (`VICTORYX_CARD_TIMES_FILE`) whose measured times order the programs.
+        /// A card-times report (`REVIVE_CARD_TIMES_FILE`) whose measured times order the programs.
         #[arg(long, value_name = "PATH")]
         card_times: Option<PathBuf>,
         /// Where the pack is written (default: `shader-pack.bin` in the cache folder).
@@ -174,7 +174,7 @@ enum Command {
     },
     /// Aggregate the imports of every PE image under the given paths and
     /// show which ones our runtime covers. Defaults to the game directory
-    /// (`VICTORYX_GAME_DIR`).
+    /// (`REVIVE_GAME_DIR`).
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -206,7 +206,7 @@ enum Command {
     /// translator and report what it cannot handle yet.
     Translate {
         paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`VICTORYX_DXIL`,
+        /// Check emitted DXIL with dxil.dll's validator (`REVIVE_DXIL`,
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
@@ -219,7 +219,7 @@ enum Command {
         /// Also count (`--counts`), per program hash, what later translator changes could act on: lane
         /// reads at a computed lane of the reader's own quad, pixel programs whose only
         /// discard is the watchdog's, user-data dwords declared but not read, and the wave
-        /// votes and nested selects `VICTORYX_EXEC_CLEANUP` would fold. What is emitted
+        /// votes and nested selects `REVIVE_EXEC_CLEANUP` would fold. What is emitted
         /// does not change.
         #[arg(long)]
         counts: bool,
@@ -259,8 +259,8 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Show the paths the environment gives (`VICTORYX_GAME_DIR`,
-    /// `VICTORYX_CACHE_DIR`, `VICTORYX_DATA_DIR`) and check them.
+    /// Show the paths the environment gives (`REVIVE_GAME_DIR`,
+    /// `REVIVE_CACHE_DIR`, `REVIVE_DATA_DIR`) and check them.
     Config,
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
@@ -326,7 +326,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 
 fn main() -> Result<()> {
     // Before anything prints: output survives a launcher that has gone
-    // (`VICTORYX_PIPE_RELAY`, `pipe_relay.rs`). Kept to the end of `main`.
+    // (`REVIVE_PIPE_RELAY`, `pipe_relay.rs`). Kept to the end of `main`.
     #[cfg(windows)]
     let _pipes = pipe_relay::install();
     #[cfg(windows)]
@@ -405,9 +405,9 @@ fn main() -> Result<()> {
             counts,
             jobs,
         } => {
-            // `VICTORYX_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // `REVIVE_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = view_limit_from_env(std::env::var("VICTORYX_VIEW_LIMIT").ok().as_deref()) {
+            if let Some(n) = view_limit_from_env(std::env::var("REVIVE_VIEW_LIMIT").ok().as_deref()) {
                 vx_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, counts, jobs.map(std::num::NonZeroUsize::get))
@@ -426,7 +426,7 @@ fn main() -> Result<()> {
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside revive-runtime.exe as its own dependency.
             // A proxy or mod reads the process' name once, in its
-            // `DllMain`, so `VICTORYX_HOST_NAME` (see `host_name::apply`) has to
+            // `DllMain`, so `REVIVE_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_path();
@@ -459,11 +459,11 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::BuildInfo => {
-            println!("version={}", option_env!("VICTORYX_VERSION").unwrap_or(""));
-            println!("commit={}", option_env!("VICTORYX_COMMIT").unwrap_or(""));
-            println!("profile={}", env!("VICTORYX_BUILD_PROFILE"));
+            println!("version={}", option_env!("REVIVE_VERSION").unwrap_or(""));
+            println!("commit={}", option_env!("REVIVE_COMMIT").unwrap_or(""));
+            println!("profile={}", env!("REVIVE_BUILD_PROFILE"));
             println!("features={}", if cfg!(feature = "diagnostics") { "diagnostics" } else { "none" });
-            println!("rustc={}", env!("VICTORYX_RUSTC"));
+            println!("rustc={}", env!("REVIVE_RUSTC"));
             Ok(())
         }
         Command::ZipLogs => ziplogs::run(),
@@ -671,12 +671,12 @@ fn shader_pack_compilation_takes_what_the_launcher_passes() {
     assert_eq!(kind(&["--execute"]), Some(ErrorKind::UnknownArgument));
 }
 
-/// Paths given on the command line, or the game directory (`VICTORYX_GAME_DIR`).
+/// Paths given on the command line, or the game directory (`REVIVE_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     use anyhow::Context;
 
     let paths = if paths.is_empty() {
-        vec![vx_core::Config::load()?.game_dir.context("no paths given and VICTORYX_GAME_DIR is not set")?]
+        vec![vx_core::Config::load()?.game_dir.context("no paths given and REVIVE_GAME_DIR is not set")?]
     } else {
         paths
     };

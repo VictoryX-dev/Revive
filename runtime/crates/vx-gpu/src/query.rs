@@ -240,7 +240,7 @@ const MAX_POOLED_CHUNKS: usize = 32;
 /// Chunks made ahead, at the first a list asks for.
 const PREWARM_CHUNKS: usize = 8;
 
-/// Chunks no list holds (`VICTORYX_QUERY_CHUNK_POOL`, on by default): a
+/// Chunks no list holds (`REVIVE_QUERY_CHUNK_POOL`, on by default): a
 /// host list gives its chunks back at its reset, once its last submission
 /// has finished and landed (the landing's `Written::Add` steps, which read
 /// the chunks' mappings, are done by then), and a list that needs one takes
@@ -671,7 +671,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
 }
 
 /// `list` is reset: its slots are free, the answers it held let go, and
-/// with `VICTORYX_QUERY_CHUNK_POOL` on its chunks go to [`CHUNK_POOL`]
+/// with `REVIVE_QUERY_CHUNK_POOL` on its chunks go to [`CHUNK_POOL`]
 /// (only after its last submission finished and landed: the landing's
 /// steps read the chunks' mappings; a list dropped unreset frees its own).
 pub(crate) fn reset(list: &crate::host::HostList) {

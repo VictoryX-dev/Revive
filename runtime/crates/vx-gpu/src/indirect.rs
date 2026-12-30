@@ -495,7 +495,7 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// Sanitization scope for `VICTORYX_CLAMP_INDIRECT`.
+/// Sanitization scope for `REVIVE_CLAMP_INDIRECT`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ClampIndirectMode {
     /// Disabled: unsplit, non-rectangle `ExecuteIndirect` arguments execute
@@ -506,11 +506,11 @@ pub(crate) enum ClampIndirectMode {
     /// multi-record or count-buffered `DISPATCH` (`2`) calls.
     Auto,
     /// Sanitizes every unsplit `ExecuteIndirect` call, including single-record
-    /// uncounted compute dispatches (`VICTORYX_CLAMP_INDIRECT=all`).
+    /// uncounted compute dispatches (`REVIVE_CLAMP_INDIRECT=all`).
     All,
 }
 
-/// Evaluates `VICTORYX_CLAMP_INDIRECT` for a host (`is_nvidia`):
+/// Evaluates `REVIVE_CLAMP_INDIRECT` for a host (`is_nvidia`):
 /// - unset, blank, or `auto`: `Auto` on NVIDIA adapters (whose hardware
 ///   command streamer halts with `0x887A0006` on unfilled `0xFFFFFFFF`
 ///   indirect draw/mesh sentinel records), `Off` on AMD/Intel;
@@ -548,7 +548,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Effective `VICTORYX_CLAMP_INDIRECT` mode for this run.
+/// Effective `REVIVE_CLAMP_INDIRECT` mode for this run.
 pub(crate) fn clamp_indirect_mode() -> ClampIndirectMode {
     #[cfg(test)]
     if let Some(v) = CLAMP_INDIRECT_TEST.with(std::cell::Cell::get) {
@@ -562,14 +562,14 @@ pub(crate) fn clamp_indirect_mode() -> ClampIndirectMode {
         } else {
             ClampIndirectMode::Off
         };
-        let value = std::env::var("VICTORYX_CLAMP_INDIRECT").ok();
+        let value = std::env::var("REVIVE_CLAMP_INDIRECT").ok();
         let mode = match parse_clamp_indirect(value.as_deref(), is_nvidia) {
             Ok(v) => v,
             Err(bad) => {
                 tracing::warn!(
                     value = bad,
                     ?fallback,
-                    "VICTORYX_CLAMP_INDIRECT: unknown value; using default"
+                    "REVIVE_CLAMP_INDIRECT: unknown value; using default"
                 );
                 fallback
             }
@@ -579,13 +579,13 @@ pub(crate) fn clamp_indirect_mode() -> ClampIndirectMode {
             ?mode,
             nvidia = is_nvidia,
             asked = value.is_some(),
-            "indirect execution: GPU argument and count sanitizer (VICTORYX_CLAMP_INDIRECT)"
+            "indirect execution: GPU argument and count sanitizer (REVIVE_CLAMP_INDIRECT)"
         );
         mode
     })
 }
 
-/// Whether GPU `ExecuteIndirect` sanitization (`VICTORYX_CLAMP_INDIRECT`) is active.
+/// Whether GPU `ExecuteIndirect` sanitization (`REVIVE_CLAMP_INDIRECT`) is active.
 pub(crate) fn clamp_indirect_enabled() -> bool {
     clamp_indirect_mode() != ClampIndirectMode::Off
 }
@@ -975,7 +975,7 @@ fn fits_native_1d_for(kind: OverKind, (width, height): (u32, u32), max_1d: u32) 
     max_1d >= 262_144 || max_groups(kind, width, height).is_some_and(|g| g <= u64::from(max_1d))
 }
 
-/// `VICTORYX_SMART_SPLIT` (on by default; `0`, `off`, `false` or `no`
+/// `REVIVE_SMART_SPLIT` (on by default; `0`, `off`, `false` or `no`
 /// disables): an [`OVER`] program's dispatch is cut into only as many parts
 /// as its record can need at the largest render size seen, and not clamped at
 /// all when one is enough. Off, every one is clamped into [`SPLIT`] parts.
@@ -989,10 +989,10 @@ fn smart_split() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_SMART_SPLIT");
+        let on = vx_core::switch::on_unless_off("REVIVE_SMART_SPLIT");
         tracing::info!(
             on,
-            "indirect: split dispatches cut to the parts the largest render size needs (VICTORYX_SMART_SPLIT=0 disables)"
+            "indirect: split dispatches cut to the parts the largest render size needs (REVIVE_SMART_SPLIT=0 disables)"
         );
         on
     })
@@ -1127,7 +1127,7 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// clamp's pipeline that reads the record and notes in the list's budget
 /// words whether it asks more than the host runs of it (word 7: a dimension
 /// past [`PART`], or x past `parts` times [`PART`]) and the largest x
-/// (word 8). The parts `VICTORYX_SMART_SPLIT` leaves out are still written
+/// (word 8). The parts `REVIVE_SMART_SPLIT` leaves out are still written
 /// by the clamp but never executed, so a record past them would lose its
 /// last groups without a sign; this check is what shows an underestimated
 /// render-size bound there. It writes no record
@@ -1718,7 +1718,7 @@ mod clamp_shader_tests {
     /// The check mode (bit 3, `record_check`) against the parts a record is
     /// executed in: a final gather's 115,200 groups at 1440p pass one part
     /// but not two; 200,000 pass neither two nor, with y above 1, four.
-    /// The case that matters is a record `VICTORYX_SMART_SPLIT` trims to
+    /// The case that matters is a record `REVIVE_SMART_SPLIT` trims to
     /// fewer parts than it asks: it must count in word 7.
     #[test]
     #[ignore = "requires a D3D12 device"]
@@ -1863,7 +1863,7 @@ mod clamp_shader_tests {
         assert!(65_536 <= super::SPLIT * super::PART);
     }
 
-    /// `VICTORYX_SMART_SPLIT`: the parts a record can need at a size, from
+    /// `REVIVE_SMART_SPLIT`: the parts a record can need at a size, from
     /// the kinds' arithmetic.
     #[test]
     fn smart_split_parts_follow_the_render_size() {
@@ -1915,13 +1915,13 @@ mod clamp_shader_tests {
         assert_eq!(side(), (20_000, 30_000));
     }
 
-    /// `VICTORYX_SMART_SPLIT` is on by default (`on_unless_off`); turning it
+    /// `REVIVE_SMART_SPLIT` is on by default (`on_unless_off`); turning it
     /// off keeps every part for [`OVER`] programs, while non-[`OVER`] programs
     /// are never trimmed by it.
     #[test]
     fn split_parts_defaults_to_every_part() {
         use super::{SMART_SPLIT_TEST, SPLIT, smart_split, split_parts};
-        if vx_core::switch::on_unless_off("VICTORYX_SMART_SPLIT") {
+        if vx_core::switch::on_unless_off("REVIVE_SMART_SPLIT") {
             assert!(smart_split());
         }
         SMART_SPLIT_TEST.with(|c| c.set(Some(false)));

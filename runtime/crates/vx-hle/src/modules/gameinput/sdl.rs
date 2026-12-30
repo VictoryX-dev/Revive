@@ -3,7 +3,7 @@
 //! with the HID reader (`super::playstation`) while it is on, for their
 //! adaptive triggers, light bar and haptics: SDL is told to leave them alone
 //! ([`PLAYSTATION_HINTS`]) and they take the slots SDL leaves empty.
-//! `SDL3.dll` is loaded at run time from the folder `VICTORYX_SDL_PATH` names,
+//! `SDL3.dll` is loaded at run time from the folder `REVIVE_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
 //! not start, the pads come from XInput (`super::host`). The keyboard is
 //! read as with XInput (`host::keys`).
@@ -101,7 +101,7 @@ const HINTS: [(&CStr, &CStr); 3] = [
 /// The PlayStation pads read over HID by `super::playstation` (vendor/product
 /// ids, as `Sony::of` takes them). SDL's gamepad API passes on no adaptive
 /// trigger effect, light bar or haptics, so while the HID reader is on
-/// (`VICTORYX_DUALSENSE` not 0) SDL is told to leave these pads alone and
+/// (`REVIVE_DUALSENSE` not 0) SDL is told to leave these pads alone and
 /// they are read as with XInput: in the slots SDL leaves empty.
 const PLAYSTATION_PADS: &CStr = c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2";
 
@@ -161,10 +161,10 @@ api! {
 }
 
 impl Api {
-    /// `SDL3.dll` from `VICTORYX_SDL_PATH`'s folder or the executable's, and its
+    /// `SDL3.dll` from `REVIVE_SDL_PATH`'s folder or the executable's, and its
     /// path.
     fn load() -> Result<(Api, PathBuf), String> {
-        let folder = match std::env::var_os("VICTORYX_SDL_PATH").filter(|p| !p.is_empty()) {
+        let folder = match std::env::var_os("REVIVE_SDL_PATH").filter(|p| !p.is_empty()) {
             Some(folder) => PathBuf::from(folder),
             None => std::env::current_exe()
                 .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
@@ -178,7 +178,7 @@ impl Api {
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
         if module.is_null() {
             return Err(format!(
-                "SDL3.dll not loaded from {} ({}; VICTORYX_SDL_PATH names its folder)",
+                "SDL3.dll not loaded from {} ({}; REVIVE_SDL_PATH names its folder)",
                 path.display(),
                 std::io::Error::last_os_error()
             ));

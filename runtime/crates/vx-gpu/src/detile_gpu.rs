@@ -303,13 +303,13 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     }
 }
 
-/// Whether GPU detiling is on: `VICTORYX_GPU_DETILE=0` (or `off`) is the
+/// Whether GPU detiling is on: `REVIVE_GPU_DETILE=0` (or `off`) is the
 /// kill-switch and keeps every mip on the CPU detile path. Read once; the
 /// switch is runtime-only and never enters a shader-cache key (the shader
 /// here is an internal FXC `cs_5_1` helper, not a title pipeline).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "VICTORYX_GPU_DETILE", "GPU compute BC texture detiling")
+    crate::perf_flags::env_bool(&ON, "REVIVE_GPU_DETILE", "GPU compute BC texture detiling")
 }
 
 /// The source upload and scratch output must live until the mip send finishes.

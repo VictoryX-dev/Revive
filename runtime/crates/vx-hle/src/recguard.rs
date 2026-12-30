@@ -1,5 +1,5 @@
 //! A watch, and optionally a guard, on the title's record sets reaching
-//! their 16-bit size (`VICTORYX_RECSET_GUARD=report|1|0`, default `report`).
+//! their 16-bit size (`REVIVE_RECSET_GUARD=report|1|0`, default `report`).
 //!
 //! A record set (0x30 bytes: +8 its buffer, +0x24 the records, +0x26 the
 //! bytes in use, +0x28 the capacity, +0x2A flags, u16 each) grows in
@@ -96,7 +96,7 @@ enum Mode {
     Act,
 }
 
-/// `VICTORYX_RECSET_GUARD`: `report` when unset or empty, `1`/`on` acts,
+/// `REVIVE_RECSET_GUARD`: `report` when unset or empty, `1`/`on` acts,
 /// `0`/off words place nothing; anything else is `report`.
 fn parse(value: Option<&str>) -> Option<Mode> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -241,7 +241,7 @@ fn near(set: u64, h: &Head, from: Option<usize>) -> Option<Vec<u64>> {
             vx_gpu::frame::current(),
             SINCE.get().map_or(0.0, |t| t.elapsed().as_secs_f64()),
             h.text(),
-            if act { "dropping the oldest" } else { "VICTORYX_RECSET_GUARD=1 would drop the oldest" },
+            if act { "dropping the oldest" } else { "REVIVE_RECSET_GUARD=1 would drop the oldest" },
             kill.len(),
             from.map_or_else(|| "an unknown place".to_owned(), |at| format!("title+{at:#x}")),
         );
@@ -309,14 +309,14 @@ fn differences(base: usize, size: usize, checks: &[(usize, &[u8], &str)]) -> Vec
     differ
 }
 
-/// Places the watch (`VICTORYX_RECSET_GUARD`).
+/// Places the watch (`REVIVE_RECSET_GUARD`).
 ///
 /// # Safety
 /// `base` is the mapped title image of `size` bytes and of the build
 /// `blake3_hex` names, and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
-    let Some(mode) = parse(std::env::var("VICTORYX_RECSET_GUARD").ok().as_deref()) else {
-        tracing::info!("recset guard: off (VICTORYX_RECSET_GUARD=0)");
+    let Some(mode) = parse(std::env::var("REVIVE_RECSET_GUARD").ok().as_deref()) else {
+        tracing::info!("recset guard: off (REVIVE_RECSET_GUARD=0)");
         return;
     };
     if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {

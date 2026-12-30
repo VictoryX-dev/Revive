@@ -2,9 +2,9 @@
 //! command line a run of the ReVIve runtime gets.
 //!
 //! The known-stable start is what the reference launcher (`bin\launch.ps1`) does:
-//! every inherited `VICTORYX_*` cleared, then `VICTORYX_CACHE_DIR`, `VICTORYX_DATA_DIR`,
-//! `VICTORYX_FRAME_RATE`, `VICTORYX_DLSS_PATH`, `VICTORYX_FSR_PATH`, `VICTORYX_DS_TRIGGERS=1`,
-//! `VICTORYX_PROMPTS=auto` and `VICTORYX_TRAINER=1`, and
+//! every inherited `REVIVE_*` cleared, then `REVIVE_CACHE_DIR`, `REVIVE_DATA_DIR`,
+//! `REVIVE_FRAME_RATE`, `REVIVE_DLSS_PATH`, `REVIVE_FSR_PATH`, `REVIVE_DS_TRIGGERS=1`,
+//! `REVIVE_PROMPTS=auto` and `REVIVE_TRAINER=1`, and
 //! `run <game> --execute [--console series-s] [--stream-budget N] -- -skipToIIS`
 //! from the package's folder. The defaults here give exactly that.
 //!
@@ -23,7 +23,7 @@ use crate::settings::{
 };
 
 /// The runtime's variables: every inherited one is cleared before a run.
-pub const PREFIX: &str = "VICTORYX_";
+pub const PREFIX: &str = "REVIVE_";
 
 /// A card with less dedicated memory than this gets Series S on `auto`: a card
 /// sold as 12 GB reports 11.9 GB (DXGI), 8 GB 7.98.
@@ -378,65 +378,65 @@ macro_rules! row {
 /// The table, in the reference launch.ps1 order. Order is the order of the preview.
 pub static SWITCHES: &[Switch] = &[
     row!(
-        "VICTORYX_CACHE_DIR",
+        "REVIVE_CACHE_DIR",
         Paths,
         "the runtime's shaders and pipelines (ReVIve's own folder)",
         |c| path(Some(&c.facts.paths.cache_dir))
     ),
     row!(
-        "VICTORYX_DATA_DIR",
+        "REVIVE_DATA_DIR",
         Paths,
         "the game's saves, settings and storage",
         |c| { path(Some(&c.facts.paths.data_dir)) }
     ),
     row!(
-        "VICTORYX_FRAME_RATE",
+        "REVIVE_FRAME_RATE",
         Display,
         "the frame-rate cap (wins over the game menu's)",
         |c| (c.user.frame_rate > 0).then(|| c.user.frame_rate.to_string())
     ),
     row!(
-        "VICTORYX_DLSS_PATH",
+        "REVIVE_DLSS_PATH",
         Paths,
         "NVIDIA DLSS's DLLs (dlss\\ beside revive-runtime.exe)",
         |c| path(c.facts.paths.dlss_dir.as_deref())
     ),
     row!(
-        "VICTORYX_FSR_PATH",
+        "REVIVE_FSR_PATH",
         Paths,
         "AMD FidelityFX's DLLs (fidelityfx\\ beside revive-runtime.exe)",
         |c| path(c.facts.paths.fidelityfx_dir.as_deref())
     ),
     row!(
-        "VICTORYX_XESS_PATH",
+        "REVIVE_XESS_PATH",
         Paths,
         "Intel XeSS's DLLs (xess\\ beside revive-runtime.exe)",
         |c| path(c.facts.paths.xess_dir.as_deref())
     ),
-    row!("VICTORYX_DS_TRIGGERS", Input, "DualSense adaptive triggers", |c| pick(
+    row!("REVIVE_DS_TRIGGERS", Input, "DualSense adaptive triggers", |c| pick(
         c.user.ds_triggers
     )),
-    row!("VICTORYX_PROMPTS", Input, "the button pictures the game shows", |c| c
+    row!("REVIVE_PROMPTS", Input, "the button pictures the game shows", |c| c
         .user
         .prompts
         .value()
         .map(str::to_owned)),
-    row!("VICTORYX_TRAINER", Mods, "mod menus' shared controller page", |c| when(
+    row!("REVIVE_TRAINER", Mods, "mod menus' shared controller page", |c| when(
         c.user.trainer,
         "1"
     )),
     row!(
-        "VICTORYX_PERF_OVERLAY",
+        "REVIVE_PERF_OVERLAY",
         Overlay,
         "the performance panel at the start (F9 in game)",
         |c| pick(c.user.perf_overlay)
     ),
-    row!("VICTORYX_DISPLAY_MODE", Display, "the window at the start", |c| c
+    row!("REVIVE_DISPLAY_MODE", Display, "the window at the start", |c| c
         .user
         .display_mode
         .value()
         .map(str::to_owned)),
-    row!("VICTORYX_LOG", Diagnostics, "log filter you chose", |c| c
+    row!("REVIVE_LOG", Diagnostics, "log filter you chose", |c| c
         .user
         .log_level
         .as_deref()
@@ -634,28 +634,28 @@ mod tests {
         assert_eq!(
             names,
             [
-                "VICTORYX_CACHE_DIR",
-                "VICTORYX_DATA_DIR",
-                "VICTORYX_FRAME_RATE",
-                "VICTORYX_FSR_PATH",
-                "VICTORYX_DS_TRIGGERS",
-                "VICTORYX_PROMPTS",
-                "VICTORYX_TRAINER"
+                "REVIVE_CACHE_DIR",
+                "REVIVE_DATA_DIR",
+                "REVIVE_FRAME_RATE",
+                "REVIVE_FSR_PATH",
+                "REVIVE_DS_TRIGGERS",
+                "REVIVE_PROMPTS",
+                "REVIVE_TRAINER"
             ]
         );
         assert_eq!(
-            env(&p, "VICTORYX_CACHE_DIR").as_deref(),
+            env(&p, "REVIVE_CACHE_DIR").as_deref(),
             Some(r"C:\L\VictoryX\game\cache")
         );
         assert_eq!(
-            env(&p, "VICTORYX_DATA_DIR").as_deref(),
+            env(&p, "REVIVE_DATA_DIR").as_deref(),
             Some(r"C:\L\VictoryX\game\data")
         );
-        assert_eq!(env(&p, "VICTORYX_FRAME_RATE").as_deref(), Some("60"));
-        assert_eq!(env(&p, "VICTORYX_FSR_PATH").as_deref(), Some(r"E:\ReVIve\fidelityfx"));
-        assert_eq!(env(&p, "VICTORYX_DS_TRIGGERS").as_deref(), Some("1"));
-        assert_eq!(env(&p, "VICTORYX_PROMPTS").as_deref(), Some("auto"));
-        assert_eq!(env(&p, "VICTORYX_TRAINER").as_deref(), Some("1"));
+        assert_eq!(env(&p, "REVIVE_FRAME_RATE").as_deref(), Some("60"));
+        assert_eq!(env(&p, "REVIVE_FSR_PATH").as_deref(), Some(r"E:\ReVIve\fidelityfx"));
+        assert_eq!(env(&p, "REVIVE_DS_TRIGGERS").as_deref(), Some("1"));
+        assert_eq!(env(&p, "REVIVE_PROMPTS").as_deref(), Some("auto"));
+        assert_eq!(env(&p, "REVIVE_TRAINER").as_deref(), Some("1"));
         assert_eq!(
             p.args,
             [
@@ -691,7 +691,7 @@ mod tests {
         ] {
             for hw in [owner_pc(), pc_with(7.98, VENDOR_AMD), pc_with(11.9, VENDOR_NVIDIA)] {
                 let p = plan(&hw, &user, &facts(true));
-                assert!(env(&p, "VICTORYX_SKIP_INTRO").is_none() && env(&p, "VICTORYX_NO_MODS").is_none());
+                assert!(env(&p, "REVIVE_SKIP_INTRO").is_none() && env(&p, "REVIVE_NO_MODS").is_none());
             }
         }
     }
@@ -794,29 +794,29 @@ mod tests {
             ..Default::default()
         };
         let p = plan(&owner_pc(), &user, &facts(false));
-        assert!(env(&p, "VICTORYX_FRAME_RATE").is_none());
-        assert!(env(&p, "VICTORYX_TRAINER").is_none());
-        assert!(env(&p, "VICTORYX_PROMPTS").is_none());
-        assert!(env(&p, "VICTORYX_FSR_PATH").is_none());
-        assert_eq!(env(&p, "VICTORYX_DS_TRIGGERS").as_deref(), Some("0"));
-        assert_eq!(env(&p, "VICTORYX_PERF_OVERLAY").as_deref(), Some("1"));
-        assert_eq!(env(&p, "VICTORYX_DISPLAY_MODE").as_deref(), Some("borderless"));
-        assert_eq!(env(&p, "VICTORYX_LOG").as_deref(), Some("debug"));
+        assert!(env(&p, "REVIVE_FRAME_RATE").is_none());
+        assert!(env(&p, "REVIVE_TRAINER").is_none());
+        assert!(env(&p, "REVIVE_PROMPTS").is_none());
+        assert!(env(&p, "REVIVE_FSR_PATH").is_none());
+        assert_eq!(env(&p, "REVIVE_DS_TRIGGERS").as_deref(), Some("0"));
+        assert_eq!(env(&p, "REVIVE_PERF_OVERLAY").as_deref(), Some("1"));
+        assert_eq!(env(&p, "REVIVE_DISPLAY_MODE").as_deref(), Some("borderless"));
+        assert_eq!(env(&p, "REVIVE_LOG").as_deref(), Some("debug"));
         assert_eq!(p.args.last().map(String::as_str), Some("--"));
     }
 
     #[test]
     fn extra_env_wins() {
         let mut user = UserSettings::default();
-        user.extra_env.insert("VICTORYX_FRAME_RATE".into(), "40".into());
-        user.extra_env.insert("VICTORYX_HDR".into(), "1".into());
+        user.extra_env.insert("REVIVE_FRAME_RATE".into(), "40".into());
+        user.extra_env.insert("REVIVE_HDR".into(), "1".into());
         let p = plan(&owner_pc(), &user, &facts(true));
-        assert_eq!(env(&p, "VICTORYX_FRAME_RATE").as_deref(), Some("40"));
-        assert_eq!(env(&p, "VICTORYX_HDR").as_deref(), Some("1"));
+        assert_eq!(env(&p, "REVIVE_FRAME_RATE").as_deref(), Some("40"));
+        assert_eq!(env(&p, "REVIVE_HDR").as_deref(), Some("1"));
         assert!(
             p.rows
                 .iter()
-                .any(|r| r.name == "VICTORYX_FRAME_RATE" && r.why.contains("overrides"))
+                .any(|r| r.name == "REVIVE_FRAME_RATE" && r.why.contains("overrides"))
         );
     }
 

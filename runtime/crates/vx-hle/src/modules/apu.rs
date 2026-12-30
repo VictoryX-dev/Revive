@@ -5,7 +5,7 @@
 //! A title connects once for one kind of processing, gets a block of memory
 //! for its packets and output, and then queues per-stream commands
 //! (activate, process, reset, deactivate) and dequeues one result per
-//! command. Dedicated workers decode streams in parallel (`VICTORYX_AUDIO_ASYNC=0`
+//! command. Dedicated workers decode streams in parallel (`REVIVE_AUDIO_ASYNC=0`
 //! runs inline), while results are dequeued in submission order.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -213,16 +213,16 @@ struct Job {
 // stays mapped until `XApuDisconnect` drains `shared.in_flight` to zero.
 unsafe impl Send for Job {}
 
-/// `VICTORYX_AUDIO_ASYNC` (default on outside unit tests): run Opus/PCM decode
+/// `REVIVE_AUDIO_ASYNC` (default on outside unit tests): run Opus/PCM decode
 /// on dedicated high-priority worker threads off the title's audio thread.
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = !cfg!(test)
-            && std::env::var("VICTORYX_AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
+            && std::env::var("REVIVE_AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
         tracing::info!(
             on,
-            "audio: Opus/PCM decode on dedicated workers (VICTORYX_AUDIO_ASYNC)"
+            "audio: Opus/PCM decode on dedicated workers (REVIVE_AUDIO_ASYNC)"
         );
         on
     })
@@ -876,7 +876,7 @@ impl Converter {
     }
 }
 
-/// `VICTORYX_VOICE_LOG=<ms>`: every `ms`, a line per active stream with the
+/// `REVIVE_VOICE_LOG=<ms>`: every `ms`, a line per active stream with the
 /// frames decoded for it since it was activated (`None`: deactivated).
 #[cfg(feature = "diagnostics")]
 fn opus_log(connection: usize, stream: usize, frames: Option<u32>) {

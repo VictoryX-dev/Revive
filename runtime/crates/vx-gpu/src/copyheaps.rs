@@ -117,7 +117,7 @@ impl Kind {
     /// Whether copies of this kind are packed: `by_card` as
     /// `crate::cardmem::pack_copies` says, and `GPU_UPLOAD` ones also with
     /// `rebar` (`crate::host::rebar_direct_uploads`), unless packing is
-    /// switched off (`forced`, `VICTORYX_PACK_COPIES`).
+    /// switched off (`forced`, `REVIVE_PACK_COPIES`).
     fn packs(self, by_card: bool, forced: Option<bool>, rebar: impl FnOnce() -> bool) -> bool {
         by_card || (matches!(self, Self::GpuUpload) && forced != Some(false) && rebar())
     }
@@ -139,7 +139,7 @@ impl Kind {
                 most = MOST,
                 "host copies: copies of up to {} KiB packed into heaps of {} KiB of the card's memory they share \
                  (an AMD card with a budget under the pack line, copies written over a resizable BAR, or \
-                 VICTORYX_PACK_COPIES=1)",
+                 REVIVE_PACK_COPIES=1)",
                 MOST >> 10,
                 SLAB >> 10
             );

@@ -33,12 +33,12 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// `VICTORYX_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
+/// `REVIVE_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
 /// once for the run. Every reader of the switch asks here, so all agree.
 pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VIRTUAL.get_or_init(|| {
-        let value = std::env::var("VICTORYX_EXPERIMENTAL_VIRTUAL_HUD").ok();
+        let value = std::env::var("REVIVE_EXPERIMENTAL_VIRTUAL_HUD").ok();
         virtual_hud_said(value.as_deref())
     })
 }
@@ -114,7 +114,7 @@ pub(crate) fn viewport(
 mod tests {
     use super::{virtual_hud_said, virtual_size};
 
-    /// cmd keeps the space in `set VICTORYX_EXPERIMENTAL_VIRTUAL_HUD=1 && revive-runtime ...`.
+    /// cmd keeps the space in `set REVIVE_EXPERIMENTAL_VIRTUAL_HUD=1 && revive-runtime ...`.
     #[test]
     fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
         for on in ["1", "1 ", " 1", "1\r\n"] {

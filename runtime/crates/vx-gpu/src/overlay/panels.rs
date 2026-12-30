@@ -1,5 +1,5 @@
 //! r6's options of the performance panels (`panel_corner`, `panel_scale`, `panel_opacity`,
-//! `panel_color`, set by the settings menu or at the start by `VICTORYX_PANEL_*`): now the
+//! `panel_color`, set by the settings menu or at the start by `REVIVE_PANEL_*`): now the
 //! performance HUD's (`super::hud`), which reads the variables at its start and takes these keys
 //! here as what they became; and where the HUD's picture goes on the output.
 

@@ -1973,7 +1973,7 @@ impl Module {
         changed || rsqrt_changed
     }
 
-    /// Exact algebraic/clamp/select strength reductions (`VICTORYX_NEXTGEN_CODEGEN`):
+    /// Exact algebraic/clamp/select strength reductions (`REVIVE_NEXTGEN_CODEGEN`):
     /// redundant `saturate`/`abs`/`fmin`/`fmax`, nested `umin`/`umax` constant
     /// merging, `cmp ne/eq (select c, nz, 0), 0 -> c`, and non-strict `FMad(0, b, c) -> c`
     /// (guarded against `amd_strict_fp()` so AMD keeps IEEE NaN/Inf safety).
@@ -2188,7 +2188,7 @@ impl Module {
     }
 
     /// Wave votes whose answer the way into their block already fixes, and selects
-    /// nested on their own condition (`VICTORYX_EXEC_CLEANUP`, compute stages only):
+    /// nested on their own condition (`REVIVE_EXEC_CLEANUP`, compute stages only):
     /// gives what it changed ([`ExecFolds`]).
     ///
     /// Why it holds: every lane running a block reached by one edge took that edge, so
@@ -2326,13 +2326,13 @@ impl ExecFolds {
 }
 
 /// Whether compute programs fold the wave votes and nested selects
-/// [`Module::fold_exec_masks`] proves (`VICTORYX_EXEC_CLEANUP`): on unless the variable
+/// [`Module::fold_exec_masks`] proves (`REVIVE_EXEC_CLEANUP`): on unless the variable
 /// says `0`, `off`, `false` or `no`. Exact: the same lanes compute the same values, only
 /// votes whose answer is already fixed and selects that pick the same arm go. Part of the
 /// shader cache's key (`crate::SWITCHES`).
 pub(crate) fn exec_cleanup() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| exec_cleanup_value(std::env::var("VICTORYX_EXEC_CLEANUP").ok().as_deref()))
+    *ON.get_or_init(|| exec_cleanup_value(std::env::var("REVIVE_EXEC_CLEANUP").ok().as_deref()))
 }
 
 /// [`exec_cleanup`] of the variable's value (`None`: not set, which is on).
@@ -2791,7 +2791,7 @@ mod tests {
         for on in ["1", " On ", "true", "yes", "", "2"] {
             assert!(super::exec_cleanup_value(Some(on)), "{on:?} leaves it on");
         }
-        assert!(crate::SWITCHES.contains(&"VICTORYX_EXEC_CLEANUP"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_EXEC_CLEANUP"));
     }
 
     /// A vote behind a branch on its own predicate, kept by a store: the store's operand

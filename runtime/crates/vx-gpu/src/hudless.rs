@@ -39,12 +39,12 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `VICTORYX_FG_HUDLESS=0` (the escape hatch if the composite
+/// switched off with `REVIVE_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed). Not while the title's
 /// last present had interface planes over it ([`planes_over`]): frame
 /// generation then never uses the capture (the interface is no part of the
-/// colour it generates from), unless `VICTORYX_FG_HUDLESS_SKIP_PLANES=0`
+/// colour it generates from), unless `REVIVE_FG_HUDLESS_SKIP_PLANES=0`
 /// takes it anyway, as before.
 #[inline]
 pub(crate) fn wanted() -> bool {
@@ -52,19 +52,19 @@ pub(crate) fn wanted() -> bool {
     static CHECKED: AtomicBool = AtomicBool::new(false);
     static SKIP_PLANES: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("VICTORYX_FG_HUDLESS")
+        let off = std::env::var("REVIVE_FG_HUDLESS")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
         static SKIP_PLANES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skip_planes = crate::perf_flags::env_bool(
             &SKIP_PLANES_ON,
-            "VICTORYX_FG_HUDLESS_SKIP_PLANES",
+            "REVIVE_FG_HUDLESS_SKIP_PLANES",
             "hudless: no interface capture while planes are over the picture",
         );
         OFF.store(off, Ordering::Relaxed);
         SKIP_PLANES.store(skip_planes, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
         if off {
-            tracing::info!("hudless: VICTORYX_FG_HUDLESS=0, interface capture off");
+            tracing::info!("hudless: REVIVE_FG_HUDLESS=0, interface capture off");
         }
     }
     capture_wanted(

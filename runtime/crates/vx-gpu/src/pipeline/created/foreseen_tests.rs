@@ -5,14 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Which of the creations past the first `VICTORYX_TEST_LIST_KNOWN` of the
-/// list in `VICTORYX_TEST_LIST_DIR` were foreseen from those before.
+/// Which of the creations past the first `REVIVE_TEST_LIST_KNOWN` of the
+/// list in `REVIVE_TEST_LIST_DIR` were foreseen from those before.
 #[test]
 #[ignore = "needs a title's list of creations"]
 fn foreseen_among_a_titles_own_creations() {
-    let dir = std::env::var("VICTORYX_TEST_LIST_DIR").expect("a folder with the list");
+    let dir = std::env::var("REVIVE_TEST_LIST_DIR").expect("a folder with the list");
     let number = |name: &str| std::env::var(name).expect("set").parse::<usize>().expect("a number");
-    let (known, drawn_known) = (number("VICTORYX_TEST_LIST_KNOWN"), number("VICTORYX_TEST_DRAWN_KNOWN"));
+    let (known, drawn_known) = (number("REVIVE_TEST_LIST_KNOWN"), number("REVIVE_TEST_DRAWN_KNOWN"));
     let dir = Path::new(&dir);
     let mut all = Vec::new();
     super::read_listed(dir, |p| {

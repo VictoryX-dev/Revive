@@ -18,7 +18,7 @@
 //! `-Qstrip_debug` defensively ensures no debug container section is emitted
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
 //! outputs byte-for-byte identical). With the `diagnostics` feature, a
-//! source that names `VICTORYX_RT_COUNTS` gets it defined, which keeps its
+//! source that names `REVIVE_RT_COUNTS` gets it defined, which keeps its
 //! ray-tracing counters (only that build reads them); the build kind those
 //! sources were last made for is written into the folder itself, as
 //! `rt-counts.txt` (`diagnostics` or `release`), so the folder carries it
@@ -46,8 +46,8 @@ use shader_sources::source_files;
 /// `OUT_DIR`, `<target>/<profile>/build/<crate>/out`) and the compiler's
 /// version, for `build-info` (ReVIve's scripts/package.ps1 checks them).
 fn identify() {
-    println!("cargo:rerun-if-env-changed=VICTORYX_VERSION");
-    println!("cargo:rerun-if-env-changed=VICTORYX_COMMIT");
+    println!("cargo:rerun-if-env-changed=REVIVE_VERSION");
+    println!("cargo:rerun-if-env-changed=REVIVE_COMMIT");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
     let profile = out
         .ancestors()
@@ -56,7 +56,7 @@ fn identify() {
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=VICTORYX_BUILD_PROFILE={profile}");
+    println!("cargo:rustc-env=REVIVE_BUILD_PROFILE={profile}");
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let version = Command::new(rustc)
         .arg("-V")
@@ -64,7 +64,7 @@ fn identify() {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=VICTORYX_RUSTC={version}");
+    println!("cargo:rustc-env=REVIVE_RUSTC={version}");
 }
 
 fn main() {
@@ -75,7 +75,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
-        // name then see `VICTORYX_HOST_NAME` (`src/host_name.rs`).
+        // name then see `REVIVE_HOST_NAME` (`src/host_name.rs`).
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
@@ -195,10 +195,10 @@ fn compile(
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
-        command.arg(format!("-DVICTORYX_VIEW_HEAP_SIZE={size}u"));
+        command.arg(format!("-DREVIVE_VIEW_HEAP_SIZE={size}u"));
     }
     if rt_counts {
-        command.arg("-DVICTORYX_RT_COUNTS=1");
+        command.arg("-DREVIVE_RT_COUNTS=1");
     }
     let run = command
         .arg(from)
@@ -217,7 +217,7 @@ fn compile(
 /// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
 /// driver's compiler at runtime, not dxc.)
 fn parallel_jobs() -> usize {
-    if let Ok(val) = std::env::var("VICTORYX_DXC_JOBS")
+    if let Ok(val) = std::env::var("REVIVE_DXC_JOBS")
         && let Ok(n) = val.trim().parse::<usize>()
     {
         return n.clamp(1, 16);
@@ -233,7 +233,7 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:rerun-if-env-changed=VICTORYX_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=REVIVE_DXC_JOBS");
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
@@ -245,7 +245,7 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
     // The diagnostics build's replacements keep their ray-tracing counters (`rt_count`,
-    // `VICTORYX_RT_COUNTS`), which only it reads; others compile them out. Both kinds of
+    // `REVIVE_RT_COUNTS`), which only it reads; others compile them out. Both kinds of
     // build write the same folder, so the kind the counting ones were last made for is kept
     // in it (`rt-counts.txt`, shipped with the folder), and a change remakes them.
     let rt_counts = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
@@ -295,7 +295,7 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let counts = source.contains("VICTORYX_RT_COUNTS");
+        let counts = source.contains("REVIVE_RT_COUNTS");
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
             (out.join("heap-2097152"), uses_layout.then_some(2_097_152), "-O3"),

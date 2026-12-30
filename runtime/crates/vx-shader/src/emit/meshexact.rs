@@ -1,4 +1,4 @@
-//! `VICTORYX_MESH_EXACT`: mesh programs tell the host their own vertex and
+//! `REVIVE_MESH_EXACT`: mesh programs tell the host their own vertex and
 //! primitive counts instead of the declared maxima.
 //!
 //! Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later).
@@ -65,7 +65,7 @@ fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
 pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
     static SET: std::sync::OnceLock<(MeshExact, Option<&'static str>)> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
-        let v = std::env::var_os("VICTORYX_MESH_EXACT");
+        let v = std::env::var_os("REVIVE_MESH_EXACT");
         let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
         (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
     })
@@ -76,7 +76,7 @@ thread_local! {
     static FORCE: Cell<Option<MeshExact>> = const { Cell::new(None) };
 }
 
-/// The mode translations run in: `VICTORYX_MESH_EXACT` (part of the shader
+/// The mode translations run in: `REVIVE_MESH_EXACT` (part of the shader
 /// cache's key, `crate::SWITCHES`), or the one [`with_mode`] sets.
 pub fn mesh_exact() -> MeshExact {
     FORCE.get().unwrap_or_else(|| mesh_exact_setting().0)
@@ -914,7 +914,7 @@ pub fn summary() -> Option<String> {
         .map(|(k, n)| format!("{k}={n}"))
         .collect();
     let mut line = format!(
-        "mesh exact (VICTORYX_MESH_EXACT={}): mesh programs lowered this run {total}: exact {exact} (direct {exact_direct}, broadcast {exact_broadcast}, {pct:.1} %), \
+        "mesh exact (REVIVE_MESH_EXACT={}): mesh programs lowered this run {total}: exact {exact} (direct {exact_direct}, broadcast {exact_broadcast}, {pct:.1} %), \
          fallback {} [{}]",
         mode.name(),
         total - exact,

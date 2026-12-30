@@ -21,7 +21,7 @@
 //! it every buffer view is made that way; where it has not (vkd3d-proton),
 //! by element as before.
 //!
-//! `VICTORYX_BYTE_VIEWS=0` makes every buffer view by element, as on a device
+//! `REVIVE_BYTE_VIEWS=0` makes every buffer view by element, as on a device
 //! without them, so a device removal that goes with this path can be told
 //! from one that does not (a view ending past 4 GiB is then made null, as on
 //! any device without byte offset views; see [`srv`]).
@@ -80,12 +80,12 @@ pub(crate) fn max_1d_dispatch(device: &ID3D12Device) -> u32 {
     MAX_1D_DISPATCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Whether `VICTORYX_INDIRECT_SPLIT=1` forces the legacy 65,535-group split
+/// Whether `REVIVE_INDIRECT_SPLIT=1` forces the legacy 65,535-group split
 /// even when the device reports a larger `D3D12_OPTIONS22::Max1DDispatchSize`.
 pub(crate) fn force_indirect_split() -> bool {
     static FORCE_SPLIT: OnceLock<bool> = OnceLock::new();
     *FORCE_SPLIT.get_or_init(|| {
-        std::env::var("VICTORYX_INDIRECT_SPLIT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        std::env::var("REVIVE_INDIRECT_SPLIT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
     })
 }
 
@@ -97,7 +97,7 @@ pub(crate) fn native_1d_fits(device: &ID3D12Device, groups_x: u32) -> bool {
 
 /// Whether the host device's `Max1DDispatchSize` is large enough to run all
 /// 1D indirect dispatches natively without injecting a compute clamp pass and
-/// multi-part split (`VICTORYX_INDIRECT_SPLIT=1` forces the legacy split).
+/// multi-part split (`REVIVE_INDIRECT_SPLIT=1` forces the legacy split).
 #[allow(dead_code)]
 pub(crate) fn skip_indirect_split(device: &ID3D12Device) -> bool {
     if force_indirect_split() {
@@ -123,11 +123,11 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
             let max_1d = if asked.is_ok() { (options[2] as u32).max(65_535) } else { 65_535 };
             let max_1d_mesh = if asked.is_ok() { (options[3] as u32).max(65_535) } else { 65_535 };
             MAX_1D_DISPATCH.store(max_1d, std::sync::atomic::Ordering::Release);
-            if std::env::var("VICTORYX_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            if std::env::var("REVIVE_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
                 tracing::info!(
                     max_1d_dispatch = max_1d,
                     max_1d_mesh,
-                    "buffer views by byte offset: off (VICTORYX_BYTE_VIEWS=0), every buffer view is made by element"
+                    "buffer views by byte offset: off (REVIVE_BYTE_VIEWS=0), every buffer view is made by element"
                 );
                 return None;
             }

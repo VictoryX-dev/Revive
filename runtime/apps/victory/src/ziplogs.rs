@@ -238,7 +238,7 @@ fn write_zip_unique_with(
     }
 }
 /// The controls file ReVIve reads, the first of its places that is a file,
-/// in the order `gameinput::mouse` tries them: `VICTORYX_CONTROLS_INI`
+/// in the order `gameinput::mouse` tries them: `REVIVE_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
 /// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
 fn controls_file(
@@ -261,7 +261,7 @@ fn controls_file(
 
 /// The data folders to take each title's `crashes.log` and `settings.ini`
 /// from, with the folder name they get in the zip: the one ReVIve uses
-/// (`configured`, `vx_core::Config`'s: `VICTORYX_DATA_DIR`, else the user's
+/// (`configured`, `vx_core::Config`'s: `REVIVE_DATA_DIR`, else the user's
 /// folder) as `data`, and without the variable (`env_set`) the folder beside
 /// ReVIve as well, which the launchers point the variable at.
 fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -305,14 +305,14 @@ pub fn run() -> Result<()> {
     if options.is_file() {
         add_file("options.ini".to_owned(), &options);
     }
-    let explicit = std::env::var("VICTORYX_CONTROLS_INI").ok();
+    let explicit = std::env::var("REVIVE_CONTROLS_INI").ok();
     if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
         add_file("controls.ini".to_owned(), &controls);
     }
 
     // 3. data\*\crashes.log & settings.ini
     let configured = vx_core::Config::load().ok().map(|c| c.data_dir);
-    let env_set = std::env::var_os("VICTORYX_DATA_DIR").is_some_and(|v| !v.is_empty());
+    let env_set = std::env::var_os("REVIVE_DATA_DIR").is_some_and(|v| !v.is_empty());
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
         if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
@@ -678,7 +678,7 @@ mod place_tests {
         dir
     }
 
-    /// The controls file ReVIve loads, in ReVIve's order: `VICTORYX_CONTROLS_INI`,
+    /// The controls file ReVIve loads, in ReVIve's order: `REVIVE_CONTROLS_INI`,
     /// beside the folder of `bin`, the title's data folder there, then `bin`.
     #[test]
     fn the_controls_file_is_the_one_vx_reads() {
@@ -710,7 +710,7 @@ mod place_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Without `VICTORYX_DATA_DIR` ReVIve keeps its data in the user's folder
+    /// Without `REVIVE_DATA_DIR` ReVIve keeps its data in the user's folder
     /// (`vx_core::Config`): that one is taken, and the folder beside ReVIve
     /// too, as the launchers use it. With the variable, that folder only.
     #[test]

@@ -1,4 +1,4 @@
-//! Exact integer range facts for raw view offsets (`VICTORYX_EXACT_OPT`).
+//! Exact integer range facts for raw view offsets (`REVIVE_EXACT_OPT`).
 //!
 //! Why: a raw read through a view from a table or the heap reads at
 //! `UMin(select(off + shift <u shift, off, off + shift), 0x7fff_ffc0)` (`Lower::shifted`, then
@@ -352,7 +352,7 @@ impl Module {
         }
     }
 
-    /// [`VICTORYX_EXACT_OPT`]: drops the shift guard and the 2 GiB bound of a raw access
+    /// [`REVIVE_EXACT_OPT`]: drops the shift guard and the 2 GiB bound of a raw access
     /// through a view from a table or the heap (`UMin(select(off + shift <u shift, off, off +
     /// shift), 0x7fff_ffc0)`, [`Self::select_shift_guard`]) where the exact range facts bound
     /// `off + shift` by `0x7fff_ffc0`: then the sum does not pass 2^32 (the select takes the

@@ -20,8 +20,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/mark.rs");
     println!("cargo:rerun-if-changed=../assets/raw/revive-logo-256.rgba");
     // settings::build_text and the update check read them (package.ps1 sets them).
-    println!("cargo:rerun-if-env-changed=VICTORYX_VERSION");
-    println!("cargo:rerun-if-env-changed=VICTORYX_COMMIT");
+    println!("cargo:rerun-if-env-changed=REVIVE_VERSION");
+    println!("cargo:rerun-if-env-changed=REVIVE_COMMIT");
     let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if !(windows && msvc) {

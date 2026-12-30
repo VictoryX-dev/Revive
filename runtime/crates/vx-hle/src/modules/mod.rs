@@ -48,7 +48,7 @@ pub(crate) fn all() -> Vec<HleModule> {
 
 /// The modules; `vmem` always hooks `VirtualFree` to protect the layer's heap
 /// (`crate::hostheap`) and forwards to `xmem`'s reservation tracking when
-/// `VICTORYX_TITLE_MEMORY=title` is active.
+/// `REVIVE_TITLE_MEMORY=title` is active.
 pub(crate) fn all_with(_title_memory: bool) -> Vec<HleModule> {
     vec![
         kernel::module(),
@@ -72,17 +72,17 @@ pub(crate) fn all_with(_title_memory: bool) -> Vec<HleModule> {
     ]
 }
 
-/// `VICTORYX_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`
+/// `REVIVE_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`
 /// for mod menus (Z-ROX) so controller navigation inside the menu is held back from the title.
 pub(crate) fn trainer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        trainer_said(std::env::var_os("VICTORYX_TRAINER").as_deref())
+        trainer_said(std::env::var_os("REVIVE_TRAINER").as_deref())
             || trainer_said(std::env::var_os("DARNER_TRAINER").as_deref())
     })
 }
 
-/// Whether a value of `VICTORYX_TRAINER` turns it on.
+/// Whether a value of `REVIVE_TRAINER` turns it on.
 fn trainer_said(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(std::ffi::OsStr::to_str)
@@ -93,7 +93,7 @@ fn trainer_said(value: Option<&std::ffi::OsStr>) -> bool {
 #[test]
 fn the_trainer_switch_ignores_surrounding_whitespace() {
     use std::ffi::OsStr;
-    // cmd keeps the space in `set VICTORYX_TRAINER=1 && revive-runtime ...`.
+    // cmd keeps the space in `set REVIVE_TRAINER=1 && revive-runtime ...`.
     for on in ["1", "1 ", " 1", "1\r\n"] {
         assert!(trainer_said(Some(OsStr::new(on))), "{on:?} turns it on");
     }

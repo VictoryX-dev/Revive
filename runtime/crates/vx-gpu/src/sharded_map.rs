@@ -7,7 +7,7 @@
 //!   texture tables concurrently.
 //! - `OneOrMany<T>` avoids heap `Vec` allocations for the common single-entry
 //!   case per virtual address.
-//! - Kill switch: `VICTORYX_SHARDED_TEX_TABLES=0` routes all keys to shard 0
+//! - Kill switch: `REVIVE_SHARDED_TEX_TABLES=0` routes all keys to shard 0
 //!   (single-lock A/B baseline).
 
 use std::sync::OnceLock;
@@ -66,16 +66,16 @@ fn enabled_value(v: Option<&str>) -> bool {
 }
 
 /// Whether 64-way sharding is enabled for hot texture tracking tables
-/// (`VICTORYX_SHARDED_TEX_TABLES`, default ON unless `0`/`off`/`false`/`no`).
+/// (`REVIVE_SHARDED_TEX_TABLES`, default ON unless `0`/`off`/`false`/`no`).
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = enabled_value(std::env::var("VICTORYX_SHARDED_TEX_TABLES").ok().as_deref());
+        let on = enabled_value(std::env::var("REVIVE_SHARDED_TEX_TABLES").ok().as_deref());
         tracing::info!(
             on,
             shards = if on { SHARDS } else { 1 },
-            "hot texture tracking tables: 64-way align(128) sharding (VICTORYX_SHARDED_TEX_TABLES)"
+            "hot texture tracking tables: 64-way align(128) sharding (REVIVE_SHARDED_TEX_TABLES)"
         );
         on
     })

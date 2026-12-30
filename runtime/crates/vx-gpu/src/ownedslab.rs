@@ -36,7 +36,7 @@
 //! A drained heap that cannot fit this request is retired before the budget
 //! check, and retired heaps are always dropped outside the mutex.
 //!
-//! **Mirrored copies** (`VICTORYX_MIRROR_SLABS=1`, [`place_wb_l0`]). A small
+//! **Mirrored copies** (`REVIVE_MIRROR_SLABS=1`, [`place_wb_l0`]). A small
 //! copy of any other title buffer (under 1 MiB, in the PC's memory) is a
 //! committed CPU-mapped buffer of its own, made on the recording thread
 //! that first binds the buffer; an area change makes hundreds. With the
@@ -389,7 +389,7 @@ fn make(heap_size: u64) -> Option<ID3D12Heap> {
 
 /// Since the last call: copies committed on their own because one more
 /// heap would pass the bound ([`may_grow`]), of memory the GPU owns and,
-/// with `VICTORYX_MIRROR_SLABS`, mirrored copies (batch B5, for the release
+/// with `REVIVE_MIRROR_SLABS`, mirrored copies (batch B5, for the release
 /// line of copies made, `crate::shadow::makers_line`).
 pub(crate) fn refusals() -> [u64; 2] {
     [&COUNTS, &WB_COUNTS].map(|c| c.refused.swap(0, Relaxed))

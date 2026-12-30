@@ -1,8 +1,8 @@
 //! Xbox PIX event/marker decoder and host PIX capture integration.
 //!
-//! When PIX capture libraries are attached on the host (`VICTORYX_PIX=1`, or
+//! When PIX capture libraries are attached on the host (`REVIVE_PIX=1`, or
 //! launched under PIX with `WinPixGpuCapturer.dll` /
-//! `WinPixTimingCapturer.dll` loaded), or when `VICTORYX_PIX_MARKERS` opts in,
+//! `WinPixTimingCapturer.dll` loaded), or when `REVIVE_PIX_MARKERS` opts in,
 //! D3D12.X `SetMarker` / `BeginEvent` / `EndEvent` / `InsertGpuMarker`
 //! payloads on `ID3D12GraphicsCommandList`, `ID3D12XboxDmaCommandList`, and
 //! `ID3D12CommandQueue` are decoded from the PIX3 binary wire format into
@@ -69,10 +69,10 @@ const PIX_MARKER_WORDS: &[&str] = &[
     "0", "off", "false", "no", "1", "on", "true", "yes", "log", "all",
 ];
 
-/// `VICTORYX_PIX_MARKERS` (`0`/`off`/`false`/`no`, `1`/`on`/`true`/`yes`, `log` or
+/// `REVIVE_PIX_MARKERS` (`0`/`off`/`false`/`no`, `1`/`on`/`true`/`yes`, `log` or
 /// `all`), as [`vx_core::switch::word`] reads it.
 fn parse_env(value: Option<&OsStr>) -> EnvMode {
-    match vx_core::switch::word_in("VICTORYX_PIX_MARKERS", value, PIX_MARKER_WORDS) {
+    match vx_core::switch::word_in("REVIVE_PIX_MARKERS", value, PIX_MARKER_WORDS) {
         Some("0" | "off" | "false" | "no") => EnvMode::Disabled,
         Some("1" | "on" | "true" | "yes") => EnvMode::Forward,
         Some("log") => EnvMode::LogOnly,
@@ -83,21 +83,21 @@ fn parse_env(value: Option<&OsStr>) -> EnvMode {
 
 fn env_mode() -> EnvMode {
     *ENV_MODE.get_or_init(|| {
-        let mode = parse_env(std::env::var_os("VICTORYX_PIX_MARKERS").as_deref());
+        let mode = parse_env(std::env::var_os("REVIVE_PIX_MARKERS").as_deref());
         LOGGED_STATE.call_once(|| match mode {
             EnvMode::Default => {}
             EnvMode::Disabled => {
-                tracing::info!("pix markers: disabled (VICTORYX_PIX_MARKERS=0)");
+                tracing::info!("pix markers: disabled (REVIVE_PIX_MARKERS=0)");
             }
             EnvMode::Forward => {
-                tracing::info!("pix markers: forwarding enabled (VICTORYX_PIX_MARKERS=1)");
+                tracing::info!("pix markers: forwarding enabled (REVIVE_PIX_MARKERS=1)");
             }
             EnvMode::LogOnly => {
-                tracing::info!("pix markers: tracing log enabled (VICTORYX_PIX_MARKERS=log)");
+                tracing::info!("pix markers: tracing log enabled (REVIVE_PIX_MARKERS=log)");
             }
             EnvMode::ForwardAndLog => {
                 tracing::info!(
-                    "pix markers: forwarding and tracing log enabled (VICTORYX_PIX_MARKERS=all)"
+                    "pix markers: forwarding and tracing log enabled (REVIVE_PIX_MARKERS=all)"
                 );
             }
         });
@@ -152,7 +152,7 @@ pub(crate) fn mark_attached() {
 
 /// Fast-path gate for command list / queue PIX marker interception.
 ///
-/// Active when PIX capture is attached on host, `VICTORYX_PIX_MARKERS` is enabled
+/// Active when PIX capture is attached on host, `REVIVE_PIX_MARKERS` is enabled
 /// (`1` / `log` / `all`), or `diagnostics` trace logging is active. When off,
 /// this is a single relaxed atomic load in release builds (`tracing::enabled!`
 /// for `TRACE` runs only when compiled with the `diagnostics` feature).
@@ -173,7 +173,7 @@ pub(crate) fn forward_enabled() -> bool {
     (f & FLAG_DISABLED) == 0 && (f & FLAG_FORWARD) != 0
 }
 
-/// Logs a decoded marker when `VICTORYX_PIX_MARKERS=log` / `all` or `diagnostics` trace logging is on.
+/// Logs a decoded marker when `REVIVE_PIX_MARKERS=log` / `all` or `diagnostics` trace logging is on.
 #[inline]
 pub(crate) fn log_marker(source: &str, marker: &DecodedMarker) {
     let f = flags();
@@ -282,12 +282,12 @@ fn installed() -> Option<PathBuf> {
 
 /// Loads the capture libraries if the switch is on; says which, or why not.
 pub(crate) fn load() {
-    if !vx_core::switch::on("VICTORYX_PIX") {
+    if !vx_core::switch::on("REVIVE_PIX") {
         return;
     }
     let Some(folder) = installed() else {
         tracing::warn!(
-            "PIX (VICTORYX_PIX): no WinPixGpuCapturer.dll under %ProgramFiles%\\Microsoft PIX; not loaded"
+            "PIX (REVIVE_PIX): no WinPixGpuCapturer.dll under %ProgramFiles%\\Microsoft PIX; not loaded"
         );
         return;
     };
@@ -298,13 +298,13 @@ pub(crate) fn load() {
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
         if module.is_null() {
             let error = std::io::Error::last_os_error();
-            tracing::warn!(path = %path.display(), %error, "PIX (VICTORYX_PIX): a capture library did not load");
+            tracing::warn!(path = %path.display(), %error, "PIX (REVIVE_PIX): a capture library did not load");
         } else {
             if name == "WinPixGpuCapturer.dll" {
                 CAPTURING.store(true, Ordering::Relaxed);
             }
             mark_attached();
-            tracing::debug!(path = %path.display(), "PIX (VICTORYX_PIX): capture library loaded; PIX can attach to the process");
+            tracing::debug!(path = %path.display(), "PIX (REVIVE_PIX): capture library loaded; PIX can attach to the process");
         }
     }
 }

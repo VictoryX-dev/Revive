@@ -228,7 +228,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = if matches!(s.target, Target::OutputSize { .. }) {
-        ["VICTORYX_NATIVE_OUTPUT", "VICTORYX_NATIVE_SIZE", var]
+        ["REVIVE_NATIVE_OUTPUT", "REVIVE_NATIVE_SIZE", var]
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
     } else {
@@ -579,7 +579,7 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
-/// `VICTORYX_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// `REVIVE_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -1005,9 +1005,9 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
-                if o.def.env == Some("VICTORYX_FRAME_RATE") && o.env.is_some() && was != v {
+                if o.def.env == Some("REVIVE_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (VICTORYX_FRAME_RATE)"
+                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (REVIVE_FRAME_RATE)"
                     );
                 }
             }
@@ -1145,12 +1145,12 @@ fn thread() -> String {
 /// Why a change of the upscaler or its mode waits for the next start
 /// ([`upscaler_when`], `vx_gpu::dlss::defer_reset`).
 const UPSCALER_DEFERRED: &str =
-    "upscaler changes are deferred to the next start (VICTORYX_DEFER_UPSCALER_RESET)";
+    "upscaler changes are deferred to the next start (REVIVE_DEFER_UPSCALER_RESET)";
 
 /// When a menu change of the upscaler or its mode is taken: at the title's
 /// frame reset while DLSS, FSR or DittoSR answers and the reset is hooked
 /// (`live`), unless it is deferred (`defer`, a hang guard: by default on AMD hosts,
-/// `VICTORYX_DEFER_UPSCALER_RESET=auto`; `1` on all, `0` on none). The
+/// `REVIVE_DEFER_UPSCALER_RESET=auto`; `1` on all, `0` on none). The
 /// menu saves the change in all three cases and says when it is taken.
 /// Ported from skuza-oss/vodka (`LARP_DEFER_UPSCALER_RESET`) via
 /// VGLALALA/vodka-rdna (GPL-3.0-or-later).
@@ -1183,7 +1183,7 @@ mod tests {
         assert!(matches!(upscaler_when(false, true), When::Start(why) if why != UPSCALER_DEFERRED));
         // The menu says why in the language picked, as it says the others.
         let shown = file::when_localized(When::Start(UPSCALER_DEFERRED));
-        assert!(shown.contains("VICTORYX_DEFER_UPSCALER_RESET"), "{shown}");
+        assert!(shown.contains("REVIVE_DEFER_UPSCALER_RESET"), "{shown}");
     }
 
     #[test]
@@ -1278,7 +1278,7 @@ mod tests {
     /// `upscaler_mode` read from a variable of its own, so no other test
     /// or the user's environment can race it.
     fn scale_from_env(value: &str) -> Option<(String, f64)> {
-        const VAR: &str = "VICTORYX_TEST_663_UPSCALER_SCALE";
+        const VAR: &str = "REVIVE_TEST_663_UPSCALER_SCALE";
         let def = SETTINGS
             .iter()
             .find(|s| s.target == Target::UpscalerScale)

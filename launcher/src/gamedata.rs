@@ -1,4 +1,4 @@
-//! The runtime's data folder (`VICTORYX_DATA_DIR`) and earlier installs elsewhere on
+//! The runtime's data folder (`REVIVE_DATA_DIR`) and earlier installs elsewhere on
 //! the PC: where the game's saves, settings and the menu's start options are
 //! kept, and the earlier installs the user may already have.
 
@@ -464,7 +464,7 @@ pub(crate) fn copy_files(
     ))
 }
 
-/// The copy of an earlier install's cache into the runtime's (`VICTORYX_CACHE_DIR`).
+/// The copy of an earlier install's cache into the runtime's (`REVIVE_CACHE_DIR`).
 pub fn cache_import(install: &Path, cache: &Path) -> Result<Vec<CopyItem>, String> {
     let from = install.join("cache");
     if !from.is_dir() {

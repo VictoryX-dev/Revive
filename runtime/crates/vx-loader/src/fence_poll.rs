@@ -1,4 +1,4 @@
-//! The title's fence poll asleep on the fence (`VICTORYX_FENCE_POLL_SLEEP=1`,
+//! The title's fence poll asleep on the fence (`REVIVE_FENCE_POLL_SLEEP=1`,
 //! off by default; for A/B only).
 //!
 //! Where the title's render thread ends a frame it polls a fence's memory
@@ -148,9 +148,9 @@ pub unsafe fn install(base: usize, size: usize, wait: Wait) {
     });
     match placed {
         Ok(()) => tracing::info!(
-            "fence poll (VICTORYX_FENCE_POLL_SLEEP=1): the title's render thread sleeps on the fence instead of spinning Sleep(0)"
+            "fence poll (REVIVE_FENCE_POLL_SLEEP=1): the title's render thread sleeps on the fence instead of spinning Sleep(0)"
         ),
-        Err(e) => tracing::warn!("fence poll (VICTORYX_FENCE_POLL_SLEEP): not placed, the poll spins as before: {e}"),
+        Err(e) => tracing::warn!("fence poll (REVIVE_FENCE_POLL_SLEEP): not placed, the poll spins as before: {e}"),
     }
 }
 

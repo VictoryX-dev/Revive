@@ -1,5 +1,5 @@
 //! Where the title's frame stands in the layer, with the card's time
-//! summed (`VICTORYX_CARD_TIMES`; nothing otherwise): what the frame line
+//! summed (`REVIVE_CARD_TIMES`; nothing otherwise): what the frame line
 //! cannot say when no thread and not the card is at its limit.
 //!
 //! The title's frame is a chain of its own threads:
@@ -256,7 +256,7 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     counted(at, ms, began, Instant::now());
 }
 
-/// The title's fence poll slept on our fence (`VICTORYX_FENCE_POLL_SLEEP`,
+/// The title's fence poll slept on our fence (`REVIVE_FENCE_POLL_SLEEP`,
 /// [`crate::fence::wait_polled`]) from `began` to `returned`, in place of
 /// the `Sleep(0)` the poll makes from `at`: counted as one of that place's
 /// calls. Why: the time the render thread stands at the fence is that
@@ -322,7 +322,7 @@ fn sleeps(frames: f64) {
         })
         .collect();
     tracing::info!(
-        "the title's own Sleep calls (VICTORYX_CARD_TIMES), per frame over {frames:.0} frames, by the place in the title's image that called (the return address; the heaviest of {} places, {:.2} ms in all of them, threads added up): {}",
+        "the title's own Sleep calls (REVIVE_CARD_TIMES), per frame over {frames:.0} frames, by the place in the title's image that called (the return address; the heaviest of {} places, {:.2} ms in all of them, threads added up): {}",
         places.len(),
         ms(all),
         named.join("; "),
@@ -342,7 +342,7 @@ pub(crate) fn report(frames: f64) {
     let (draws, executes) = (by_ms(Then::Draw, 0), by_ms(Then::Execute, 1));
     if !draws.is_empty() {
         tracing::info!(
-            "the title's frame by the millisecond after its present (VICTORYX_CARD_TIMES), per frame over {frames:.0} frames, \
+            "the title's frame by the millisecond after its present (REVIVE_CARD_TIMES), per frame over {frames:.0} frames, \
              from the first millisecond on (the {SLICES}th has all that came later): draws and dispatches recorded: {draws}; \
              ExecuteCommandLists begun: {executes}",
         );
@@ -375,7 +375,7 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::info!(
-        "the title's frame in the layer (VICTORYX_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
+        "the title's frame in the layer (REVIVE_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
          frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms; from the title's signal \
          of a fence to the fence's value: {}",
         calls.join("; "),

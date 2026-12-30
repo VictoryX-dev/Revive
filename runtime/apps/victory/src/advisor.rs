@@ -5,11 +5,11 @@
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //!
-//! Set `VICTORYX_NO_ADVISOR=1` to silence.
+//! Set `REVIVE_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
 pub fn check(heap: Option<&crate::nvprofile::HeapRead>, own: Option<&str>) {
-    if std::env::var("VICTORYX_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    if std::env::var("REVIVE_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 

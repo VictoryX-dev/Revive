@@ -421,7 +421,7 @@ export function mount(el, api, opts = {}) {
         ${ui.btn('Copy', { kind: 'sm', act: 'extra-copy', disabled: !has, title: 'Copy every line' })}
         ${x.can_undo ? ui.btn('Undo clear', { kind: 'sm', act: 'extra-undo' }) : ui.btn('Clear', { kind: 'sm', act: 'extra-clear', disabled: !has, title: 'Remove every line (Undo brings them back)' })}</div>
       <div class="faint tl-small">Extra variables, one NAME=value per line, as if set before the game starts: they win over everything. Start a line with # to switch it off.</div>
-      <textarea class="field tl-extra" data-key="extra-text" rows="5" spellcheck="false" placeholder="VICTORYX_HDR=1&#10;# VICTORYX_LOG=debug      (switched off)">${esc(x.text)}</textarea>
+      <textarea class="field tl-extra" data-key="extra-text" rows="5" spellcheck="false" placeholder="REVIVE_HDR=1&#10;# REVIVE_LOG=debug      (switched off)">${esc(x.text)}</textarea>
       ${lines ? `<div class="tl-xlines">${lines}</div>` : ''}`;
   };
 
@@ -464,7 +464,7 @@ export function mount(el, api, opts = {}) {
       <div class="tl-adv" data-key="adv">
       ${foldCard('paths', 'Paths', a.paths_summary.text, a.paths_summary.kind, a.paths.map(pathRow).join(''))}
       ${foldCard('switches', 'Test switches', nExtra > 0 ? `${nExtra} on` : `${a.prefix}* variables of your own`, nExtra > 0 ? 'warn' : '', extraBody(a.extra))}
-      ${foldCard('diag', 'Diagnostics', `log ${a.log_level || 'default'}`, '', `<div class="tl-diag"><span class="mono muted">VICTORYX_LOG</span><input class="field mono" data-key="loglevel" data-name="log-level-text" value="${esc(a.log_level ?? '')}" placeholder="runtime default (info)" spellcheck="false"></div>`)}
+      ${foldCard('diag', 'Diagnostics', `log ${a.log_level || 'default'}`, '', `<div class="tl-diag"><span class="mono muted">REVIVE_LOG</span><input class="field mono" data-key="loglevel" data-name="log-level-text" value="${esc(a.log_level ?? '')}" placeholder="runtime default (info)" spellcheck="false"></div>`)}
       ${foldCard('vars', 'Variables and command', `${a.rows.length} set`, '', variablesBody(a))}</div>`;
   };
 

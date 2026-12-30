@@ -13,8 +13,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../launcher/src/mark.rs");
     println!("cargo:rerun-if-changed=../assets/raw/revive-logo-256.rgba");
-    println!("cargo:rerun-if-env-changed=VICTORYX_VERSION");
-    println!("cargo:rerun-if-env-changed=VICTORYX_COMMIT");
+    println!("cargo:rerun-if-env-changed=REVIVE_VERSION");
+    println!("cargo:rerun-if-env-changed=REVIVE_COMMIT");
     println!("cargo::rustc-check-cfg=cfg(revive_web)");
     println!("cargo:rustc-cfg=revive_web");
     std::fs::create_dir_all("icons").expect("icons folder");

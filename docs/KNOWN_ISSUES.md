@@ -18,7 +18,7 @@ Defects and tested dead ends from the pre-r4 legacy core remain in Git history b
 - **Severity:** Medium (one-time wait)
 - **Evidence class:** 🟢 Confirmed in gameplay
 
-The runtime warms every pipeline at the menu with input held (`VICTORYX_WARM_FROM_BLOBS=1`, always set by the launcher) so no shader compilation stalls happen in gameplay. From an empty cache this takes **about 6.4 minutes** on the 16-thread reference system (longer on fewer threads), with an on-screen counter. It repeats once after a GPU driver update or shader-translator change. Subsequent starts load the packed LZ4 blob cache in seconds. The launcher's *First Start* page explains the flow and provides *Rebuild pipelines* if a cache becomes suspect.
+The runtime warms every pipeline at the menu with input held (`REVIVE_WARM_FROM_BLOBS=1`, always set by the launcher) so no shader compilation stalls happen in gameplay. From an empty cache this takes **about 6.4 minutes** on the 16-thread reference system (longer on fewer threads), with an on-screen counter. It repeats once after a GPU driver update or shader-translator change. Subsequent starts load the packed LZ4 blob cache in seconds. The launcher's *First Start* page explains the flow and provides *Rebuild pipelines* if a cache becomes suspect.
 
 ---
 
@@ -45,7 +45,7 @@ Saves created on builds earlier than `2026.12.06-r4` are incompatible with the c
 - **Severity:** Low (expectation)
 - **Evidence class:** 🟢 Confirmed
 
-Frame generation presents generated and native frames evenly from a dedicated swap-chain queue (`VICTORYX_PRESENT_QUEUE`), making motion smooth, but it does not lower underlying input latency. Base benchmark numbers are measured without frame generation.
+Frame generation presents generated and native frames evenly from a dedicated swap-chain queue (`REVIVE_PRESENT_QUEUE`), making motion smooth, but it does not lower underlying input latency. Base benchmark numbers are measured without frame generation.
 
 ---
 

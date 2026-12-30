@@ -158,7 +158,7 @@ pub fn bytes_of(mb: u32) -> u32 {
     mb << 20
 }
 
-/// Capture the real executable before `VICTORYX_HOST_NAME` masks it for mods.
+/// Capture the real executable before `REVIVE_HOST_NAME` masks it for mods.
 #[cfg(test)]
 pub fn own_name() -> String {
     std::env::current_exe()

@@ -1244,7 +1244,7 @@ fn use_avx2() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx2")
-            && std::env::var_os("VICTORYX_INTEL_SIMD").is_none_or(|v| v != "0")
+            && std::env::var_os("REVIVE_INTEL_SIMD").is_none_or(|v| v != "0")
     })
 }
 

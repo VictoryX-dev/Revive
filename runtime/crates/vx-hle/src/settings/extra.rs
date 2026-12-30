@@ -41,33 +41,33 @@ pub(super) const STARTS: &[Start] = &[
         key: "vehicle_auto_center",
         store: Store::Controls,
         values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
-        first: Some("VICTORYX_VEHICLE_AUTO_CENTER"),
+        first: Some("REVIVE_VEHICLE_AUTO_CENTER"),
     },
     Start {
         key: "sensitivity",
         store: Store::Controls,
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
-        first: Some("VICTORYX_MOUSE_SENS"),
+        first: Some("REVIVE_MOUSE_SENS"),
     },
-    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("VICTORYX_MOUSE_INVERT_Y") },
-    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("VICTORYX_WHEEL_SCROLL_INVERT") },
+    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("REVIVE_MOUSE_INVERT_Y") },
+    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("REVIVE_WHEEL_SCROLL_INVERT") },
     Start {
         key: "controls",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
-        first: Some("VICTORYX_CONTROLS"),
+        first: Some("REVIVE_CONTROLS"),
     },
     Start {
         key: "prompts",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
-        first: Some("VICTORYX_PROMPTS"),
+        first: Some("REVIVE_PROMPTS"),
     },
     Start {
         key: "ds_triggers",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
-        first: Some("VICTORYX_DS_TRIGGERS"),
+        first: Some("REVIVE_DS_TRIGGERS"),
     },
     Start {
         key: "ds_trigger_strength",
@@ -78,7 +78,7 @@ pub(super) const STARTS: &[Start] = &[
             ("weak", "look.intensity.weak"),
             ("off", "menu.choice.off"),
         ],
-        first: Some("VICTORYX_DS_TRIGGER_STRENGTH"),
+        first: Some("REVIVE_DS_TRIGGER_STRENGTH"),
     },
     Start {
         key: "ds_lightbar",
@@ -92,13 +92,13 @@ pub(super) const STARTS: &[Start] = &[
             ("magenta", "look.lightbar.magenta"),
             ("white", "look.lightbar.white"),
         ],
-        first: Some("VICTORYX_DS_LIGHTBAR"),
+        first: Some("REVIVE_DS_LIGHTBAR"),
     },
     Start {
         key: "ds_haptics",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
-        first: Some("VICTORYX_DS_HAPTICS"),
+        first: Some("REVIVE_DS_HAPTICS"),
     },
     Start {
         key: "ds_speaker_volume",
@@ -122,14 +122,14 @@ pub(super) const STARTS: &[Start] = &[
             ("12", "+12 dB"),
             ("14", "+14 dB"),
         ],
-        first: Some("VICTORYX_HAPTICS_GAIN_DB"),
+        first: Some("REVIVE_HAPTICS_GAIN_DB"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("VICTORYX_MFG_UNLOCKER") },
+    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("REVIVE_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
         store: Store::Menu,
         values: &[("ngx", "look.fg_backend.own"), ("streamline", "Streamline")],
-        first: Some("VICTORYX_FG_BACKEND"),
+        first: Some("REVIVE_FG_BACKEND"),
     },
     Start {
         key: "mip_bias",
@@ -141,31 +141,31 @@ pub(super) const STARTS: &[Start] = &[
             ("-0.5", "-0.5"),
             ("-1.0", "-1.0"),
         ],
-        first: Some("VICTORYX_MIP_BIAS"),
+        first: Some("REVIVE_MIP_BIAS"),
     },
     Start {
         key: "fsr_version",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("4", "FSR 4"), ("3.1", "FSR 3.1"), ("2.3", "FSR 2.3")],
-        first: Some("VICTORYX_FSR_VERSION"),
+        first: Some("REVIVE_FSR_VERSION"),
     },
     Start {
         key: "xefg_queue",
         store: Store::Menu,
         values: &[("compute", "look.xefg_queue.compute"), ("graphics", "look.xefg_queue.graphics")],
-        first: Some("VICTORYX_XEFG_QUEUE"),
+        first: Some("REVIVE_XEFG_QUEUE"),
     },
     Start {
         key: "perf_overlay",
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("mini", "hud.preset.compact"), ("1", "menu.choice.on")],
-        first: Some("VICTORYX_PERF_OVERLAY"),
+        first: Some("REVIVE_PERF_OVERLAY"),
     },
-    Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("VICTORYX_NO_ADVISOR") },
+    Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("REVIVE_NO_ADVISOR") },
     // What shows now (F9 changes it too): not kept.
     Start { key: "panel_shown", store: Store::Menu, values: OFF_ON, first: None },
     // The performance HUD (`vx_gpu::overlay::hud`): applied at once, kept in the menu's file and
-    // given to the next start in `VICTORYX_HUD`. Each row's default is the HUD's
+    // given to the next start in `REVIVE_HUD`. Each row's default is the HUD's
     // (`hud::config::Config::default`), which need not be its first value; a value the launcher
     // set between these shows as the nearest.
     Start {
@@ -318,9 +318,9 @@ pub(super) const STARTS: &[Start] = &[
         key: "display_mode",
         store: Store::Menu,
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
-        first: Some("VICTORYX_DISPLAY_MODE"),
+        first: Some("REVIVE_DISPLAY_MODE"),
     },
-    Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("VICTORYX_STRETCH") },
+    Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("REVIVE_STRETCH") },
     Start {
         key: "stream_budget",
         store: Store::Menu,
@@ -357,7 +357,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 /// there (as `crate::modules::gameinput` looks), else one beside revive-runtime.exe.
 fn controls_path() -> PathBuf {
     let mut places = Vec::new();
-    if let Ok(p) = std::env::var("VICTORYX_CONTROLS_INI")
+    if let Ok(p) = std::env::var("REVIVE_CONTROLS_INI")
         && !p.trim().is_empty()
     {
         places.push(PathBuf::from(p.trim()));
@@ -886,7 +886,7 @@ mod tests {
     #[test]
     fn alt_enter_keeps_the_display_mode_for_the_next_start() {
         if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
-            return; // VICTORYX_DISPLAY_MODE set where the tests run: the option is fixed
+            return; // REVIVE_DISPLAY_MODE set where the tests run: the option is fixed
         }
         let dir = std::env::temp_dir().join(format!("vx-extra-alt-enter-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");

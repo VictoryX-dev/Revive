@@ -465,7 +465,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// [`Shader::committed_record`] as it was before `VICTORYX_RQ_GUARD` (`0`): every
+    /// [`Shader::committed_record`] as it was before `REVIVE_RQ_GUARD` (`0`): every
     /// getter read in each lane that traced, hit or not, and the misses' values chosen by
     /// the selects after it. The same layout of values; ends in the join (`self.cur`).
     fn committed_record_in_every_lane(&mut self, run: V, rq: V, needs_bary: bool, sample: bool) -> Vec<V> {
@@ -536,14 +536,14 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// Whether `VICTORYX_RQ_GUARD` leaves the committed hit's triangle and instance getters
+/// Whether `REVIVE_RQ_GUARD` leaves the committed hit's triangle and instance getters
 /// to the lanes whose query committed a triangle ([`Shader::committed_record`]): on unless
 /// set to `0` (also `off`, `false` or `no`), which reads them in every lane that traced, as
 /// before, for comparison. Part of the shader cache's key (`crate::SWITCHES`).
 pub(crate) fn rq_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var_os("VICTORYX_RQ_GUARD").is_some_and(|v| {
+        !std::env::var_os("REVIVE_RQ_GUARD").is_some_and(|v| {
             matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
         })
     })
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn the_guard_keys_the_shader_cache() {
-        assert!(crate::SWITCHES.contains(&"VICTORYX_RQ_GUARD"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_RQ_GUARD"));
     }
 
     #[test]

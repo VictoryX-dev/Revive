@@ -26,7 +26,7 @@ fn pause_at(step: Step) {
     });
 }
 
-// VICTORYX_DESCRIPTOR_PARK for this test thread only.
+// REVIVE_DESCRIPTOR_PARK for this test thread only.
 pub(super) fn park_on() -> bool {
     PARK.get()
 }

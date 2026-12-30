@@ -183,7 +183,7 @@ const tests = {
     ok(pcOpt.querySelector('[data-act="power-settings"]'), 'Tools This PC exposes Power settings button');
   },
 
-  async 'Tools > Advanced isolates default VICTORYX_CACHE_DIR to revive-cache while keeping shared VictoryX data saves'() {
+  async 'Tools > Advanced isolates default REVIVE_CACHE_DIR to revive-cache while keeping shared VictoryX data saves'() {
     const { api } = await import('../../frontend/js/main.js');
     api.go('tools', { tab: 'advanced', paths: true });
     const cacheRow = await until(() => $('[data-key="path-game_cache_dir"]'), 'Tools Advanced cache path row');
@@ -200,10 +200,10 @@ const tests = {
     expandBtn.click();
     const varsText = await until(() => {
       const t = $('[data-key="vg-paths"]')?.textContent || '';
-      return t.includes('VICTORYX_CACHE_DIR') ? t : null;
+      return t.includes('REVIVE_CACHE_DIR') ? t : null;
     }, 'paths variable group');
-    ok(varsText.includes('VictoryX\\game\\revive-cache'), 'VICTORYX_CACHE_DIR resolves to revive-cache');
-    ok(varsText.includes('VictoryX\\game\\data'), 'VICTORYX_DATA_DIR resolves to shared data folder');
+    ok(varsText.includes('VictoryX\\game\\revive-cache'), 'REVIVE_CACHE_DIR resolves to revive-cache');
+    ok(varsText.includes('VictoryX\\game\\data'), 'REVIVE_DATA_DIR resolves to shared data folder');
 
     const input = $('[data-key="path-game_cache_dir"] input');
     input.value = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache';

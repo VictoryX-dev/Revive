@@ -67,7 +67,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, 
 const FRAMES: u64 = 3;
 
 /// The same with [`two_phase`] on: one frame more, for a list held
-/// detached, or sent ahead (`VICTORYX_SUBMIT_AHEAD`), past its frame. About
+/// detached, or sent ahead (`REVIVE_SUBMIT_AHEAD`), past its frame. About
 /// 2,800 slots more wait, of a pool of 327,680.
 const FRAMES_TWO_PHASE: u64 = 4;
 
@@ -93,7 +93,7 @@ fn limit() -> usize {
     if two_phase() { LIMIT_TWO_PHASE } else { LIMIT }
 }
 
-/// `VICTORYX_SLOT_TWO_PHASE` (default on; `0` the stamp as before): a
+/// `REVIVE_SLOT_TWO_PHASE` (default on; `0` the stamp as before): a
 /// freed slot's stamp is the submission about to start, taken only by the
 /// submission ([`send`], just before it counts as started), after
 /// [`FRAMES_TWO_PHASE`] frames. Before, a free on a title thread ([`defer`])
@@ -106,11 +106,11 @@ fn two_phase() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let off = matches!(
-            vx_core::switch::word("VICTORYX_SLOT_TWO_PHASE", &["0", "1", "off", "on"]),
+            vx_core::switch::word("REVIVE_SLOT_TWO_PHASE", &["0", "1", "off", "on"]),
             Some("0" | "off")
         );
         if off {
-            tracing::info!("freed view slots: stamped by any free with the last submission started (VICTORYX_SLOT_TWO_PHASE=0)");
+            tracing::info!("freed view slots: stamped by any free with the last submission started (REVIVE_SLOT_TWO_PHASE=0)");
         }
         !off
     })
@@ -463,13 +463,13 @@ mod tests {
     use super::*;
 
     /// The stamp and drain of a free or a submission with
-    /// `VICTORYX_SLOT_TWO_PHASE=0`.
+    /// `REVIVE_SLOT_TWO_PHASE=0`.
     fn both(q: &mut Queue, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
         q.stamp(frame, FRAMES, started);
         q.take_ready(frame, finished, LIMIT)
     }
 
-    /// The valve: with `VICTORYX_SLOT_TWO_PHASE=0` the limit is the one of
+    /// The valve: with `REVIVE_SLOT_TWO_PHASE=0` the limit is the one of
     /// before, and on, it leaves well over half the pool for the slots the
     /// title holds live.
     #[test]

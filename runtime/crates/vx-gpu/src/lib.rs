@@ -33,7 +33,7 @@ mod cullfirst;
 mod texheap;
 mod twin_overwrite;
 mod barriers;
-/// Per-frame present times for the benchmark harness (`VICTORYX_BENCH`).
+/// Per-frame present times for the benchmark harness (`REVIVE_BENCH`).
 pub mod bench_frames;
 pub mod framerec;
 mod byteviews;
@@ -57,7 +57,7 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod bufobj;
-/// Host copies of title buffers made ahead of the draws that bind them (`VICTORYX_BUFFER_AHEAD`).
+/// Host copies of title buffers made ahead of the draws that bind them (`REVIVE_BUFFER_AHEAD`).
 mod bufahead;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -73,7 +73,7 @@ pub mod finer_textures;
 mod mip_bias;
 mod mochi;
 pub mod rr;
-/// `VICTORYX_NATIVE_DENOISER`: the experimental native denoiser bridge (off by default).
+/// `REVIVE_NATIVE_DENOISER`: the experimental native denoiser bridge (off by default).
 pub mod native_denoiser;
 pub mod xess;
 mod xefg;

@@ -21,8 +21,8 @@ fn main() {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
-    println!("cargo:rustc-env=VICTORYX_RUSTC_VERSION={rustc_ver}");
-    println!("cargo:rustc-env=VICTORYX_BUILD_CONFIG={}", build_config());
+    println!("cargo:rustc-env=REVIVE_RUSTC_VERSION={rustc_ver}");
+    println!("cargo:rustc-env=REVIVE_BUILD_CONFIG={}", build_config());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

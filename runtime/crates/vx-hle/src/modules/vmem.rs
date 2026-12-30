@@ -1,7 +1,7 @@
 //! Title `VirtualFree` hook (`api-ms-win-core-memory-*`, `kernel32.dll`,
 //! `kernelbase.dll`): refuses stale title releases that overlap live pages of
 //! the layer's global allocator (`crate::hostheap`), and forwards safe releases
-//! to `xmem` reservation tracking when `VICTORYX_TITLE_MEMORY=title` is active
+//! to `xmem` reservation tracking when `REVIVE_TITLE_MEMORY=title` is active
 //! (adapted from `skuza-oss/vodka` `#2116`, GPL-3.0-or-later).
 #![allow(non_snake_case)]
 

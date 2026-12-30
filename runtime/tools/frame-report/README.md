@@ -17,7 +17,7 @@ summary. The JSON gives FPS from frame-weighted milliseconds, the median of
 window P95 values and the largest reported interval. A full-run P95 cannot be
 reconstructed from window percentiles. Boundaries select whole reports.
 
-Optional GPU columns need VICTORYX_CARD_TIMES=1 and a matching frame count.
+Optional GPU columns need REVIVE_CARD_TIMES=1 and a matching frame count.
 The logger lists only the heaviest zones. A missing zone stays unknown and
 coverage counts reports containing each metric. Queue waits may overlap.
 
@@ -66,9 +66,9 @@ would overstate the stall. Blanks mean no such wait was logged.
 ## Check a controller walk
 
 Use the same copy of an on-foot save with open ground for each run. Keep the
-live save separate by pointing `VICTORYX_DATA_DIR` at a disposable copy. Set
-`VICTORYX_BENCH` to the absolute path of [walk.toml](walk.toml) and
-`VICTORYX_BENCH_CSV` to a new file such as `first.csv`. Save the matching
+live save separate by pointing `REVIVE_DATA_DIR` at a disposable copy. Set
+`REVIVE_BENCH` to the absolute path of [walk.toml](walk.toml) and
+`REVIVE_BENCH_CSV` to a new file such as `first.csv`. Save the matching
 runtime log as `first.log`. Repeat with a fresh pair of filenames.
 
     python -B walk.py first.log second.log > walks.csv

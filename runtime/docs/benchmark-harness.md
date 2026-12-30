@@ -1,15 +1,15 @@
-# Automated benchmark harness (`VICTORYX_BENCH`)
+# Automated benchmark harness (`REVIVE_BENCH`)
 
 Ported from ReVIve's harness (`victory_hle::bench`, itself ReVIctory's) so
 that ReVIve, ReVIve and ReVIctory can be measured on the same spots with the
-same config file. It is measurement only: with `VICTORYX_BENCH` and
-`VICTORYX_BENCH_COORDS` unset nothing of it runs, the title's code is not patched
+same config file. It is measurement only: with `REVIVE_BENCH` and
+`REVIVE_BENCH_COORDS` unset nothing of it runs, the title's code is not patched
 for it, a present costs one relaxed atomic load (`vx_gpu::bench_frames`) and
 an input poll one more (`vx_hle::bench::pad_state`).
 
 ## What a run does
 
-With `VICTORYX_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`):
+With `REVIVE_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`):
 
 1. Waits for the player to be in the world, pressing `A` through the menus
    with synthetic GameInput presses (no window focus needed), then waits
@@ -47,9 +47,9 @@ shared ones (scripts read fields by name): `hitches` counts frame times over
 longest of them (0 without any), and `n50` / `n100` count frame times over
 50 / 100 ms.
 
-The log goes to stderr (as every ReVIve log line; `VICTORYX_LOG` filters it).
+The log goes to stderr (as every ReVIve log line; `REVIVE_LOG` filters it).
 
-## Bookmarks (`VICTORYX_BENCH_COORDS=1`)
+## Bookmarks (`REVIVE_BENCH_COORDS=1`)
 
 Logs the player's position every 5 s (`BENCH_COORDS`) and appends a
 `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on **Ctrl+F11**
@@ -77,11 +77,11 @@ Logs the player's position every 5 s (`BENCH_COORDS`) and appends a
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `VICTORYX_BENCH` | `<path.toml>`, `builtin:smoke`, `builtin:cruise` | unset (off) | Runs the automated benchmark (and the bookmark watcher), then ends the process. |
-| `VICTORYX_BENCH_COORDS` | `1` | unset (off) | The coordinate log and the Ctrl+F11 bookmarks only. |
-| `VICTORYX_BENCH_CSV` | `<file.csv>` or folder | unset (off) | Records per-frame measurements and wait samples. Exclude [partial recordings](../../docs/BENCHMARKING.md#recognizing-incomplete-recordings) from scoring. |
-| `VICTORYX_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below tier 1.1, for measurements with and without it. |
+| `REVIVE_BENCH` | `<path.toml>`, `builtin:smoke`, `builtin:cruise` | unset (off) | Runs the automated benchmark (and the bookmark watcher), then ends the process. |
+| `REVIVE_BENCH_COORDS` | `1` | unset (off) | The coordinate log and the Ctrl+F11 bookmarks only. |
+| `REVIVE_BENCH_CSV` | `<file.csv>` or folder | unset (off) | Records per-frame measurements and wait samples. Exclude [partial recordings](../../docs/BENCHMARKING.md#recognizing-incomplete-recordings) from scoring. |
+| `REVIVE_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below tier 1.1, for measurements with and without it. |
 
 For comparable numbers run every fork with the same upscaler, frame
 generation and resolution settings and the least frame cap each allows
-(ReVIve: `VICTORYX_FRAME_RATE=1000`).
+(ReVIve: `REVIVE_FRAME_RATE=1000`).

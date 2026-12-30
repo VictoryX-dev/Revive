@@ -406,10 +406,10 @@ fn filter_ended_table_entries_in(
 fn sweep_stale_kept_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_SWEEP_STALE_KEPT").ok().is_some_and(|v| {
+        let on = !std::env::var("REVIVE_SWEEP_STALE_KEPT").ok().is_some_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
         });
-        tracing::debug!(on, "descriptors: incremental stale standing-slot VRAM sweep (VICTORYX_SWEEP_STALE_KEPT)");
+        tracing::debug!(on, "descriptors: incremental stale standing-slot VRAM sweep (REVIVE_SWEEP_STALE_KEPT)");
         on
     })
 }
@@ -417,7 +417,7 @@ fn sweep_stale_kept_enabled() -> bool {
 /// Incrementally sweeps one of the 64 `HostHeap::kept` stripes per presented
 /// frame across live shader-visible view heaps, nulling and retiring standing
 /// descriptor slots whose underlying `Resource` was already destroyed via
-/// [`forget`] (`VICTORYX_SWEEP_STALE_KEPT=0` disables).
+/// [`forget`] (`REVIVE_SWEEP_STALE_KEPT=0` disables).
 /// Adapted from `Androtim/MiniXS#695` (GPL-3.0-or-later).
 pub(crate) fn sweep_stale_kept_stripe() -> usize {
     if !sweep_stale_kept_enabled() {
@@ -1440,12 +1440,12 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 /// Kept for the run they took 16.7 GB after 70 minutes and the frame time
 /// doubled, which is the slowdown and the stuttering sound after long play.
 /// A descriptor names the view it was written with for a frame or a few, so
-/// the oldest of a million are long out of use. `VICTORYX_OWNERLESS_VIEWS=<n>`
+/// the oldest of a million are long out of use. `REVIVE_OWNERLESS_VIEWS=<n>`
 /// keeps `n` (0: all, as before).
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("VICTORYX_OWNERLESS_VIEWS")
+        std::env::var("REVIVE_OWNERLESS_VIEWS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1 << 20)
@@ -1913,7 +1913,7 @@ static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64:
 /// done in units of [`STRIPE_DONE`].
 ///
 /// Set by a reader that parks on the stripe ([`park`], only with
-/// `VICTORYX_DESCRIPTOR_PARK=1`): the last writer of the stripe clears it
+/// `REVIVE_DESCRIPTOR_PARK=1`): the last writer of the stripe clears it
 /// and wakes the parked readers. Never set otherwise.
 const STRIPE_PARKED: u64 = 1 << 16;
 /// The writes under way in a stripe's word.
@@ -2043,17 +2043,17 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 
 /// Whether a reader of a record that meets a write under way parks until
 /// the writer wakes it ([`park`]) instead of sleeping 1 ms after its spins
-/// (`VICTORYX_DESCRIPTOR_PARK`, default on; `=0` uses the 1 ms sleep). The
+/// (`REVIVE_DESCRIPTOR_PARK`, default on; `=0` uses the 1 ms sleep). The
 /// sleep holds a translator 1 ms even when the write ends a few microseconds later.
 #[cfg(not(test))]
 fn park_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_DESCRIPTOR_PARK");
+        let on = vx_core::switch::on_unless_off("REVIVE_DESCRIPTOR_PARK");
         if on {
             tracing::info!(
                 "descriptors: record readers park until the writer wakes them \
-                 (VICTORYX_DESCRIPTOR_PARK=1)"
+                 (REVIVE_DESCRIPTOR_PARK=1)"
             );
         }
         on

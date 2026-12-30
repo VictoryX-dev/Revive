@@ -32,7 +32,7 @@ mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
-/// A mesh program's own counts (`VICTORYX_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
+/// A mesh program's own counts (`REVIVE_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
 use super::meshexact::MeshExact;
@@ -78,22 +78,22 @@ thread_local! {
 }
 
 /// Master kill switch for promoted direct root-signature bindings
-/// (`VICTORYX_PROMOTE_BINDINGS`, default ON; `0`/`off`/`false` disables all
+/// (`REVIVE_PROMOTE_BINDINGS`, default ON; `0`/`off`/`false` disables all
 /// promoted CBVs, SRVs, table SRVs, samplers, table UAVs, and packed shifts).
 pub fn promote_bindings_enabled() -> bool {
     if PROMOTE_CBVS_DISABLED.with(|c| c.get()) {
         return false;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("VICTORYX_PROMOTE_BINDINGS"))
+    *ON.get_or_init(|| env_switch_on("REVIVE_PROMOTE_BINDINGS"))
 }
 
-/// `VICTORYX_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
+/// `REVIVE_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
 /// root parameters come out past its cap with promoted bindings is lowered
 /// again with a smaller promotion budget, then with none.
 pub fn root_budget_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("VICTORYX_ROOT_BUDGET_GUARD"))
+    *ON.get_or_init(|| env_switch_on("REVIVE_ROOT_BUDGET_GUARD"))
 }
 
 /// What a use in block `b` counts for: one, or with the blocks' loop
@@ -276,9 +276,9 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
-    /// Mesh (`VICTORYX_MESH_EXACT`): class for the translation tally (`exact` or fallback reason).
+    /// Mesh (`REVIVE_MESH_EXACT`): class for the translation tally (`exact` or fallback reason).
     pub mesh_class: Option<&'static str>,
-    /// Mesh (`VICTORYX_MESH_EXACT=verify`): structural shape compared against the exact form.
+    /// Mesh (`REVIVE_MESH_EXACT=verify`): structural shape compared against the exact form.
     pub mesh_shape: Option<super::meshexact::Shape>,
 }
 
@@ -1012,7 +1012,7 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
-    /// Mesh (`VICTORYX_MESH_EXACT`): mode for this lowering.
+    /// Mesh (`REVIVE_MESH_EXACT`): mode for this lowering.
     mesh_mode: MeshExact,
     linked_vertices: Vec<(u32, u8)>,
     /// Mesh: where the program's own counts are ([`super::meshexact::plan`]), while it holds.
@@ -1069,7 +1069,7 @@ struct Lower<'a> {
     split_join_needed: std::cell::Cell<bool>,
     /// Whether the program contains any `v_cmp_class_*` float-class check.
     has_class_check: bool,
-    /// `VICTORYX_F16_NATIVE`: narrowings emitted during this lowering attempt.
+    /// `REVIVE_F16_NATIVE`: narrowings emitted during this lowering attempt.
     f16_sites: super::f16native::Sites,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
@@ -1144,11 +1144,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
-    /// `VICTORYX_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
+    /// `REVIVE_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
-    /// `VICTORYX_LOOP_EXIT`: the thread's own variable (i32, 0 at the start) that says a folded
+    /// `REVIVE_LOOP_EXIT`: the thread's own variable (i32, 0 at the start) that says a folded
     /// loop stopped it at the iteration limit. From then on every folded loop leaves at its
     /// next latch, so the work after a limit stays bounded: a stuck inner loop no longer
     /// starts over, to its limit again, on each pass of the loop around it (limit x limit per
@@ -2956,7 +2956,7 @@ thread_local! {
     pub(crate) static TEST_MESH_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Explicit override from `VICTORYX_MESH_WAVE32` (`Some(true)` for `1`/`on`/`true`/`yes`,
+/// Explicit override from `REVIVE_MESH_WAVE32` (`Some(true)` for `1`/`on`/`true`/`yes`,
 /// `Some(false)` for `0`/`off`/`false`/`no`, `None` when unset).
 pub fn mesh_wave32_override() -> Option<bool> {
     #[cfg(test)]
@@ -2965,7 +2965,7 @@ pub fn mesh_wave32_override() -> Option<bool> {
     }
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var_os("VICTORYX_MESH_WAVE32")?;
+        let raw = std::env::var_os("REVIVE_MESH_WAVE32")?;
         match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "true" | "yes" => Some(true),
             "0" | "off" | "false" | "no" => Some(false),
@@ -2974,9 +2974,9 @@ pub fn mesh_wave32_override() -> Option<bool> {
     })
 }
 
-/// Whether `VICTORYX_MESH_WAVE32` is active on this host: on by default on native Windows
-/// AMD RDNA 4 (`host_amd_rdna4() && !on_wine()`), opt-out with `VICTORYX_MESH_WAVE32=0`,
-/// opt-in on Wine RDNA 4 with `VICTORYX_MESH_WAVE32=1`, always off on non-RDNA 4 cards.
+/// Whether `REVIVE_MESH_WAVE32` is active on this host: on by default on native Windows
+/// AMD RDNA 4 (`host_amd_rdna4() && !on_wine()`), opt-out with `REVIVE_MESH_WAVE32=0`,
+/// opt-in on Wine RDNA 4 with `REVIVE_MESH_WAVE32=1`, always off on non-RDNA 4 cards.
 /// Part of the shader cache and warm-manifest identity (`crate::SWITCHES`).
 pub fn mesh_wave32_asked() -> bool {
     mesh_wave32_resolved(mesh_wave32_override(), host_amd_rdna4(), super::on_wine())
@@ -3009,7 +3009,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Explicit override from `VICTORYX_CS_WAVE32` (`Some(true)` for `1`/`on`/`true`/`yes`,
+/// Explicit override from `REVIVE_CS_WAVE32` (`Some(true)` for `1`/`on`/`true`/`yes`,
 /// `Some(false)` for `0`/`off`/`false`/`no`, `None` when unset).
 /// Part of the shader cache's key (`crate::SWITCHES`).
 pub(crate) fn cs_wave32_override() -> Option<bool> {
@@ -3019,7 +3019,7 @@ pub(crate) fn cs_wave32_override() -> Option<bool> {
     }
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var_os("VICTORYX_CS_WAVE32")?;
+        let raw = std::env::var_os("REVIVE_CS_WAVE32")?;
         match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "true" | "yes" => Some(true),
             "0" | "off" | "false" | "no" => Some(false),
@@ -3040,8 +3040,8 @@ fn host_supports_wave64() -> bool {
 
 /// The wave size a compute program declares when nothing in it asks for one (no other lane
 /// read, no LDS shared inside one console wave, no lone first-lane read):
-/// - `VICTORYX_CS_WAVE32=0` (`Some(false)`): none (full rollback).
-/// - `VICTORYX_CS_WAVE32=1` (`Some(true)`): `32` on AMD for all `lds_dwords == 0 || !console_wave64`.
+/// - `REVIVE_CS_WAVE32=0` (`Some(false)`): none (full rollback).
+/// - `REVIVE_CS_WAVE32=1` (`Some(true)`): `32` on AMD for all `lds_dwords == 0 || !console_wave64`.
 /// - Unset (`None`): on native Windows AMD (`amd && !wine`), declares `32` only when
 ///   `group_threads <= 32 && (lds_dwords == 0 || !console_wave64)` (avoiding 32 wasted dead lanes
 ///   in a 64-lane wave on a `<= 32`-thread single-wave workgroup while leaving `>= 64`-thread
@@ -3070,14 +3070,14 @@ fn undeclared_cs_wave(
 
 /// Whether the AMD repeated-test fold (`bitcode::opt` `Module::thread`, an
 /// RDNA 3/3.5 driver miscompile workaround) is enabled: on by default on AMD
-/// GPUs, off on NVIDIA; `VICTORYX_REPEATED_TESTS=0|1` overrides.
+/// GPUs, off on NVIDIA; `REVIVE_REPEATED_TESTS=0|1` overrides.
 /// Ported from MrEikka/jaxe (`735b23a2`, GPL-3.0-or-later).
 pub fn repeated_tests_enabled() -> bool {
     #[cfg(test)]
     if let Some(amd) = TEST_HOST_AMD.get() {
         return amd;
     }
-    match std::env::var("VICTORYX_REPEATED_TESTS").ok().as_deref().map(str::trim) {
+    match std::env::var("REVIVE_REPEATED_TESTS").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => host_is_amd(),
@@ -3091,7 +3091,7 @@ thread_local! {
 }
 
 /// Whether scalars written inside a compute region skipped by `s_cbranch_execz`
-/// are broadcast wave-wide at forward joins (`VICTORYX_SKIPPED_SCALARS=0` turns
+/// are broadcast wave-wide at forward joins (`REVIVE_SKIPPED_SCALARS=0` turns
 /// it off). Matches the console's wave-wide scalar execution when any lane runs
 /// the skipped region.
 /// Ported from `iamsandakelum/ravana` (`4806dcc4`, GPL-3.0-or-later).
@@ -3102,7 +3102,7 @@ pub fn skipped_scalars_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_SKIPPED_SCALARS")
+        std::env::var("REVIVE_SKIPPED_SCALARS")
             .ok()
             .as_deref()
             .map(str::trim)
@@ -3113,10 +3113,10 @@ pub fn skipped_scalars_enabled() -> bool {
 /// Whether the host is an AMD GPU running natively on Windows (not under Wine/vkd3d-proton),
 /// enabling AMD Windows-driver-specific bitcode simplifications (skipping multi-latch
 /// unification and folding `isHelperLane` to `false` in pixel shaders with no quad ops).
-/// Off on NVIDIA and under Wine; `VICTORYX_NATIVE_AMD=0|1` overrides.
+/// Off on NVIDIA and under Wine; `REVIVE_NATIVE_AMD=0|1` overrides.
 /// Ported from `Edynu/larp-amd-rdna` (`171fe5e0`).
 pub fn host_native_amd() -> bool {
-    match std::env::var("VICTORYX_NATIVE_AMD").ok().as_deref().map(str::trim) {
+    match std::env::var("REVIVE_NATIVE_AMD").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => host_is_amd() && !super::on_wine(),
@@ -3128,7 +3128,7 @@ pub fn host_native_amd() -> bool {
 /// may round the product or not, program by program: a character's depth pass and colour pass then
 /// give positions that differ in the last bit, and the colour pass (depth test EQUAL) leaves black
 /// spots. `v_fma_f32` and `v_fmac_f32`, which the console fuses, are `FMad` either way. On by
-/// default on NVIDIA, off elsewhere; `VICTORYX_SPLIT_MAD=0|1` overrides. Adapted from
+/// default on NVIDIA, off elsewhere; `REVIVE_SPLIT_MAD=0|1` overrides. Adapted from
 /// `skuza-oss/vodka` (GPL-3.0-or-later).
 pub fn split_mad() -> bool {
     #[cfg(test)]
@@ -3136,11 +3136,11 @@ pub fn split_mad() -> bool {
         return on;
     }
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| parse_split_mad(std::env::var("VICTORYX_SPLIT_MAD").ok().as_deref()));
+    let asked = *ASKED.get_or_init(|| parse_split_mad(std::env::var("REVIVE_SPLIT_MAD").ok().as_deref()));
     asked.unwrap_or_else(host_nvidia)
 }
 
-/// `VICTORYX_SPLIT_MAD`'s value (`None`: by the host).
+/// `REVIVE_SPLIT_MAD`'s value (`None`: by the host).
 pub(crate) fn parse_split_mad(value: Option<&str>) -> Option<bool> {
     match value.map(str::trim) {
         Some("1") => Some(true),
@@ -3157,19 +3157,19 @@ thread_local! {
 
 /// Whether RNE (`rtz == false`) f32-to-f16 narrowing uses the exact carry-free f32 rounding
 /// form ([`Lower::f16_bits_carry_free_rne`], ~10 instructions) instead of the ~45-instruction
-/// bitwise conversion. On by default on AMD GPUs, off on NVIDIA; `VICTORYX_F16_CARRY_FREE=0|1`
+/// bitwise conversion. On by default on AMD GPUs, off on NVIDIA; `REVIVE_F16_CARRY_FREE=0|1`
 /// overrides. Ported from `Edynu/larp-amd-rdna` (`1846f162`).
 pub fn f16_carry_free() -> bool {
-    match std::env::var("VICTORYX_F16_CARRY_FREE").ok().as_deref().map(str::trim) {
+    match std::env::var("REVIVE_F16_CARRY_FREE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => host_is_amd(),
     }
 }
 
-/// `VICTORYX_LIMIT_EXIT`: `0` none, `2` pixel loops too, else (unset, `1`) compute loops.
+/// `REVIVE_LIMIT_EXIT`: `0` none, `2` pixel loops too, else (unset, `1`) compute loops.
 fn limit_exit_level() -> u8 {
-    match std::env::var("VICTORYX_LIMIT_EXIT").ok().as_deref().map(str::trim) {
+    match std::env::var("REVIVE_LIMIT_EXIT").ok().as_deref().map(str::trim) {
         Some("0") => 0,
         Some("2") => 2,
         _ => 1,
@@ -3178,7 +3178,7 @@ fn limit_exit_level() -> u8 {
 
 /// Whether a compute loop that still branches to the iteration-limit abort block leaves through
 /// one of its own exits instead of ending the lane ([`super::bitcode::Module::limit_exits`]):
-/// on unless `VICTORYX_LIMIT_EXIT=0`, and never with the loop report ([`super::loop_report`]).
+/// on unless `REVIVE_LIMIT_EXIT=0`, and never with the loop report ([`super::loop_report`]).
 /// Complements [`super::loop_exit`] by handling multi-exit, join-latch, and nested loops with
 /// a per-lane stopped flag so inner limits do not multiply across outer loops.
 /// Ported from `Edynu/larp-amd-rdna` (`5ab0e8cb`, `3651f5de`, `fc2c608e`, `2f22949a`).
@@ -3187,7 +3187,7 @@ pub fn limit_exit() -> bool {
 }
 
 /// Whether pixel loops also leave through their own exits at the iteration limit
-/// (`VICTORYX_LIMIT_EXIT=2`).
+/// (`REVIVE_LIMIT_EXIT=2`).
 pub fn limit_exit_pixel() -> bool {
     !super::loop_report() && limit_exit_level() >= 2
 }
@@ -3200,14 +3200,14 @@ pub(super) fn norm_scales(w: u32) -> (f32, f32) {
     (high as f32, (high / f64::from(n - 1)) as f32)
 }
 
-/// `VICTORYX_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
+/// `REVIVE_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
 /// read once; the host is asked at each call (it is told when the device
 /// is made).
 pub fn coherent_views_enabled() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORYX_COHERENT_VIEWS").as_deref().map(str::trim) {
+    let asked = *ASKED.get_or_init(|| match std::env::var("REVIVE_COHERENT_VIEWS").as_deref().map(str::trim) {
         Ok("0") => Some(false),
         Ok("1") => Some(true),
         _ => None,
@@ -3218,9 +3218,9 @@ pub fn coherent_views_enabled() -> bool {
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
-/// on NVIDIA, and overrideable via `VICTORYX_BVH_FENCES=0|1`.
+/// on NVIDIA, and overrideable via `REVIVE_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
-    match std::env::var("VICTORYX_BVH_FENCES").ok().as_deref().map(str::trim) {
+    match std::env::var("REVIVE_BVH_FENCES").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
@@ -3231,7 +3231,7 @@ pub fn bvh_fences_enabled() -> bool {
 /// scalarize non-constant indices with `dx.op.waveReadLaneFirst.i32` before
 /// the view/sampler heap clamp: on by default on Windows AMD GPUs
 /// (`HOST_IS_AMD && !on_wine()`), off on NVIDIA and under Wine (vkd3d-proton),
-/// and overrideable via `VICTORYX_HEAP_FIRST_LANE=0|1`.
+/// and overrideable via `REVIVE_HEAP_FIRST_LANE=0|1`.
 ///
 /// Table-backed descriptors come from `dx.op.rawBufferLoad.f32` (a VGPR).
 /// On Windows `amdxc64.dll` (RDNA 2, RDNA 3, and RDNA 4 — #151, #636),
@@ -3244,7 +3244,7 @@ pub fn heap_first_lane_enabled() -> bool {
     heap_first_lane_for(
         host_is_amd(),
         super::on_wine(),
-        std::env::var("VICTORYX_HEAP_FIRST_LANE").ok().as_deref(),
+        std::env::var("REVIVE_HEAP_FIRST_LANE").ok().as_deref(),
     )
 }
 
@@ -3326,7 +3326,7 @@ pub fn set_host_max_wave(lanes: u32) {
 /// The switch that says whether point samples are read as texel loads whatever the host
 /// (`0` or `1`; see [`set_host_point_loads`]), read where the host is made and by `translate`.
 /// Ported from `larpcity/larp#6391` (GPL-3.0-or-later).
-pub const POINT_LOADS_SWITCH: &str = "VICTORYX_SHADER_POINT_LOADS";
+pub const POINT_LOADS_SWITCH: &str = "REVIVE_SHADER_POINT_LOADS";
 
 /// The words [`POINT_LOADS_SWITCH`] takes (`vx_core::switch::word`): `0` and `1`.
 pub const POINT_LOADS_WORDS: &[&str] = &["0", "1"];
@@ -3410,7 +3410,7 @@ fn point_load_sampler(words: &[u32]) -> bool {
     s.filter == 0 && s.address[..2] == [3, 3] && s.mip_lod_bias == 0.0 && s.min_lod == 0.0
 }
 
-/// Parses `VICTORYX_HOST_NATIVE_F16` (`larpcity/larp` PR #3656, GPL-3.0-or-later):
+/// Parses `REVIVE_HOST_NATIVE_F16` (`larpcity/larp` PR #3656, GPL-3.0-or-later):
 /// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
 /// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
 /// - unset or any other value -> `None` (automatic)
@@ -3433,9 +3433,9 @@ pub fn parse_host_native_f16_env(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Reads the `VICTORYX_HOST_NATIVE_F16` environment override, if set.
+/// Reads the `REVIVE_HOST_NATIVE_F16` environment override, if set.
 pub fn host_native_f16_override() -> Option<bool> {
-    parse_host_native_f16_env(std::env::var("VICTORYX_HOST_NATIVE_F16").ok().as_deref())
+    parse_host_native_f16_env(std::env::var("REVIVE_HOST_NATIVE_F16").ok().as_deref())
 }
 
 /// Whether `device` is an NVIDIA Turing GPU PCI device ID (`TU102`/`TU104`
@@ -3500,7 +3500,7 @@ pub fn resolve_host_native_f16(
     resolve_host_native_f16_for(hw_supported, is_nvidia, false, is_software, env_override)
 }
 
-/// Parses `VICTORYX_AMD_FAST_FP`:
+/// Parses `REVIVE_AMD_FAST_FP`:
 /// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
 /// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
 /// - unset or any other value -> `None` (automatic)
@@ -3508,9 +3508,9 @@ pub fn parse_amd_fast_fp_env(raw: Option<&str>) -> Option<bool> {
     parse_host_native_f16_env(raw)
 }
 
-/// Reads the `VICTORYX_AMD_FAST_FP` environment override, if set.
+/// Reads the `REVIVE_AMD_FAST_FP` environment override, if set.
 pub fn amd_fast_fp_override() -> Option<bool> {
-    parse_amd_fast_fp_env(std::env::var("VICTORYX_AMD_FAST_FP").ok().as_deref())
+    parse_amd_fast_fp_env(std::env::var("REVIVE_AMD_FAST_FP").ok().as_deref())
 }
 
 /// Resolves whether selective RDNA 4 fast-FP (LLVM `fast` flags + non-strict
@@ -3539,7 +3539,7 @@ pub fn resolve_amd_fast_fp(
 }
 
 /// Whether selective RDNA 4 fast-FP is enabled for shader lowering/optimisation
-/// (`VICTORYX_AMD_FAST_FP=0|1`, off unless asked for).
+/// (`REVIVE_AMD_FAST_FP=0|1`, off unless asked for).
 /// Ported from `VGLALALA/vodka-rdna` (`c9d5ed1f`, GPL-3.0-or-later).
 pub fn host_amd_fast_fp() -> bool {
     #[cfg(test)]
@@ -3716,7 +3716,7 @@ thread_local! {
     pub(super) static TEST_QUAD_DERIVS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORYX_QUAD_DERIVS=1`: a pixel program's difference of two quad reads that is the fine
+/// `REVIVE_QUAD_DERIVS=1`: a pixel program's difference of two quad reads that is the fine
 /// derivative of the value read in every lane is lowered as that derivative
 /// ([`Lower::fine_derivative`]), one DXIL operation where the quad reads take a select chain each.
 /// Off by default: the GPU bit comparison (`quad_derivs_tests`) does not pass. Every finite
@@ -3730,7 +3730,7 @@ pub(super) fn quad_derivs() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_QUAD_DERIVS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("REVIVE_QUAD_DERIVS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The DXIL derivative that `minuend - subtrahend`, two quad reads of one value by these
@@ -4368,7 +4368,7 @@ impl<'a> Lower<'a> {
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
                     Ok(plan) => {
                         // Mesh shaders do not declare `WaveSize(64)` (`s.wave_size` is None, or
-                        // 32 by `VICTORYX_MESH_WAVE32`), so the counts are broadcast for host
+                        // 32 by `REVIVE_MESH_WAVE32`), so the counts are broadcast for host
                         // waves of 32.
                         let host_wave = if !host_uses_wave32() && s.wave_size == Some(64) {
                             64
@@ -5257,7 +5257,7 @@ impl<'a> Lower<'a> {
         }
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
         // that count to a literal (`super::counted`): they end by what
-        // the code states; with `VICTORYX_BOUNDED_LOOPS`, those that walk
+        // the code states; with `REVIVE_BOUNDED_LOOPS`, those that walk
         // the bits of a scalar mask too.
         let mut counted = None;
         for &b in &order {
@@ -6913,7 +6913,7 @@ impl<'a> Lower<'a> {
         super::shader_opt() & super::bitcode::opt::FAST_FP != 0
     }
 
-    /// Whether the float rewrites of `VICTORYX_EXACT_OPT` apply: the switch,
+    /// Whether the float rewrites of `REVIVE_EXACT_OPT` apply: the switch,
     /// and never with fast-FP. A rewrite there changes what the f32 facts can
     /// prove downstream (`Module::exact_facts` says why that matters only with
     /// fast-FP), so fast-FP translations stay exactly as they were.
@@ -6932,7 +6932,7 @@ impl<'a> Lower<'a> {
         // On any host, if either operand is a non-zero float constant the two
         // operands cannot both be ±0.0, so the signed-zero fixup is a no-op.
         //
-        // With `VICTORYX_EXACT_OPT` the constant may also be an `i32` literal
+        // With `REVIVE_EXACT_OPT` the constant may also be an `i32` literal
         // bitcast to float, the form every console literal takes here, or a
         // select or phi of such literals (`f32_choices`). Exact: the fixup's
         // select is taken only where the two operands' bits, ORed, have no
@@ -7205,7 +7205,7 @@ impl<'a> Lower<'a> {
         r
     }
 
-    /// Exact short f32-to-f16 narrowing (`VICTORYX_F16_NATIVE=1`, default):
+    /// Exact short f32-to-f16 narrowing (`REVIVE_F16_NATIVE=1`, default):
     /// 19 ops when `exact` (operand is already a half/inf/NaN), 22-24 ops
     /// otherwise. Ported from `skuza-oss/vodka` (GPL-3.0-or-later).
     fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
@@ -7267,7 +7267,7 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
-    /// Reference 43-op bitwise f32-to-f16 emulation (`VICTORYX_F16_NATIVE=0` or `report`).
+    /// Reference 43-op bitwise f32-to-f16 emulation (`REVIVE_F16_NATIVE=0` or `report`).
     fn f16_emulated(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
@@ -7441,7 +7441,7 @@ impl<'a> Lower<'a> {
     /// can make one `v_med3`. `med3`'s own constant test sees only float
     /// constants, which the lowering never makes, so it never fired.
     ///
-    /// Exact (`VICTORYX_EXACT_OPT`), bit for bit with the general form for
+    /// Exact (`REVIVE_EXACT_OPT`), bit for bit with the general form for
     /// every `x` and every choice of the bounds in a lane:
     /// - `x` a NaN of any payload: the general form takes `least`, the FMin of
     ///   the three, which skips the NaN: `lo`. `FMax(lo, NaN)` is `lo`, and
@@ -8720,7 +8720,7 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
-        // `VICTORYX_MESH_EXACT=1` with a plan: the call and the culls go at the
+        // `REVIVE_MESH_EXACT=1` with a plan: the call and the culls go at the
         // plan's block exit, with the program's own counts (`mesh_counts_at`).
         if self.mesh_exact_live() {
             return Ok(());
@@ -8879,7 +8879,7 @@ impl<'a> Lower<'a> {
     /// where every lane of the wave runs, the reads too ([`Self::quad_read`]), as a derivative
     /// is defined there alone; with no guard (the result written in every lane) and no operand
     /// modifiers. Clamp and output modifiers apply to the result as before.
-    /// `VICTORYX_QUAD_DERIVS`, off by default
+    /// `REVIVE_QUAD_DERIVS`, off by default
     /// ([`quad_derivs`]).
     ///
     /// Ported from skuza-oss/vodka 250f2de (`fold_quad_derivatives`, GPL-3.0-or-later), there
@@ -12695,7 +12695,7 @@ impl<'a> Lower<'a> {
             return None;
         };
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| env_switch_on("VICTORYX_JOINED_TABLES")) {
+        if !*ENABLED.get_or_init(|| env_switch_on("REVIVE_JOINED_TABLES")) {
             return None;
         }
         let place = |arm: &Source| {
@@ -12929,7 +12929,7 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// The unified resource-binding plan (`VICTORYX_UNIFIED_ABI_PLANNER`,
+    /// The unified resource-binding plan (`REVIVE_UNIFIED_ABI_PLANNER`,
     /// [`super::abi`]): root CBVs, root SRVs, table SRVs (with bundle), table
     /// UAVs and sampler tables chosen together under one root-signature budget.
     fn plan_unified(&mut self) {
@@ -12967,7 +12967,7 @@ impl<'a> Lower<'a> {
             for (place, (uses, max_bytes)) in self.const_srv_candidates(taken.clone(), depth) {
                 static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
                 let threshold = *LIMIT.get_or_init(|| {
-                    std::env::var("VICTORYX_BOUNDED_ROOT_BYTES")
+                    std::env::var("REVIVE_BOUNDED_ROOT_BYTES")
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0)
@@ -13066,7 +13066,7 @@ impl<'a> Lower<'a> {
             });
         }
         static WEIGHTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *WEIGHTS.get_or_init(|| env_switch_on("VICTORYX_STAGE_WEIGHTS")) {
+        if *WEIGHTS.get_or_init(|| env_switch_on("REVIVE_STAGE_WEIGHTS")) {
             for candidate in &mut candidates {
                 candidate.weight = candidate
                     .weight
@@ -13293,7 +13293,7 @@ impl<'a> Lower<'a> {
         }
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| {
-            let Ok(raw) = std::env::var("VICTORYX_PROMOTE_TABLE_SRVS") else {
+            let Ok(raw) = std::env::var("REVIVE_PROMOTE_TABLE_SRVS") else {
                 return Mode::All;
             };
             let s = raw.trim();
@@ -13600,7 +13600,7 @@ impl<'a> Lower<'a> {
         }
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| {
-            let Ok(raw) = std::env::var("VICTORYX_PROMOTE_SRVS") else {
+            let Ok(raw) = std::env::var("REVIVE_PROMOTE_SRVS") else {
                 return Mode::All;
             };
             let s = raw.trim();
@@ -13777,7 +13777,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| env_switch_on("VICTORYX_PACKED_SHIFTS"))
+        *ENABLED.get_or_init(|| env_switch_on("REVIVE_PACKED_SHIFTS"))
     }
 
     fn plan_promoted_cbvs(&self) -> BTreeMap<(u8, u32), u8> {
@@ -13844,7 +13844,7 @@ impl<'a> Lower<'a> {
         }
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| {
-            let Ok(raw) = std::env::var("VICTORYX_PROMOTE_CBVS") else {
+            let Ok(raw) = std::env::var("REVIVE_PROMOTE_CBVS") else {
                 return Mode::All;
             };
             let s = raw.trim();
@@ -16987,7 +16987,7 @@ impl<'a> Lower<'a> {
                     if super::interphigh::interp_high_half() == super::interphigh::InterpHigh::Live
                         && let Fields::Valu(v) = &inst.fields
                     {
-                        // `VICTORYX_INTERP_HIGH_HALF=1`: omod, then clamp, before the one rounding to
+                        // `REVIVE_INTERP_HIGH_HALF=1`: omod, then clamp, before the one rounding to
                         // 16 bits; op_sel[3] picks the destination half, the other kept.
                         let (omod, clamp) = (v.omod, v.clamp);
                         if omod != 0 {
@@ -19007,7 +19007,7 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
-            // `VICTORYX_MESH_EXACT=1`: a lane at or past the program's own count writes nothing
+            // `REVIVE_MESH_EXACT=1`: a lane at or past the program's own count writes nothing
             // (a write past the count is undefined on the host).
             let mesh_guard = match self.mesh_counts_set {
                 Some((v, p)) if self.mesh_mode == MeshExact::Live => {
@@ -19115,7 +19115,7 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
-        // `VICTORYX_MESH_EXACT=1`: a lane at or past the program's own primitive count writes none.
+        // `REVIVE_MESH_EXACT=1`: a lane at or past the program's own primitive count writes none.
         let guard = match self.mesh_counts_set {
             Some((_, p)) if self.mesh_mode == MeshExact::Live => {
                 let inside = self.s.m.cmp(self.cur, pred::IULT, flat, p);
@@ -19149,7 +19149,7 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        // `VICTORYX_MESH_EXACT`: a primitive naming a vertex at or past the program's own vertex
+        // `REVIVE_MESH_EXACT`: a primitive naming a vertex at or past the program's own vertex
         // count is culled.
         let culled = self.mesh_check_primitive(culled, indices);
         let c = self.cur;
@@ -19197,7 +19197,7 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
-                // (`VICTORYX_LOOP_EXIT`: counted and limited by the branch that led here)
+                // (`REVIVE_LOOP_EXIT`: counted and limited by the branch that led here)
                 let next = self.latch_next[&b];
                 let c = self.cur;
                 self.counters.get_mut(&t).expect("header").1.push((next, c));
@@ -19303,7 +19303,7 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                // (`VICTORYX_LOOP_EXIT`: a latch of its own behind this branch is counted here,
+                // (`REVIVE_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
                 let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
                     // (`cond` stays in the loop)
@@ -19402,7 +19402,7 @@ impl<'a> Lower<'a> {
         over
     }
 
-    /// `VICTORYX_LOOP_EXIT` ([`super::loop_exit`]): the loop header `latch` jumps back to, when IR
+    /// `REVIVE_LOOP_EXIT` ([`super::loop_exit`]): the loop header `latch` jumps back to, when IR
     /// block `latch` is a latch whose only predecessor is `from` (branching to it or to
     /// `other`) and `other` lies outside the loop. `from` then counts the iteration and leaves
     /// through `other` at the limit, as a branch straight back to a header does: the loop keeps
@@ -19452,7 +19452,7 @@ impl<'a> Lower<'a> {
         (!inside.contains(&other)).then_some(h)
     }
 
-    /// `VICTORYX_LOOP_EXIT`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
+    /// `REVIVE_LOOP_EXIT`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
     /// current block: at its own limit (`over`), or because the lane already met a limit in
     /// some loop ([`Self::stuck`]).
     fn halt_folded(&mut self, over: V) -> V {
@@ -19463,7 +19463,7 @@ impl<'a> Lower<'a> {
         self.s.m.bin(self.cur, Bin::Or, over, was)
     }
 
-    /// `VICTORYX_LOOP_EXIT`: the lanes where `stopped` holds have been stopped by a limit
+    /// `REVIVE_LOOP_EXIT`: the lanes where `stopped` holds have been stopped by a limit
     /// ([`Self::stuck`]).
     fn mark_stuck(&mut self, stopped: V) {
         let flag = self.stuck_flag();
@@ -19575,7 +19575,7 @@ impl<'a> Lower<'a> {
     /// edge, and a contradiction (a lane that skipped an arm is not one that ran it) leaves
     /// the edge dead. A back edge forgets the branches (the loop redefines their
     /// conditions); so does a loop's exit, taken at the iteration limit too (also a forward
-    /// branch into a latch of its own that `VICTORYX_LOOP_EXIT` counts, [`Self::folded_latch`]:
+    /// branch into a latch of its own that `REVIVE_LOOP_EXIT` counts, [`Self::folded_latch`]:
     /// its other side, the loop's exit, takes the lanes the limit stops). A branch the
     /// whole wave takes together (`wide`), and the way out a wave with no lane left takes
     /// behind a branch a stripped form left out ([`Self::exit`]), say nothing of the lane's
@@ -19625,7 +19625,7 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
-                    // (`VICTORYX_LOOP_EXIT`: a branch that counts its loop's latch also leaves
+                    // (`REVIVE_LOOP_EXIT`: a branch that counts its loop's latch also leaves
                     // the loop at the limit, whatever its condition says)
                     && !self.latch_next.contains_key(&taken)
                     && !self.latch_next.contains_key(&not_taken)
@@ -20878,7 +20878,7 @@ pub(super) mod int_image_load_tests {
         assert_eq!(size(None, true, false, 32, 64, true), None, "[32,1,1] wave64 with LDS stays off");
         assert_eq!(size(None, true, true, 32, 0, false), None, "auto stays off under Wine");
 
-        // `VICTORYX_CS_WAVE32=0` (`Some(false)`): full rollback across all auto cases.
+        // `REVIVE_CS_WAVE32=0` (`Some(false)`): full rollback across all auto cases.
         assert_eq!(size(Some(false), true, false, 32, 0, false), None, "=0 disables [32,1,1] auto");
         assert_eq!(size(Some(false), true, false, 64, 0, true), None, "=0 stays off on 64-thread");
 
@@ -20890,7 +20890,7 @@ pub(super) mod int_image_load_tests {
                 "expected NoHoistWide for {h:016x}"
             );
         }
-        assert!(crate::SWITCHES.contains(&"VICTORYX_CS_WAVE32"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_CS_WAVE32"));
     }
 
     #[test]
@@ -20964,7 +20964,7 @@ pub(super) mod int_image_load_tests {
                 u32::from_le_bytes(psv[24..28].try_into().unwrap()),
             )
         };
-        assert_eq!(range([64, 1, 1], true, 10, false, Some(true)), (32, 32), "VICTORYX_CS_WAVE32=1");
+        assert_eq!(range([64, 1, 1], true, 10, false, Some(true)), (32, 32), "REVIVE_CS_WAVE32=1");
         assert_ne!(range([64, 1, 1], true, 10, false, None), (32, 32), "64-thread undeclared");
         assert_ne!(range([64, 1, 1], false, 96, true, None), (32, 32), "64-thread RDNA4 left to driver");
         if !super::super::on_wine() {
@@ -22242,7 +22242,7 @@ mod scalar_scc_tests {
     }
 }
 
-/// Tests for `VICTORYX_SKIPPED_SCALARS` (`wave_join` / `wave_way` + `Origins`).
+/// Tests for `REVIVE_SKIPPED_SCALARS` (`wave_join` / `wave_way` + `Origins`).
 /// Ported from `iamsandakelum/ravana` (`4806dcc4`, GPL-3.0-or-later).
 #[cfg(test)]
 mod skipped_scalars_tests {

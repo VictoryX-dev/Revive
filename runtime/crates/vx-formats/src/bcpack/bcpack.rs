@@ -359,11 +359,11 @@ impl Tables {
     }
 }
 
-/// `VICTORYX_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before the
+/// `REVIVE_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before the
 /// fix (skip the word after the widths, 31 indices), for an A/B. Off by
 /// default: that reading differs from the console's decoder.
 pub fn old_bc7_reading() -> bool {
-    std::env::var_os("VICTORYX_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+    std::env::var_os("REVIVE_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -2574,7 +2574,7 @@ mod tests {
     /// The BC7 dictionary as the console's decoder reads it: the word after
     /// the widths is pixel 0's index (the widths again in all entries but the
     /// first), so set 1 holds only the spilled 32nd word. The old reading
-    /// (`VICTORYX_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
+    /// (`REVIVE_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let (new, old) = (

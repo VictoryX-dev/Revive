@@ -19,7 +19,7 @@ Usage:
   revive.exe --launch               start the game with the plan and stream its output
 Options:
   --console auto|series-x|series-s  with the commands above: this console instead of the saved choice; not saved
-  --cache-dir <folder>              with the commands above: this VICTORYX_CACHE_DIR instead of the saved one; not saved
+  --cache-dir <folder>              with the commands above: this REVIVE_CACHE_DIR instead of the saved one; not saved
   -h, --help                        this text
 
 Settings: %LOCALAPPDATA%\\VictoryX\\launcher.toml; the game's data and the runtime's isolated cache:

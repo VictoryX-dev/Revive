@@ -67,9 +67,9 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
-    /// The default adapter, or WARP with `VICTORYX_WARP=1`.
+    /// The default adapter, or WARP with `REVIVE_WARP=1`.
     pub fn new() -> Result<Self, String> {
-        Self::on(std::env::var("VICTORYX_WARP").is_ok_and(|v| v == "1"))
+        Self::on(std::env::var("REVIVE_WARP").is_ok_and(|v| v == "1"))
     }
 
     /// The software adapter (WARP) where `warp`, else the default hardware adapter (refused
@@ -79,9 +79,9 @@ impl Host {
     pub fn on(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `VICTORYX_D3D12_DEBUG`: the debug layer, whose messages a
+            // `REVIVE_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            if std::env::var_os("VICTORYX_D3D12_DEBUG").is_some() {
+            if std::env::var_os("REVIVE_D3D12_DEBUG").is_some() {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
@@ -421,7 +421,7 @@ impl Host {
     }
 
     /// The error with the debug layer's messages since the last call, if
-    /// the layer is on (`VICTORYX_D3D12_DEBUG`).
+    /// the layer is on (`REVIVE_D3D12_DEBUG`).
     fn explained(&self, e: windows::core::Error) -> String {
         let mut text = err(e);
         let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {

@@ -82,7 +82,7 @@
 //! On a small page that other chunks still hold, only the slots given back
 //! that a read writes rest ([`Small::resting`]), and they are looked at
 //! again when their class would otherwise need another page
-//! (`VICTORYX_PAGER_SLOT_REST`).
+//! (`REVIVE_PAGER_SLOT_REST`).
 //! The title's count leaves at the release, as the title's does.
 //!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
@@ -147,7 +147,7 @@ struct WarmCapCache {
 fn explicit_warm_cap() -> Option<u64> {
     static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        std::env::var("VICTORYX_PAGER_WARM_MB")
+        std::env::var("REVIVE_PAGER_WARM_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|mb| mb.min(1 << 20) << 20)
@@ -967,18 +967,18 @@ impl Small {
 }
 
 /// Whether slots given back from a shared small page rest while a storage
-/// read writes them ([`Small::resting`]): on unless `VICTORYX_PAGER_SLOT_REST`
+/// read writes them ([`Small::resting`]): on unless `REVIVE_PAGER_SLOT_REST`
 /// is an off word, which frees them at once as before.
 fn slot_rest() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let off = vx_core::switch::word(
-            "VICTORYX_PAGER_SLOT_REST",
+            "REVIVE_PAGER_SLOT_REST",
             &["0", "off", "false", "no", "1", "on", "true", "yes"],
         )
         .is_some_and(|w| matches!(w, "0" | "off" | "false" | "no"));
         if off {
-            tracing::info!("streamed memory: slots of shared small pages are free at their release (VICTORYX_PAGER_SLOT_REST=0)");
+            tracing::info!("streamed memory: slots of shared small pages are free at their release (REVIVE_PAGER_SLOT_REST=0)");
         }
         !off
     })

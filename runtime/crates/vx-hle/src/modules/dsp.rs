@@ -8,14 +8,14 @@
 //! the ticket of the last completed command and whose fourth is its result;
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here, unless
-//! `VICTORYX_DSP_ASYNC=1` (below).
+//! `REVIVE_DSP_ASYNC=1` (below).
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU using
 //! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
 //! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
 //! channel counts, or block sizes output silence.
 //!
-//! `VICTORYX_DSP_ASYNC=1` (off by default until a listening test): a
+//! `REVIVE_DSP_ASYNC=1` (off by default until a listening test): a
 //! convolution stream's commands run on dedicated workers (`vx-dsp-N`,
 //! highest priority, the console's float mode), not on the title's audio
 //! thread that submits them, as the console's coprocessor runs them
@@ -92,13 +92,13 @@ pub struct Stream {
     status: Box<UnsafeCell<Status>>,
     /// Which worker's FIFO the stream's commands go to.
     id: u32,
-    /// Its commands run on the DSP workers (`VICTORYX_DSP_ASYNC`).
+    /// Its commands run on the DSP workers (`REVIVE_DSP_ASYNC`).
     asynchronous: bool,
     blocks: Blocks,
     convolution: Mutex<Option<ConvolutionState>>,
 }
 
-/// A stream's commands in flight at most (`VICTORYX_DSP_ASYNC`).
+/// A stream's commands in flight at most (`REVIVE_DSP_ASYNC`).
 const MAX_IN_FLIGHT: u32 = 2;
 
 /// A stream's commands in flight on the workers, and a spare input copy.
@@ -163,14 +163,14 @@ impl Blocks {
     }
 }
 
-/// `VICTORYX_DSP_ASYNC`: `1`, `on`, `true` or `yes`; read once.
+/// `REVIVE_DSP_ASYNC`: `1`, `on`, `true` or `yes`; read once.
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_DSP_ASYNC")
+        let on = std::env::var("REVIVE_DSP_ASYNC")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!("audio DSP: convolutions run on their own workers (VICTORYX_DSP_ASYNC=1)");
+            tracing::info!("audio DSP: convolutions run on their own workers (REVIVE_DSP_ASYNC=1)");
         }
         on
     })
@@ -356,7 +356,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
 /// runs on the CPU; unsupported modes write silence. With
-/// `VICTORYX_DSP_ASYNC`, a convolution stream's block is copied and run on
+/// `REVIVE_DSP_ASYNC`, a convolution stream's block is copied and run on
 /// a worker ([`run`]), which publishes its completion.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,

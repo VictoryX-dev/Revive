@@ -1,4 +1,4 @@
-//! `VICTORYX_NATIVE_DENOISER=off|probe|dlss-rr|ffx` (default `off`): an
+//! `REVIVE_NATIVE_DENOISER=off|probe|dlss-rr|ffx` (default `off`): an
 //! experimental bridge toward the vendors' own ray-tracing denoisers, NVIDIA
 //! DLSS Ray Reconstruction (`nvngx_dlssd.dll`, NGX feature 13) and AMD's
 //! FidelityFX denoiser (FSR Ray Regeneration, `amd_fidelityfx_denoiser_dx12.dll`).
@@ -11,7 +11,7 @@
 //!   and which denoiser versions it offers on this device, the tracked G-buffer
 //!   pass with each slot's size, format and the guide [`crate::rr`] reads from
 //!   it, and whether the hit distance and camera view guides were ever captured.
-//! - `dlss-rr`: the probe, and Ray Reconstruction on where `VICTORYX_RR` and
+//! - `dlss-rr`: the probe, and Ray Reconstruction on where `REVIVE_RR` and
 //!   the settings name nothing ([`crate::rr::asked`]).
 //! - `ffx`: the probe. No FidelityFX denoiser context is made and the title's
 //!   own temporal denoising stays: that needs the noisy signals split per
@@ -102,7 +102,7 @@ fn facts(upscaler: &'static str, render: [u32; 2], dispatch: u64) -> plan::Facts
     let rr_dll_searched = plan::dll_candidates(&[model.as_deref(), exe_text.as_deref()], plan::NGX_RR_DLL);
     let rr_dll_found = existing(&rr_dll_searched);
 
-    let fsr_path = std::env::var("VICTORYX_FSR_PATH").ok().filter(|p| !p.trim().is_empty());
+    let fsr_path = std::env::var("REVIVE_FSR_PATH").ok().filter(|p| !p.trim().is_empty());
     let (fidelityfx, fsr) = (beside("fidelityfx"), beside("fsr"));
     let ffx_dll_searched =
         plan::dll_candidates(&[fsr_path.as_deref(), fidelityfx.as_deref(), fsr.as_deref()], plan::FFX_DENOISER_DLL);

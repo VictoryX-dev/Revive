@@ -425,7 +425,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut controls = std::mem::take(&mut plan.controls);
     if controls.enabled.is_some() && mouse::controls_mode() == mouse::ControlsMode::Pad {
         controls.enabled = None;
-        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by VICTORYX_CONTROLS=pad".to_owned()));
+        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by REVIVE_CONTROLS=pad".to_owned()));
     }
     let controls_count = controls.count();
     // Read before the import changes them: what runs now against what is asked.

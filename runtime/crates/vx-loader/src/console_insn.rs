@@ -527,13 +527,13 @@ thread_local! {
 #[cfg(windows)]
 static DECODE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Whether plain 3-byte `monitorx` and `mwaitx` sites in mapped image code are
-/// patched atomically in place (`VICTORYX_PATCH_MWAITX`, on by default).
+/// patched atomically in place (`REVIVE_PATCH_MWAITX`, on by default).
 #[cfg(windows)]
 static PATCH_MWAITX_ENABLED: AtomicBool = AtomicBool::new(true);
 
 #[cfg(windows)]
 pub(crate) fn configure_decode_cache() {
-    let enabled = std::env::var_os("VICTORYX_INSN_CACHE").is_none_or(|value| value != "0");
+    let enabled = std::env::var_os("REVIVE_INSN_CACHE").is_none_or(|value| value != "0");
     DECODE_CACHE_ENABLED.store(enabled, Relaxed);
     PATCH_MWAITX_ENABLED.store(
         vx_core::switch::on_unless_off(mwaitx_patch::SWITCH),
@@ -989,7 +989,7 @@ mod mwaitx_patch {
     };
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 
-    pub(super) const SWITCH: &str = "VICTORYX_PATCH_MWAITX";
+    pub(super) const SWITCH: &str = "REVIVE_PATCH_MWAITX";
     const SITES: usize = 256;
 
     pub(super) const MONITORX_OLD: [u8; 3] = [0x0F, 0x01, 0xFA];
@@ -1357,7 +1357,7 @@ mod decode_cache_tests {
                 ".endr",
                 ".byte 0x0f, 0x01, 0xfb",
                 "ret",
-                // k = 11 (+176): disabled-switch sites (`VICTORYX_PATCH_MWAITX=0`)
+                // k = 11 (+176): disabled-switch sites (`REVIVE_PATCH_MWAITX=0`)
                 ".p2align 4, 0xcc",
                 ".byte 0x0f, 0x01, 0xfa",
                 ".byte 0x0f, 0x01, 0xfb",
@@ -1387,7 +1387,7 @@ mod decode_cache_tests {
             ctx.Rip
         };
 
-        // 1. Test `VICTORYX_PATCH_MWAITX=0` opt-out under 24-thread oversubscription first.
+        // 1. Test `REVIVE_PATCH_MWAITX=0` opt-out under 24-thread oversubscription first.
         let prev = PATCH_MWAITX_ENABLED.swap(false, SeqCst);
         let _restore = RestoreSwitch(prev);
         for (at, expected_old) in [
@@ -1413,7 +1413,7 @@ mod decode_cache_tests {
             assert_eq!(after, expected_old);
         }
 
-        // 2. Enable `VICTORYX_PATCH_MWAITX=1` and stress 8-byte, cross-8-byte, and cross-16-byte sites.
+        // 2. Enable `REVIVE_PATCH_MWAITX=1` and stress 8-byte, cross-8-byte, and cross-16-byte sites.
         PATCH_MWAITX_ENABLED.store(true, SeqCst);
         let cases: [(u64, [u8; 3], [u8; 3], bool); 9] = [
             (first, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, true),

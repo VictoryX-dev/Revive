@@ -78,7 +78,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_conflicting_ray_tracing_and_generation_evidence(self):
         for marker in (
-            "host ray tracing: turned off by VICTORYX_RT",
+            "host ray tracing: turned off by REVIVE_RT",
             "host ray tracing: off, the title's build calls make no structures",
             "frame generation by DittoSR at the start, 1 generated to each frame (2x)",
             "FSR frame generation (proxy): context made",

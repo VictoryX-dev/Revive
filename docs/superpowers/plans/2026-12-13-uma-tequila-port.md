@@ -4,7 +4,7 @@
 
 **Goal:** Port TEQUILA's unified-memory optimisations into ReVIve, active only on Windows AMD APUs and detected by both runtime and launcher. Also port TEQUILA's worthwhile non-UMA patches. Every patch carries script-measured before/after numbers.
 
-**Architecture:** The runtime caches one UMA fact on `Host` and gates every UMA path on `uma_opt()` (UMA && AMD && !Wine && `VICTORYX_UMA`≠0). The launcher runs the same D3D12 query for display and for console and stream-budget sizing, and passes no new flags. Pure decision functions take `uma: bool` so tests need no GPU. The work is delivered as seven focused PR branches.
+**Architecture:** The runtime caches one UMA fact on `Host` and gates every UMA path on `uma_opt()` (UMA && AMD && !Wine && `REVIVE_UMA`≠0). The launcher runs the same D3D12 query for display and for console and stream-budget sizing, and passes no new flags. Pure decision functions take `uma: bool` so tests need no GPU. The work is delivered as seven focused PR branches.
 
 **Tech Stack:** Rust 1.98.1 (`runtime/` workspace, `launcher/` crate, `windows` 0.62), D3D12/DXGI, PowerShell for the bench script.
 
@@ -14,17 +14,17 @@
 (written **T/** below; `T/gpu/` = `crates/larp-gpu/src/`, `T/shader/` = `crates/larp-shader/src/`).
 ReVIve paths are relative to the repo root; `R/gpu/` = `runtime/crates/vx-gpu/src/`,
 `R/shader/` = `runtime/crates/vx-shader/src/`. Where a step says "port T/x:a-b",
-those lines are the reference body. Adapt the names (`LARP_`→`VICTORYX_`, `larp_`→`vx_`, `h.is_uma()`→`crate::host::uma_opt()`) and keep ReVIve's surrounding behaviour.
+those lines are the reference body. Adapt the names (`LARP_`→`REVIVE_`, `larp_`→`vx_`, `h.is_uma()`→`crate::host::uma_opt()`) and keep ReVIve's surrounding behaviour.
 
 ## Global Constraints
 
-- UMA scope: `uma_opt()` = `is_uma()` && `is_amd()` && `!on_wine()` && not `VICTORYX_UMA=0`. Intel iGPUs and Proton/Steam Deck keep today's behaviour, including today's alias-share rule.
-- `VICTORYX_UMA=0` restores exactly today's behaviour on an APU. There is no force-on value. It is the only new `VICTORYX_*` variable.
+- UMA scope: `uma_opt()` = `is_uma()` && `is_amd()` && `!on_wine()` && not `REVIVE_UMA=0`. Intel iGPUs and Proton/Steam Deck keep today's behaviour, including today's alias-share rule.
+- `REVIVE_UMA=0` restores exactly today's behaviour on an APU. There is no force-on value. It is the only new `REVIVE_*` variable.
 - No behaviour change on non-UMA machines from PRs 1–4. PRs 5–7 apply to everyone and must be bit-exact (shader) or behaviour-identical (CPU), proven by tests.
 - Do not port `LARP_UMA_ZEROCOPY`, `LARP_UMA_ZEROCOPY_BUFOBJ`, `SEC_RESERVE` sections, replacement HLSL shaders, root-signature or t252 changes.
 - AGENTS.md: one focused change per PR; regression test per code change; perf/gpu/shader PRs carry measured before/after. vx-shader PRs are `Cache: FULL`, register any new `src/` module in `vx_shader::sources()` (`R/shader/lib.rs:48`), and report wave32 and wave64.
 - BENCHMARKING.md: label every number with its evidence class ("synthetic micro-benchmark" or "offline translate"), the hardware (Ryzen + RX 9070 XT dev box), the build profile (`--release`) and the run count. Never present these as gameplay numbers.
-- Every UMA PR body says it has not been run on APU hardware and that `VICTORYX_UMA=0` switches it off.
+- Every UMA PR body says it has not been run on APU hardware and that `REVIVE_UMA=0` switches it off.
 - Credit TEQUILA (GPL-3.0-or-later, neon-agi) in `CREDITS.md` and in doc comments ("Ported from neon-agi/tequila `<sha>`").
 - Commits end with the project's usual co-author trailer.
 
@@ -46,7 +46,7 @@ Task 0 builds the bench script on `uma/1-foundation`. Branches 5–7 copy it wit
 
 1. **A discrete AMD card on a UMA-sized budget (e.g. RX 9070 XT, 16 GB):** must take no UMA path. Task 1 tests `uma_scope(uma=false, amd=true, wine=false, off=false) == false`. Task 2 tests that every UMA decision function returns today's value when `uma=false`.
 2. **An APU under Wine/Proton:** reports UMA but must keep today's behaviour. Task 1 test `uma_scope(true, true, true, false) == false`. Launcher Task 4 test: the Steam Deck case gets today's sizing.
-3. **`VICTORYX_ALIAS_SHARE` set on a UMA host:** the override still wins over the new UMA rule. Task 2 test.
+3. **`REVIVE_ALIAS_SHARE` set on a UMA host:** the override still wins over the new UMA rule. Task 2 test.
 4. **A diff-copy across buffers whose length is not a multiple of 32/64, or that are unaligned:** byte-identical to `copy_nonoverlapping`. Task 5 exhaustive test over offsets 0..64 and lengths 0..300.
 5. **DXGI reporting no shared memory (0) or failing `GetDesc1`:** the budget falls back to today's figures, with no division by zero and no zero budget. Task 2 test `uma_figures(.., shared_budget=0, ..)`.
 
@@ -62,7 +62,7 @@ Task 0 builds the bench script on `uma/1-foundation`. Branches 5–7 copy it wit
 **Interfaces:**
 - Produces: `scripts/bench-tequila-port.ps1 -Suite <micro|translate> [-Tests <name[]>] [-Runs 5] [-GamePath <dir>] [-BaseRef main] [-Out <file.md>]`
 
-- [ ] **Step 1:** Write the script. `-Suite micro` runs `cargo test --release -p <crate> --lib <test> -- --ignored --nocapture` once per `-Tests` entry, each `-Runs` times. Entries are given as `crate::test`. It parses lines of the form `BENCH <label> <value> <unit>` that the bench tests print and writes a markdown table of median and p95 per label. `-Suite translate` creates (or reuses) a base worktree at `$env:TEMP\revive-bench-base` on `-BaseRef`. It builds `victory` `--release` in both trees, and for `VICTORYX_HOST_MAX_WAVE` in 32 and 64 runs `revive-runtime.exe translate --jobs 8 <GamePath>` `-Runs` times. It measures wall time with `Measure-Command`, runs once more with `VICTORYX_EMIT_DUMP=<tmp>` and `--list`, and sums the dump's file bytes. It writes a table of base, head and delta % for wall-time median and DXIL bytes, per wave. A header line states the evidence class, the hardware (from `Get-CimInstance Win32_Processor/Win32_VideoController`), the profile and the run count.
+- [ ] **Step 1:** Write the script. `-Suite micro` runs `cargo test --release -p <crate> --lib <test> -- --ignored --nocapture` once per `-Tests` entry, each `-Runs` times. Entries are given as `crate::test`. It parses lines of the form `BENCH <label> <value> <unit>` that the bench tests print and writes a markdown table of median and p95 per label. `-Suite translate` creates (or reuses) a base worktree at `$env:TEMP\revive-bench-base` on `-BaseRef`. It builds `victory` `--release` in both trees, and for `REVIVE_HOST_MAX_WAVE` in 32 and 64 runs `revive-runtime.exe translate --jobs 8 <GamePath>` `-Runs` times. It measures wall time with `Measure-Command`, runs once more with `REVIVE_EMIT_DUMP=<tmp>` and `--list`, and sums the dump's file bytes. It writes a table of base, head and delta % for wall-time median and DXIL bytes, per wave. A header line states the evidence class, the hardware (from `Get-CimInstance Win32_Processor/Win32_VideoController`), the profile and the run count.
 - [ ] **Step 2:** Run `pwsh -NoProfile -File scripts/bench-tequila-port.ps1 -Suite micro -Tests "vx-gpu::changed_runs_avx2_vs_avx512_bench" -Runs 2`. This existing bench prints no `BENCH` lines yet. Expected: the script runs the test twice and prints "no BENCH lines" without error.
 - [ ] **Step 3:** Create `uma/1-foundation` from `main`, cherry-pick the spec commit (`52eb119`) and the plan commit, then commit `scripts/bench-tequila-port.ps1`: "chore(bench): scripted micro/translate A/B harness for the tequila port".
 
@@ -70,8 +70,8 @@ Task 0 builds the bench script on `uma/1-foundation`. Branches 5–7 copy it wit
 
 **Files:**
 - Modify: `R/gpu/host.rs` (`is_uma_if_ready` ~2233, `impl Host` next to `adapter_memory` ~16807, `on_wine` ~14162)
-- Modify: `runtime/crates/vx-gpu/src/pipeline/manifest.rs` (add `"VICTORYX_UMA"` to the runtime-only list, ~line 90)
-- Modify: `docs/RUNTIME_SWITCHES.md` (one row for `VICTORYX_UMA`, in the file's existing format: "0 = turn UMA optimisations off on AMD APUs; triage switch, removed after APU soak")
+- Modify: `runtime/crates/vx-gpu/src/pipeline/manifest.rs` (add `"REVIVE_UMA"` to the runtime-only list, ~line 90)
+- Modify: `docs/RUNTIME_SWITCHES.md` (one row for `REVIVE_UMA`, in the file's existing format: "0 = turn UMA optimisations off on AMD APUs; triage switch, removed after APU soak")
 
 **Interfaces:**
 - Produces:
@@ -85,14 +85,14 @@ Task 0 builds the bench script on `uma/1-foundation`. Branches 5–7 copy it wit
   assert!(!uma_scope(false, true, false, false)); // discrete AMD
   assert!(!uma_scope(true, false, false, false)); // Intel iGPU
   assert!(!uma_scope(true, true, true, false));   // APU under Wine
-  assert!(!uma_scope(true, true, false, true));   // VICTORYX_UMA=0
+  assert!(!uma_scope(true, true, false, true));   // REVIVE_UMA=0
   assert_eq!(parse_uma_off(Some("0")), true); assert_eq!(parse_uma_off(Some(" off ")), true);
   assert_eq!(parse_uma_off(Some("1")), false); assert_eq!(parse_uma_off(None), false);
   ```
 - [ ] **Step 2:** Run `cargo test -p vx-gpu --lib uma_tests`. Expected: compile FAIL (`uma_scope` not found).
-- [ ] **Step 3:** Implement `uma_scope`, `parse_uma_off(Option<&str>) -> bool` (accepts `0`/`off`/`false`/`no`, trimmed, any case) and the three `Host` methods. `is_uma()` delegates to `is_uma_if_ready()`, which is already cached. `adapter_shared_memory` reads `GetDesc1().SharedSystemMemory`. `effective_gpu_memory` is dedicated + shared/2 when `is_uma()`, otherwise dedicated (port T/gpu/host.rs:14882). Implement `uma_opt()`: `host_if_initialized()` gives `uma_scope(h.is_uma(), h.is_amd(), on_wine(), off)`, cached in a `OnceLock` only once the host exists. On first true, log once at info level: `UMA host: dedicated {} MB, shared {} MB, effective {} MB; UMA optimisations on (VICTORYX_UMA=0 turns them off)`.
+- [ ] **Step 3:** Implement `uma_scope`, `parse_uma_off(Option<&str>) -> bool` (accepts `0`/`off`/`false`/`no`, trimmed, any case) and the three `Host` methods. `is_uma()` delegates to `is_uma_if_ready()`, which is already cached. `adapter_shared_memory` reads `GetDesc1().SharedSystemMemory`. `effective_gpu_memory` is dedicated + shared/2 when `is_uma()`, otherwise dedicated (port T/gpu/host.rs:14882). Implement `uma_opt()`: `host_if_initialized()` gives `uma_scope(h.is_uma(), h.is_amd(), on_wine(), off)`, cached in a `OnceLock` only once the host exists. On first true, log once at info level: `UMA host: dedicated {} MB, shared {} MB, effective {} MB; UMA optimisations on (REVIVE_UMA=0 turns them off)`.
 - [ ] **Step 4:** Run `cargo test -p vx-gpu --lib uma_tests`. Expected: PASS.
-- [ ] **Step 5:** Commit: "feat(gpu): cached UMA scope for Windows AMD APUs (VICTORYX_UMA=0 off)".
+- [ ] **Step 5:** Commit: "feat(gpu): cached UMA scope for Windows AMD APUs (REVIVE_UMA=0 off)".
 
 ### Task 2: UMA memory figures, reserve, placement and alias-share rule
 
@@ -386,6 +386,6 @@ Task 0 builds the bench script on `uma/1-foundation`. Branches 5–7 copy it wit
 - [ ] Run `scripts/ci.ps1`, if it runs locally, on each branch. Expected: green.
 - [ ] Each PR body includes:
   - the goal label (`goal:amd-linux-parity` for 1–4, `goal:frame-pacing-perf` for 5, `goal:shader-compile-speed` for 6–7)
-  - net lines, the new `VICTORYX_UMA` flag (PR 1 only) and any hot-path work
+  - net lines, the new `REVIVE_UMA` flag (PR 1 only) and any hot-path work
   - the bench table with evidence class
   - for UMA PRs, the "untested on APU hardware" line

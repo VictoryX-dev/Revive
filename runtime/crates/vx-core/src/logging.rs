@@ -1,7 +1,7 @@
 //! One tracing setup for every binary.
 //!
-//! Filter with `VICTORYX_LOG` (falls back to `RUST_LOG`), e.g.
-//! `VICTORYX_LOG=vx_loader=trace,info`. A plain release build logs info
+//! Filter with `REVIVE_LOG` (falls back to `RUST_LOG`), e.g.
+//! `REVIVE_LOG=vx_loader=trace,info`. A plain release build logs info
 //! and above whatever the filter asks for; a build with the `diagnostics`
 //! feature can log every level and by default logs the layer's own debug
 //! lines too.
@@ -23,7 +23,7 @@
 //!   counters, once-per-kind notes, the debugging switches' states, and
 //!   events that come at most a few hundred times a run.
 //! - `trace`: one line per object, call or frame beyond that; shown only
-//!   when `VICTORYX_LOG` asks for it.
+//!   when `REVIVE_LOG` asks for it.
 //!
 //! # Form
 //!
@@ -52,7 +52,7 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
-/// The filter without `VICTORYX_LOG`: info, and in a diagnostics build the
+/// The filter without `REVIVE_LOG`: info, and in a diagnostics build the
 /// debug lines of the layer's own crates (every target starting `ReVIve`).
 const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info,ReVIve=debug"
@@ -61,7 +61,7 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
-    let filter = std::env::var("VICTORYX_LOG")
+    let filter = std::env::var("REVIVE_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())

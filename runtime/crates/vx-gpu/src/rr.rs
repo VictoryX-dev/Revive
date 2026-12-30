@@ -1,5 +1,5 @@
 //! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising = 13`) in place of
-//! DLSS Super Resolution when `VICTORYX_RR=1` or runtime settings enable it.
+//! DLSS Super Resolution when `REVIVE_RR=1` or runtime settings enable it.
 //!
 //! Converts the title's G-buffer targets into linear diffuse albedo (`RGBA16F`),
 //! integrated specular albedo (`RGBA16F`, `EnvBRDFApprox2`), and world-space normals + linear
@@ -32,7 +32,7 @@ fn guide_age_limit(value: &str) -> u64 {
 
 fn fresh_frames() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
-    *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("VICTORYX_RR_FRESH_FRAMES").unwrap_or_default()))
+    *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("REVIVE_RR_FRESH_FRAMES").unwrap_or_default()))
 }
 
 /// Override from settings: 0 = unset (use env), 1 = off, 2 = on.
@@ -76,8 +76,8 @@ pub fn asked() -> bool {
         2 => true,
         _ => {
             static ENV: OnceLock<bool> = OnceLock::new();
-            // `VICTORYX_RR` first; `VICTORYX_NATIVE_DENOISER=dlss-rr` only where it names nothing.
-            *ENV.get_or_init(|| env_flag("VICTORYX_RR").or_else(crate::native_denoiser::rr_request).unwrap_or(false))
+            // `REVIVE_RR` first; `REVIVE_NATIVE_DENOISER=dlss-rr` only where it names nothing.
+            *ENV.get_or_init(|| env_flag("REVIVE_RR").or_else(crate::native_denoiser::rr_request).unwrap_or(false))
         }
     }
 }
@@ -110,11 +110,11 @@ pub fn status() -> String {
     }
 }
 
-/// Ray Reconstruction render preset (`VICTORYX_RR_PRESET`, default `F = 6`).
+/// Ray Reconstruction render preset (`REVIVE_RR_PRESET`, default `F = 6`).
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
-        let raw = std::env::var("VICTORYX_RR_PRESET").unwrap_or_default();
+        let raw = std::env::var("REVIVE_RR_PRESET").unwrap_or_default();
         match raw.trim().to_ascii_lowercase().as_str() {
             "default" => 0,
             "a" => 1,
@@ -285,7 +285,7 @@ impl Map {
 fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let raw = std::env::var("VICTORYX_RR_GBUFFER").ok();
+        let raw = std::env::var("REVIVE_RR_GBUFFER").ok();
         let spec = raw.as_deref().unwrap_or(BUILT_IN).trim();
         if spec.eq_ignore_ascii_case("none") {
             None
@@ -464,7 +464,7 @@ fn hit_format_taken(format: u32) -> bool {
 }
 
 /// Whether a specular hit distance ([`note_hit_distance`]) and a camera view
-/// ([`note_view`]) are held now, for `VICTORYX_NATIVE_DENOISER`'s report.
+/// ([`note_view`]) are held now, for `REVIVE_NATIVE_DENOISER`'s report.
 pub(crate) fn captured() -> (bool, bool) {
     (
         HIT.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
@@ -472,19 +472,19 @@ pub(crate) fn captured() -> (bool, bool) {
     )
 }
 
-/// For `VICTORYX_NATIVE_DENOISER`'s report: the G-buffer map in force and,
+/// For `REVIVE_NATIVE_DENOISER`'s report: the G-buffer map in force and,
 /// per colour slot, the guides read from it and the target bound there when
 /// the pass was last seen (at `render`, else the newest size seen).
 pub(crate) fn guide_facts(render: [u32; 2]) -> Result<crate::native_denoiser::plan::GBufferFacts, String> {
     use crate::native_denoiser::plan::{GBufferFacts, SlotFact};
     let map = match map() {
-        None => return Err("VICTORYX_RR_GBUFFER=none: no G-buffer pass is tracked".to_owned()),
-        Some(Err(why)) => return Err(format!("VICTORYX_RR_GBUFFER invalid: {why}")),
+        None => return Err("REVIVE_RR_GBUFFER=none: no G-buffer pass is tracked".to_owned()),
+        Some(Err(why)) => return Err(format!("REVIVE_RR_GBUFFER invalid: {why}")),
         Some(Ok(map)) => map,
     };
     let pass_key = gbuffer::pass_key(&map.pass);
     let Some(bound) = gbuffer::latest_for(render).or_else(gbuffer::latest) else {
-        return Err(format!("{pass_key} not seen yet (VICTORYX_RR_PROBE=<frames> dumps every pass's bindings)"));
+        return Err(format!("{pass_key} not seen yet (REVIVE_RR_PROBE=<frames> dumps every pass's bindings)"));
     };
     let roles: Vec<(&'static str, usize)> = map.slots().collect();
     let slots = map
@@ -514,17 +514,17 @@ fn turned_off(cell: &OnceLock<bool>, var: &str) -> bool {
 
 fn camera_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    turned_off(&OFF, "VICTORYX_RR_CAMERA")
+    turned_off(&OFF, "REVIVE_RR_CAMERA")
 }
 
 fn translation_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    turned_off(&OFF, "VICTORYX_RR_TRANSLATION")
+    turned_off(&OFF, "REVIVE_RR_TRANSLATION")
 }
 
 fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    turned_off(&OFF, "VICTORYX_RR_HIT")
+    turned_off(&OFF, "REVIVE_RR_HIT")
 }
 
 fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
@@ -645,8 +645,8 @@ pub(crate) fn gather(
         return None;
     }
     let map = match map() {
-        None => return fallback("VICTORYX_RR_GBUFFER=none disables G-buffer detection"),
-        Some(Err(why)) => return fallback(&format!("VICTORYX_RR_GBUFFER invalid: {why}")),
+        None => return fallback("REVIVE_RR_GBUFFER=none disables G-buffer detection"),
+        Some(Err(why)) => return fallback(&format!("REVIVE_RR_GBUFFER invalid: {why}")),
         Some(Ok(map)) => map,
     };
     if flags & FFX_HDR == 0 {

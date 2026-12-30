@@ -1,5 +1,5 @@
-//! Per-frame recorder for the benchmark harness (`VICTORYX_BENCH` with
-//! `VICTORYX_BENCH_CSV=<file or folder>`): one row per title frame shown,
+//! Per-frame recorder for the benchmark harness (`REVIVE_BENCH` with
+//! `REVIVE_BENCH_CSV=<file or folder>`): one row per title frame shown,
 //! from the moment the harness starts it ([`start`]) to the end of the run
 //! ([`finish`]), written as CSV. Each row holds the frame time, the step of
 //! the run it fell in ([`segment`]) and how much of each of the layer's own
@@ -95,9 +95,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Where the rows go (`VICTORYX_BENCH_CSV`): `None` records nothing.
+/// Where the rows go (`REVIVE_BENCH_CSV`): `None` records nothing.
 fn target() -> Option<std::path::PathBuf> {
-    let raw = std::env::var_os("VICTORYX_BENCH_CSV")?;
+    let raw = std::env::var_os("REVIVE_BENCH_CSV")?;
     let raw = raw.to_string_lossy().trim().trim_matches('"').to_owned();
     if raw.is_empty() {
         return None;
@@ -112,13 +112,13 @@ fn target() -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-/// Whether `VICTORYX_BENCH_CSV` asks for a recording.
+/// Whether `REVIVE_BENCH_CSV` asks for a recording.
 pub fn wanted() -> bool {
     target().is_some()
 }
 
 /// Starts recording (the harness: once the player is in the world). Does
-/// nothing without `VICTORYX_BENCH_CSV`.
+/// nothing without `REVIVE_BENCH_CSV`.
 pub fn start(first_segment: &str) {
     if !wanted() {
         return;
@@ -134,7 +134,7 @@ pub fn start(first_segment: &str) {
     ON.store(true, Relaxed);
     drop(s);
     start_wait_sampler();
-    tracing::info!(first_segment, "BENCH_RECORD_START: recording every frame (VICTORYX_BENCH_CSV)");
+    tracing::info!(first_segment, "BENCH_RECORD_START: recording every frame (REVIVE_BENCH_CSV)");
 }
 
 /// A wait of one of our threads, as the sampler saw it: when it began (ms

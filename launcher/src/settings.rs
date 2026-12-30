@@ -12,14 +12,14 @@ pub const RUNTIME_EXE: &str = "revive-runtime.exe";
 /// The runtime's earlier name (VictoryX's packages, older source trees): looked for after [`RUNTIME_EXE`],
 /// so that a folder with either works.
 pub const RUNTIME_EXE_OLD: &str = "victory.exe";
-/// What the runtime loads FidelityFX through (`VICTORYX_FSR_PATH`'s folder).
+/// What the runtime loads FidelityFX through (`REVIVE_FSR_PATH`'s folder).
 pub const FSR_LOADER_DLL: &str = "amd_fidelityfx_loader_dx12.dll";
 pub const FSR_UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 pub const FSR_FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
-/// NVIDIA's DLSS (`VICTORYX_DLSS_PATH`'s folder). The package carries nothing of
+/// NVIDIA's DLSS (`REVIVE_DLSS_PATH`'s folder). The package carries nothing of
 /// NVIDIA's: DLSS's DLLs are under NVIDIA's licence.
 pub const DLSS_DLL: &str = "nvngx_dlss.dll";
-/// Intel's XeSS (`VICTORYX_XESS_PATH`'s folder). ReVIve ships nothing of Intel's.
+/// Intel's XeSS (`REVIVE_XESS_PATH`'s folder). ReVIve ships nothing of Intel's.
 pub const XESS_DLL: &str = "libxess.dll";
 pub const XESS_FG_DLL: &str = "libxess_fg.dll";
 pub const XELL_DLL: &str = "libxell.dll";
@@ -67,7 +67,7 @@ pub enum Pick {
     Off,
 }
 
-/// `VICTORYX_PROMPTS`: the button pictures the title shows.
+/// `REVIVE_PROMPTS`: the button pictures the title shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PromptsChoice {
@@ -94,7 +94,7 @@ impl PromptsChoice {
     }
 }
 
-/// `VICTORYX_DISPLAY_MODE`: the window at the start.
+/// `REVIVE_DISPLAY_MODE`: the window at the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DisplayChoice {
@@ -117,7 +117,7 @@ impl DisplayChoice {
     }
 }
 
-/// The frame-rate caps offered (`VICTORYX_FRAME_RATE`; 0: left to the game menu).
+/// The frame-rate caps offered (`REVIVE_FRAME_RATE`; 0: left to the game menu).
 pub const FRAME_RATES: [u32; 6] = [0, 30, 40, 60, 120, 240];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,34 +126,34 @@ pub struct UserSettings {
     // Paths (None: discovered).
     pub game_exe: Option<PathBuf>,
     pub runtime_exe: Option<PathBuf>,
-    /// The FidelityFX DLLs (`VICTORYX_FSR_PATH`).
+    /// The FidelityFX DLLs (`REVIVE_FSR_PATH`).
     pub fidelityfx_dir: Option<PathBuf>,
-    /// NVIDIA's DLSS DLLs (`VICTORYX_DLSS_PATH`).
+    /// NVIDIA's DLSS DLLs (`REVIVE_DLSS_PATH`).
     pub dlss_dir: Option<PathBuf>,
-    /// Intel's XeSS / XeFG DLLs (`VICTORYX_XESS_PATH`).
+    /// Intel's XeSS / XeFG DLLs (`REVIVE_XESS_PATH`).
     pub xess_dir: Option<PathBuf>,
-    /// The runtime's cache (`VICTORYX_CACHE_DIR`; None: [`default_cache_dir`]).
+    /// The runtime's cache (`REVIVE_CACHE_DIR`; None: [`default_cache_dir`]).
     pub game_cache_dir: Option<PathBuf>,
-    /// The game's saves and settings (`VICTORYX_DATA_DIR`; None: [`default_data_dir`]).
+    /// The game's saves and settings (`REVIVE_DATA_DIR`; None: [`default_data_dir`]).
     pub game_data_dir: Option<PathBuf>,
 
     pub console: ConsoleChoice,
     pub stream_budget: BudgetChoice,
     /// `--stream-budget` with [`BudgetChoice::Custom`].
     pub stream_budget_mb: u32,
-    /// `VICTORYX_FRAME_RATE` (0: the game menu's frame-rate cap).
+    /// `REVIVE_FRAME_RATE` (0: the game menu's frame-rate cap).
     pub frame_rate: u32,
     /// Keep the game's intro video (else `-skipToIIS` for the title).
     pub intro_video: bool,
-    /// `VICTORYX_TRAINER=1`: mod menus get the controller page they share.
+    /// `REVIVE_TRAINER=1`: mod menus get the controller page they share.
     pub trainer: bool,
-    /// `VICTORYX_DS_TRIGGERS`: DualSense adaptive triggers.
+    /// `REVIVE_DS_TRIGGERS`: DualSense adaptive triggers.
     pub ds_triggers: Pick,
     pub prompts: PromptsChoice,
-    /// `VICTORYX_PERF_OVERLAY`: the performance panel (F9 in game).
+    /// `REVIVE_PERF_OVERLAY`: the performance panel (F9 in game).
     pub perf_overlay: Pick,
     pub display_mode: DisplayChoice,
-    /// `VICTORYX_LOG` (None: the runtime's default).
+    /// `REVIVE_LOG` (None: the runtime's default).
     pub log_level: Option<String>,
     /// Extra variables, like a line added to the reference launch.ps1; win over everything else.
     pub extra_env: BTreeMap<String, String>,
@@ -253,12 +253,12 @@ fn holds_files(dir: &Path) -> bool {
     })
 }
 
-/// The game's saves, settings and storage (`VICTORYX_DATA_DIR`).
+/// The game's saves, settings and storage (`REVIVE_DATA_DIR`).
 pub fn default_data_dir() -> PathBuf {
     game_dir().join("data")
 }
 
-/// The runtime's shaders and pipelines (`VICTORYX_CACHE_DIR`).
+/// The runtime's shaders and pipelines (`REVIVE_CACHE_DIR`).
 pub fn default_cache_dir() -> PathBuf {
     game_dir().join("cache")
 }
@@ -266,7 +266,7 @@ pub fn default_cache_dir() -> PathBuf {
 /// The build in the header and the Contact page: the package's version and
 /// commit (`scripts/package.ps1` sets them), else a developer's build.
 pub fn build_text() -> String {
-    match (option_env!("VICTORYX_VERSION"), option_env!("VICTORYX_COMMIT")) {
+    match (option_env!("REVIVE_VERSION"), option_env!("REVIVE_COMMIT")) {
         (Some(v), Some(c)) if !c.is_empty() => format!("v{v} · build {c}"),
         (None, Some(c)) if !c.is_empty() => format!("build {c}"),
         _ => "developer build".into(),
@@ -611,11 +611,11 @@ pub fn discover_runtimes() -> Vec<PathBuf> {
     runtime_candidates().into_iter().filter(|p| p.is_file()).collect()
 }
 
-/// `VICTORYX_GAME_DIR` from the launcher's environment, else the game folder a
+/// `REVIVE_GAME_DIR` from the launcher's environment, else the game folder a
 /// earlier install found in Downloads was set up with (its `game-dir.txt`).
 pub fn discover_game_exe() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::var_os("VICTORYX_GAME_DIR").filter(|v| !v.is_empty()) {
+    if let Some(d) = std::env::var_os("REVIVE_GAME_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(d));
     }
     for install in crate::gamedata::suggested_install_folders() {
@@ -676,14 +676,14 @@ mod tests {
             prompts: PromptsChoice::PlayStation,
             ..Default::default()
         };
-        s.extra_env.insert("VICTORYX_HDR".into(), "1".into());
+        s.extra_env.insert("REVIVE_HDR".into(), "1".into());
         let text = toml::to_string_pretty(&s).unwrap();
         let back: UserSettings = toml::from_str(&text).unwrap();
         assert_eq!(back.console, ConsoleChoice::SeriesS);
         assert_eq!(back.stream_budget, BudgetChoice::Custom);
         assert_eq!(back.stream_budget_mb, 2500);
         assert_eq!(back.prompts, PromptsChoice::PlayStation);
-        assert_eq!(back.extra_env.get("VICTORYX_HDR").map(String::as_str), Some("1"));
+        assert_eq!(back.extra_env.get("REVIVE_HDR").map(String::as_str), Some("1"));
         // Missing keys take defaults: the known-stable environment.
         let partial: UserSettings = toml::from_str("frame_rate = 30").unwrap();
         assert_eq!(partial.frame_rate, 30);

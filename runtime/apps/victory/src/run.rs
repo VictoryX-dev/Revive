@@ -90,11 +90,11 @@ pub fn prepare_pipelines(exe: &Path, drawn_only: bool) -> Result<()> {
     // permits the manifest to skip matching undrawn graphics.
     #[cfg(windows)]
     unsafe {
-        std::env::set_var("VICTORYX_PRELOAD", "1");
-        if !std::env::var("VICTORYX_WARM_FROM_BLOBS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
-            std::env::set_var("VICTORYX_WARM_FROM_BLOBS", "1");
+        std::env::set_var("REVIVE_PRELOAD", "1");
+        if !std::env::var("REVIVE_WARM_FROM_BLOBS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            std::env::set_var("REVIVE_WARM_FROM_BLOBS", "1");
         }
-        std::env::remove_var("VICTORYX_FG_BACKEND");
+        std::env::remove_var("REVIVE_FG_BACKEND");
     }
     let cfg = vx_core::Config::load()?;
     let folder = exe.parent().unwrap_or(Path::new("."));
@@ -160,7 +160,7 @@ pub fn run(
     use vx_hle::{HleResolver, HostPolicy};
     use vx_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // Opt out of Windows 11 EcoQoS throttling (`VICTORYX_ECOQOS=1` keeps default).
+    // Opt out of Windows 11 EcoQoS throttling (`REVIVE_ECOQOS=1` keeps default).
     vx_hle::modules::placement::opt_out_ecoqos();
     // A title that relaunched itself: the old process must be gone first.
     vx_hle::modules::lifecycle::wait_for_previous();
@@ -181,7 +181,7 @@ pub fn run(
     let title = vx_hle::runtime::Title::from_manifest(&manifest);
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
     let keep = vx_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
-    let keep_env = std::env::var_os("VICTORYX_KEEP_GRAPHICS_PIPELINES");
+    let keep_env = std::env::var_os("REVIVE_KEEP_GRAPHICS_PIPELINES");
     vx_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
         keep_env.as_deref(),
         keep.as_deref(),
@@ -262,7 +262,7 @@ pub fn run(
         dlls: &dlls,
     };
     // The title's Bink exports go through the movie skipper when
-    // VICTORYX_SKIP_BINK / VICTORYX_SKIP_INTRO ask for it (bound as before otherwise).
+    // REVIVE_SKIP_BINK / REVIVE_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = vx_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
@@ -287,19 +287,19 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   VICTORYX_PROMPTS=auto (default), chosen once at start:
-    //     VICTORYX_CONTROLS=mnk                      -> keyboard key caps
+    //   REVIVE_PROMPTS=auto (default), chosen once at start:
+    //     REVIVE_CONTROLS=mnk                      -> keyboard key caps
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     VICTORYX_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //     REVIVE_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
     //     no controller at all                   -> keyboard key caps
-    //   VICTORYX_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   VICTORYX_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   VICTORYX_PROMPTS=xbox: keep stock Xbox prompts
+    //   REVIVE_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
+    //   REVIVE_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   REVIVE_PROMPTS=xbox: keep stock Xbox prompts
     // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
     // the launcher's Controls tab and F10), and `auto` asks whether it is on.
     vx_hle::settings::load(vx_hle::runtime::title().settings_file());
     {
-        let style = match prompts_asked(std::env::var_os("VICTORYX_PROMPTS").as_deref()) {
+        let style = match prompts_asked(std::env::var_os("REVIVE_PROMPTS").as_deref()) {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
@@ -374,7 +374,7 @@ pub fn run(
     vx_hle::modules::d3d12x::stacks_at_stall(vx_loader::dump_stacks);
     // Where the title's threads are once a stall passes 5 s.
     vx_hle::modules::d3d12x::title_samples_at_stall(vx_loader::sample_title_threads);
-    // Where the processor's time goes (`VICTORYX_CPU_SAMPLES`).
+    // Where the processor's time goes (`REVIVE_CPU_SAMPLES`).
     vx_loader::sample_cpu();
     #[cfg(feature = "diagnostics")]
     diagnostics();
@@ -442,41 +442,41 @@ pub fn run(
     crate::constheap::install(&hash, image.base());
     crate::vehpool::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::spinfix::install(&hash, image.base());
-    // Room for twice the things of the world made in full (`VICTORYX_OBJECT_ROOM`), and the
+    // Room for twice the things of the world made in full (`REVIVE_OBJECT_ROOM`), and the
     // places where the title ends or stands still over what its code does not look at
-    // (`VICTORYX_TITLE_ENDS`). Build 1.0.2.1 only; each compares the code it goes by first.
+    // (`REVIVE_TITLE_ENDS`). Build 1.0.2.1 only; each compares the code it goes by first.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::object_room::install(&hash, image.base()) };
     // SAFETY: as above.
     unsafe { crate::title_ends::install(&hash, image.base()) };
-    // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
+    // Direct 1:1 mouse camera (`REVIVE_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::vehicle::install(&hash, image.base()) };
     // Waking the title's job workers at its main thread's task-graph joins
-    // (`VICTORYX_JOIN_WAKE`, auto-on at 12+ logical threads; 0 disables).
+    // (`REVIVE_JOIN_WAKE`, auto-on at 12+ logical threads; 0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::joinwake::install(&hash, image.base()) };
-    // The title's thread priorities retuned (`VICTORYX_TITLE_PRIO=lmb`, off by
+    // The title's thread priorities retuned (`REVIVE_TITLE_PRIO=lmb`, off by
     // default), on the known build only.
     vx_hle::modules::placement::title_prio::install(&hash, image.base());
     // The render thread's fence poll asleep on the fence instead of spinning
-    // `Sleep(0)` (`VICTORYX_FENCE_POLL_SLEEP=1`, off by default); every byte is
+    // `Sleep(0)` (`REVIVE_FENCE_POLL_SLEEP=1`, off by default); every byte is
     // compared first.
     if vx_gpu::fence::poll_sleep() {
         let size = image.info().size_of_image as usize;
         // Its sleeps on the fence are counted where its `Sleep(0)` is
-        // (`VICTORYX_CARD_TIMES`), so the time at the fence compares.
+        // (`REVIVE_CARD_TIMES`), so the time at the fence compares.
         vx_gpu::fence::set_poll_place(vx_loader::fence_poll::SLEEP_PLACE);
         // SAFETY: the mapped title image; no title thread runs yet.
         unsafe { vx_loader::fence_poll::install(image.base(), size, vx_gpu::fence::wait_polled) };
     }
-    // Opt-in user-space SysDependency WaitOnAddress futex (`VICTORYX_JOB_FUTEX=1`),
+    // Opt-in user-space SysDependency WaitOnAddress futex (`REVIVE_JOB_FUTEX=1`),
     // installed after `joinwake` so both compose cleanly.
     crate::hooks::job_futex(&hash, image.base());
-    // The benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`; nothing of
+    // The benchmark harness (`REVIVE_BENCH`, `REVIVE_BENCH_COORDS`; nothing of
     // it without them): the title's task-queue function calls ours first,
     // after every hook of ReVIve's (it compares the function's first bytes
     // and leaves anything else alone), then the harness's thread starts.
@@ -509,7 +509,7 @@ pub fn run(
     Ok(())
 }
 
-/// The folder compiled pipelines are kept in: `VICTORYX_PIPELINE_CACHE_DIR`,
+/// The folder compiled pipelines are kept in: `REVIVE_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
@@ -517,10 +517,10 @@ pub fn run(
 fn pipelines_dir(cfg: &vx_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use vx_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = vx_hle::settings::layer_value(settings, "pipeline_cache_dir");
-    let env = std::env::var_os("VICTORYX_PIPELINE_CACHE_DIR");
+    let env = std::env::var_os("REVIVE_PIPELINE_CACHE_DIR");
     if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
         let by = match from {
-            PipelinesFrom::Env => "VICTORYX_PIPELINE_CACHE_DIR".to_owned(),
+            PipelinesFrom::Env => "REVIVE_PIPELINE_CACHE_DIR".to_owned(),
             PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
         };
         match cache_dir_at(&dir) {
@@ -529,7 +529,7 @@ fn pipelines_dir(cfg: &vx_core::Config, settings: &Path) -> Result<std::path::Pa
                 println!(
                     "pipelines      kept in {} (from {by}){}",
                     dir.display(),
-                    if fixed { "; fixed by the environment: pipeline_cache_dir (VICTORYX_PIPELINE_CACHE_DIR)" } else { "" }
+                    if fixed { "; fixed by the environment: pipeline_cache_dir (REVIVE_PIPELINE_CACHE_DIR)" } else { "" }
                 );
                 return Ok(dir);
             }
@@ -542,9 +542,9 @@ fn pipelines_dir(cfg: &vx_core::Config, settings: &Path) -> Result<std::path::Pa
     cfg.cache_subdir("pipelines")
 }
 
-/// Whether warmed graphics pipelines stay resident: `VICTORYX_KEEP_GRAPHICS_PIPELINES`
+/// Whether warmed graphics pipelines stay resident: `REVIVE_KEEP_GRAPHICS_PIPELINES`
 /// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
-/// trimmed, as `VICTORYX_PRELOAD` is: cmd's `set VICTORYX_KEEP_GRAPHICS_PIPELINES=1 && ...`
+/// trimmed, as `REVIVE_PRELOAD` is: cmd's `set REVIVE_KEEP_GRAPHICS_PIPELINES=1 && ...`
 /// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
 /// still off, and is now said.
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
@@ -557,7 +557,7 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
         _ => {
             tracing::warn!(
                 value = ?value,
-                "VICTORYX_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
+                "REVIVE_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
             );
             false
         }
@@ -631,7 +631,7 @@ fn bvh_builder(image: &vx_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unless `VICTORYX_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
+/// Unless `REVIVE_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
 /// by DLSS, FSR or DittoSR (`vx_gpu::dlss`, `vx_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
@@ -698,7 +698,7 @@ fn dlss(hash: &str, image: &vx_loader::LoadedImage) -> Result<()> {
     // never called.
     for (symbol, entry) in imports {
         image.hook_import(DLL, symbol, entry)?;
-        tracing::debug!("hook: {symbol} (VICTORYX_UPSCALER)");
+        tracing::debug!("hook: {symbol} (REVIVE_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Frame generation goes by the upscaler dispatch's inputs.
@@ -904,7 +904,7 @@ mod loader_lock_tests {
     }
 }
 
-/// What `VICTORYX_PROMPTS` asks for.
+/// What `REVIVE_PROMPTS` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptsAsked {
     /// `auto`, and unset, empty or unknown: chosen at start.
@@ -915,7 +915,7 @@ enum PromptsAsked {
     Forced(vx_game::prompts::Style),
 }
 
-/// `VICTORYX_PROMPTS`, as [`vx_core::switch::word`] reads it.
+/// `REVIVE_PROMPTS`, as [`vx_core::switch::word`] reads it.
 fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     use vx_game::prompts::Style;
     let words = [
@@ -929,7 +929,7 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "kb",
         "xbox",
     ];
-    match vx_core::switch::word_in("VICTORYX_PROMPTS", value, &words) {
+    match vx_core::switch::word_in("REVIVE_PROMPTS", value, &words) {
         Some("xbox") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
@@ -937,8 +937,8 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
-/// The prompt style `VICTORYX_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`VICTORYX_CONTROLS=mnk`) or no controller is
+/// The prompt style `REVIVE_PROMPTS=auto` picks, once at start: key caps when
+/// mouse & keyboard is asked for (`REVIVE_CONTROLS=mnk`) or no controller is
 /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
 /// prompts (`None`).
 fn auto_prompt_style() -> Option<vx_game::prompts::Style> {
@@ -960,7 +960,7 @@ fn auto_prompt_style() -> Option<vx_game::prompts::Style> {
             Some(vx_game::prompts::Style::PlayStation) => "PlayStation",
             None => "Xbox",
         },
-        "prompts: VICTORYX_PROMPTS=auto picked the button style"
+        "prompts: REVIVE_PROMPTS=auto picked the button style"
     );
     style
 }
@@ -1060,29 +1060,29 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| vx_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
-        ("controls", "VICTORYX_CONTROLS", |v| match v {
+        ("controls", "REVIVE_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
             _ => None,
         }),
-        ("prompts", "VICTORYX_PROMPTS", |v| match v {
+        ("prompts", "REVIVE_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
             "keys" => Some("keys"),
             _ => None,
         }),
-        ("ds_triggers", "VICTORYX_DS_TRIGGERS", |v| match v {
+        ("ds_triggers", "REVIVE_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
             _ => None,
         }),
-        ("ds_trigger_strength", "VICTORYX_DS_TRIGGER_STRENGTH", |v| match v {
+        ("ds_trigger_strength", "REVIVE_DS_TRIGGER_STRENGTH", |v| match v {
             "medium" => Some("medium"),
             "weak" => Some("weak"),
             "off" => Some("off"),
             _ => None,
         }),
-        ("ds_lightbar", "VICTORYX_DS_LIGHTBAR", |v| match v {
+        ("ds_lightbar", "REVIVE_DS_LIGHTBAR", |v| match v {
             "off" => Some("off"),
             "blue" => Some("blue"),
             "red" => Some("red"),
@@ -1091,12 +1091,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "white" => Some("white"),
             _ => None,
         }),
-        ("ds_haptics", "VICTORYX_DS_HAPTICS", |v| match v {
+        ("ds_haptics", "REVIVE_DS_HAPTICS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
             _ => None,
         }),
-        ("haptics_gain", "VICTORYX_HAPTICS_GAIN_DB", |v| match v {
+        ("haptics_gain", "REVIVE_HAPTICS_GAIN_DB", |v| match v {
             "0" => Some("0"),
             "4" => Some("4"),
             "6" => Some("6"),
@@ -1106,45 +1106,45 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "14" => Some("14"),
             _ => None,
         }),
-        ("mfg_unlocker", "VICTORYX_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "VICTORYX_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-        ("mip_bias", "VICTORYX_MIP_BIAS", |v| match v {
+        ("mfg_unlocker", "REVIVE_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+        ("fg_backend", "REVIVE_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("mip_bias", "REVIVE_MIP_BIAS", |v| match v {
             "auto" => Some("auto"),
             "auto-soft" => Some("auto-soft"),
             "-0.5" => Some("-0.5"),
             "-1.0" => Some("-1.0"),
             _ => None,
         }),
-        ("fsr_version", "VICTORYX_FSR_VERSION", |v| match v {
+        ("fsr_version", "REVIVE_FSR_VERSION", |v| match v {
             "4" => Some("4"),
             "3.1" => Some("3.1"),
             "2.3" => Some("2.3"),
             _ => None,
         }),
-        ("xefg_queue", "VICTORYX_XEFG_QUEUE", |v| (v == "graphics").then_some("graphics")),
-        ("perf_overlay", "VICTORYX_PERF_OVERLAY", |v| match v {
+        ("xefg_queue", "REVIVE_XEFG_QUEUE", |v| (v == "graphics").then_some("graphics")),
+        ("perf_overlay", "REVIVE_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
             _ => None,
         }),
-        ("advisor", "VICTORYX_NO_ADVISOR", |v| (v == "0").then_some("1")),
-        ("stretch", "VICTORYX_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "VICTORYX_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
-        ("panel_corner", "VICTORYX_PANEL_CORNER", |v| match v {
+        ("advisor", "REVIVE_NO_ADVISOR", |v| (v == "0").then_some("1")),
+        ("stretch", "REVIVE_STRETCH", |v| (v == "1").then_some("1")),
+        ("display_mode", "REVIVE_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("panel_corner", "REVIVE_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
             "bottom-right" => Some("bottom-right"),
             _ => None,
         }),
-        ("panel_opacity", "VICTORYX_PANEL_OPACITY", |v| match v {
+        ("panel_opacity", "REVIVE_PANEL_OPACITY", |v| match v {
             "0" => Some("0"),
             "25" => Some("25"),
             "75" => Some("75"),
             "100" => Some("100"),
             _ => None,
         }),
-        ("panel_small_detail", "VICTORYX_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-        ("panel_scale", "VICTORYX_PANEL_SCALE", |v| match v {
+        ("panel_small_detail", "REVIVE_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_scale", "REVIVE_PANEL_SCALE", |v| match v {
             "50" => Some("50"),
             "60" => Some("60"),
             "70" => Some("70"),
@@ -1157,7 +1157,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "150" => Some("150"),
             _ => None,
         }),
-        ("panel_color", "VICTORYX_PANEL_COLOR", |v| match v {
+        ("panel_color", "REVIVE_PANEL_COLOR", |v| match v {
             "plum" => Some("plum"),
             "graphite" => Some("graphite"),
             "navy" => Some("navy"),
@@ -1186,10 +1186,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
 /// The performance HUD's options in the menu's file (`hud_preset = ...` and the rest,
-/// `vx_gpu::overlay::hud::config::KEYS`), given to the HUD as one variable, `VICTORYX_HUD`
+/// `vx_gpu::overlay::hud::config::KEYS`), given to the HUD as one variable, `REVIVE_HUD`
 /// (`preset=...;anchor=...`), unless the environment sets it.
 fn hud_from_menu(value: &dyn Fn(&str) -> Option<String>) {
-    if std::env::var_os("VICTORYX_HUD").is_some() {
+    if std::env::var_os("REVIVE_HUD").is_some() {
         return;
     }
     let spec = hud_spec(|key| value(&format!("hud_{key}")));
@@ -1197,12 +1197,12 @@ fn hud_from_menu(value: &dyn Fn(&str) -> Option<String>) {
         return;
     }
     // SAFETY: at the start, before any thread of ours reads the environment.
-    unsafe { std::env::set_var("VICTORYX_HUD", &spec) };
-    vx_hle::settings::set_by_menu("VICTORYX_HUD");
-    println!("settings       menu: VICTORYX_HUD={spec}");
+    unsafe { std::env::set_var("REVIVE_HUD", &spec) };
+    vx_hle::settings::set_by_menu("REVIVE_HUD");
+    println!("settings       menu: REVIVE_HUD={spec}");
 }
 
-/// The `VICTORYX_HUD` value of the HUD's options `value` gives (by their keys without `hud_`):
+/// The `REVIVE_HUD` value of the HUD's options `value` gives (by their keys without `hud_`):
 /// each set one as `key=value`, `;` between.
 fn hud_spec(value: impl Fn(&str) -> Option<String>) -> String {
     vx_gpu::overlay::hud::config::KEYS
@@ -1234,7 +1234,7 @@ fn the_huds_menu_keys_become_one_variable_the_hud_reads() {
     assert_eq!(c.anchor, vx_gpu::overlay::hud::config::Anchor::BottomRight);
 }
 
-/// `VICTORYX_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// `REVIVE_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); ReVIve
 /// feeds the heartbeat while a draw waits for its pipeline, but a stall
@@ -1244,14 +1244,14 @@ fn the_huds_menu_keys_become_one_variable_the_hud_reads() {
 /// set again every half second, as the title may clear it while it starts.
 /// Off by default: with it a real hang stays a hang instead of ending.
 fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
-    if !std::env::var("VICTORYX_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+    if !std::env::var("REVIVE_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
         return;
     }
     let Some(flag) = vx_loader::watchdog_quit_flag(base, hash) else {
-        eprintln!("VICTORYX_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        eprintln!("REVIVE_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
         return;
     };
-    eprintln!("VICTORYX_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    eprintln!("REVIVE_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
     let started = std::thread::Builder::new().name("vx-watchdog-off".to_owned()).spawn(move || loop {
         // SAFETY: a byte of the image's writable data (the flag the
         // watchdog reads), found by `watchdog_quit_flag`.
@@ -1260,7 +1260,7 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
         std::thread::sleep(std::time::Duration::from_millis(500));
     });
     if let Err(error) = started {
-        eprintln!("VICTORYX_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+        eprintln!("REVIVE_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
 }
 

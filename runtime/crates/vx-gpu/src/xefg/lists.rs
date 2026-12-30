@@ -1,5 +1,5 @@
 //! XeFG's interpolation on a dedicated high-priority compute queue (default;
-//! `VICTORYX_XEFG_QUEUE=graphics` keeps it on the graphics queue): re-types
+//! `REVIVE_XEFG_QUEUE=graphics` keeps it on the graphics queue): re-types
 //! known `libxess_fg.dll` interpolation command allocators and lists from
 //! `DIRECT` to `COMPUTE` while leaving upload and present lists `DIRECT`.
 //!

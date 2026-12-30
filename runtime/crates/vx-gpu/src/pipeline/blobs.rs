@@ -114,7 +114,7 @@ struct Store {
     retained: Mutex<Retained>,
     /// The most bytes `retained` holds ([`retain`]): [`retained_cap_now`]
     /// for the run's store, given outright by tests so that none of them
-    /// depends on `VICTORYX_PIPELINE_BLOBS_MEMORY_MB` in the environment.
+    /// depends on `REVIVE_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
 }
 
@@ -126,11 +126,11 @@ struct Retained {
     bytes: u64,
 }
 
-/// What [`retain`] holds at most when `VICTORYX_PIPELINE_BLOBS_MEMORY_MB` is not set.
+/// What [`retain`] holds at most when `REVIVE_PIPELINE_BLOBS_MEMORY_MB` is not set.
 const RETAINED_MB_DEFAULT: u64 = 1024;
 
 /// What the blobs retained in process may take, in bytes
-/// (`VICTORYX_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
+/// (`REVIVE_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
 /// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
 /// kept 4.9 GB of blobs it would mostly never read again.
 fn retained_cap(value: Option<&str>) -> u64 {
@@ -142,7 +142,7 @@ fn retained_cap(value: Option<&str>) -> u64 {
 
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(std::env::var("VICTORYX_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
+    *CAP.get_or_init(|| retained_cap(std::env::var("REVIVE_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
 }
 
 /// Retains `blob` under `name` in `map` for this process, the oldest
@@ -240,7 +240,7 @@ fn store() -> Option<&'static Store> {
 }
 
 /// Whether compiled pipelines are kept on disk and loaded from there
-/// (`VICTORYX_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
+/// (`REVIVE_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
 /// without a blob and none is kept, while the lists of the title's
 /// creations are still read and written. Under Wine with Mesa RADV on
 /// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
@@ -248,15 +248,15 @@ fn store() -> Option<&'static Store> {
 fn blobs_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = blobs_switch(std::env::var("VICTORYX_PIPELINE_BLOBS").ok().as_deref());
+        let on = blobs_switch(std::env::var("REVIVE_PIPELINE_BLOBS").ok().as_deref());
         if !on {
-            tracing::info!("pipeline blobs: off (VICTORYX_PIPELINE_BLOBS=0), every pipeline is made anew");
+            tracing::info!("pipeline blobs: off (REVIVE_PIPELINE_BLOBS=0), every pipeline is made anew");
         }
         on
     })
 }
 
-/// `VICTORYX_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
+/// `REVIVE_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
 /// other value keeps them.
 fn blobs_switch(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
@@ -832,7 +832,7 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
-/// ReVIve, `VICTORYX_WARM_FROM_BLOBS=1`: at the menu's warm-up, a pipeline
+/// ReVIve, `REVIVE_WARM_FROM_BLOBS=1`: at the menu's warm-up, a pipeline
 /// whose blob is on disk is created from it too instead of passed over.
 /// The driver's own shader cache is kept per program (AMD keys it by the
 /// executable), so a program started from a new place, or a new build,
@@ -842,7 +842,7 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Created here, the driver compiles or loads them while input is held.
 pub(crate) fn warm_from_blobs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_WARM_FROM_BLOBS").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+    *ON.get_or_init(|| std::env::var("REVIVE_WARM_FROM_BLOBS").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
 }
 
 /// Pipelines not created because their entry was there ([`unless_on_disk`])

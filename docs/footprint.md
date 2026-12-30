@@ -50,7 +50,7 @@ With the escapes and timestamps removed, the logs before and after are identical
 
 ## Looked at and left alone
 
-- **`env-filter`** brings in `regex-automata`, but `VICTORYX_LOG` and `RUST_LOG` depend on its syntax.
+- **`env-filter`** brings in `regex-automata`, but `REVIVE_LOG` and `RUST_LOG` depend on its syntax.
   Replacing it needs a code change.
 - **`blake3`, `iced-x86`, `object`, `zlib-rs`, `libdeflate-sys`, `lz4_flex`, `mimalloc`** already have
   no optional default beyond `std`, or have their defaults switched off.

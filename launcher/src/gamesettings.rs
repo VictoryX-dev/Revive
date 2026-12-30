@@ -312,7 +312,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("auto", "auto"), ("mnk", "keyboard & mouse"), ("pad", "gamepad")],
         default: "auto",
         keep: false,
-        first: Some("VICTORYX_CONTROLS"),
+        first: Some("REVIVE_CONTROLS"),
     },
     StartOption {
         key: "prompts",
@@ -327,7 +327,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         ],
         default: "auto",
         keep: false,
-        first: Some("VICTORYX_PROMPTS"),
+        first: Some("REVIVE_PROMPTS"),
     },
     StartOption {
         key: "ds_triggers",
@@ -337,7 +337,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("auto", "auto"), ("1", "on"), ("0", "off")],
         default: "auto",
         keep: false,
-        first: Some("VICTORYX_DS_TRIGGERS"),
+        first: Some("REVIVE_DS_TRIGGERS"),
     },
     StartOption {
         key: "ds_trigger_strength",
@@ -351,7 +351,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         ],
         default: "strong",
         keep: false,
-        first: Some("VICTORYX_DS_TRIGGER_STRENGTH"),
+        first: Some("REVIVE_DS_TRIGGER_STRENGTH"),
     },
     StartOption {
         key: "ds_lightbar",
@@ -368,7 +368,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         ],
         default: "dynamic",
         keep: false,
-        first: Some("VICTORYX_DS_LIGHTBAR"),
+        first: Some("REVIVE_DS_LIGHTBAR"),
     },
     StartOption {
         key: "ds_haptics",
@@ -377,7 +377,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("auto", "auto"), ("1", "on"), ("0", "off")],
         default: "auto",
         keep: false,
-        first: Some("VICTORYX_DS_HAPTICS"),
+        first: Some("REVIVE_DS_HAPTICS"),
     },
     StartOption {
         key: "ds_speaker_volume",
@@ -407,7 +407,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         ],
         default: "8",
         keep: false,
-        first: Some("VICTORYX_HAPTICS_GAIN_DB"),
+        first: Some("REVIVE_HAPTICS_GAIN_DB"),
     },
     StartOption {
         key: "mfg_unlocker",
@@ -417,7 +417,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: OFF_ON,
         default: "0",
         keep: false,
-        first: Some("VICTORYX_MFG_UNLOCKER"),
+        first: Some("REVIVE_MFG_UNLOCKER"),
     },
     StartOption {
         key: "fg_backend",
@@ -427,7 +427,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("ngx", "own"), ("streamline", "Streamline")],
         default: "ngx",
         keep: false,
-        first: Some("VICTORYX_FG_BACKEND"),
+        first: Some("REVIVE_FG_BACKEND"),
     },
     StartOption {
         key: "mip_bias",
@@ -443,7 +443,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         ],
         default: "off",
         keep: false,
-        first: Some("VICTORYX_MIP_BIAS"),
+        first: Some("REVIVE_MIP_BIAS"),
     },
     StartOption {
         key: "fsr_version",
@@ -452,7 +452,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("auto", "auto"), ("4", "FSR 4"), ("3.1", "FSR 3.1"), ("2.3", "FSR 2.3")],
         default: "auto",
         keep: false,
-        first: Some("VICTORYX_FSR_VERSION"),
+        first: Some("REVIVE_FSR_VERSION"),
     },
     StartOption {
         key: "xefg_queue",
@@ -461,7 +461,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("compute", "compute queue"), ("graphics", "graphics queue")],
         default: "compute",
         keep: false,
-        first: Some("VICTORYX_XEFG_QUEUE"),
+        first: Some("REVIVE_XEFG_QUEUE"),
     },
     StartOption {
         key: "perf_overlay",
@@ -472,7 +472,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("0", "off"), ("mini", "compact"), ("1", "on")],
         default: "0",
         keep: false,
-        first: Some("VICTORYX_PERF_OVERLAY"),
+        first: Some("REVIVE_PERF_OVERLAY"),
     },
     StartOption {
         key: "advisor",
@@ -481,7 +481,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("1", "on"), ("0", "off")],
         default: "1",
         keep: false,
-        first: Some("VICTORYX_NO_ADVISOR"),
+        first: Some("REVIVE_NO_ADVISOR"),
     },
     StartOption {
         key: "display_mode",
@@ -490,7 +490,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: &[("windowed", "windowed"), ("borderless", "borderless")],
         default: "windowed",
         keep: false,
-        first: Some("VICTORYX_DISPLAY_MODE"),
+        first: Some("REVIVE_DISPLAY_MODE"),
     },
     StartOption {
         key: "stretch",
@@ -499,7 +499,7 @@ pub const START_OPTIONS: &[StartOption] = &[
         values: OFF_ON,
         default: "0",
         keep: false,
-        first: Some("VICTORYX_STRETCH"),
+        first: Some("REVIVE_STRETCH"),
     },
     StartOption {
         key: "stream_budget",

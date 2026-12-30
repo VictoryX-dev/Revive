@@ -20,7 +20,7 @@
 //!
 //! An update is applied on the title's thread that submits it, as the
 //! call's result is known before it returns; how long each took, and on
-//! which thread, is in the log. With `VICTORYX_SAVE_BACKGROUND=1` (off by
+//! which thread, is in the log. With `REVIVE_SAVE_BACKGROUND=1` (off by
 //! default) it is applied on a thread of ours instead, the call pending
 //! until then ([`order`]); every other save access waits for the updates
 //! submitted before it, so each still sees what it would have seen.
@@ -81,7 +81,7 @@ const READABLE: usize = 100;
 static SAVES: Mutex<()> = Mutex::new(());
 
 /// The lock for a save access, after the updates submitted before it are
-/// applied (`VICTORYX_SAVE_BACKGROUND`; none are pending otherwise).
+/// applied (`REVIVE_SAVE_BACKGROUND`; none are pending otherwise).
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     order::ORDER.wait_for_submitted();
     applying_lock()
@@ -479,7 +479,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 
 /// Whether thread `tid` is the title's main thread, for the update's log
 /// line: `yes`/`no` once the join wake identified it (`main`), `unknown`
-/// before that or with `VICTORYX_JOIN_WAKE=0`.
+/// before that or with `REVIVE_JOIN_WAKE=0`.
 fn on_main_thread(tid: u32, main: Option<u32>) -> &'static str {
     match main {
         Some(main) if main == tid => "yes",

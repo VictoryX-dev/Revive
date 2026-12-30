@@ -817,7 +817,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
         if limit != vx_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
                 limit,
-                "VICTORYX_SHADER_LOOP_LIMIT: translated loops stop sooner"
+                "REVIVE_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
         let mut hash = blake3::Hasher::new();
@@ -852,7 +852,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
             u8::from(vx_shader::emit::loop_exit()),
             u8::from(vx_shader::emit::join_edges()),
             u8::from(vx_shader::emit::exact_opt()),
-            // `VICTORYX_MESH_WAVE32` takes effect only on an RDNA 4 card, which the rest
+            // `REVIVE_MESH_WAVE32` takes effect only on an RDNA 4 card, which the rest
             // does not tell apart from other AMD cards
             u8::from(vx_shader::emit::mesh_wave32_asked() && vx_shader::emit::host_amd_rdna4()),
             u8::from(vx_shader::emit::pixel_wave_skip_enabled()),
@@ -861,7 +861,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
             // static_rules_for already feeds the resolved profile (including
             // wildcard overrides) into each entry's key. Changing one shader
             // should keep translations for every unaffected program usable.
-            if name == "VICTORYX_SHADER_PROFILES" {
+            if name == "REVIVE_SHADER_PROFILES" {
                 continue;
             }
             hash.update(name.as_bytes());
@@ -872,7 +872,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
             hash.update(&[0]);
         }
         if let Some(value) = vx_shader::emit::no_live_quads_key() {
-            hash.update(b"VICTORYX_NO_LIVE_QUADS=");
+            hash.update(b"REVIVE_NO_LIVE_QUADS=");
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }

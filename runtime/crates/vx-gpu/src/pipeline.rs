@@ -74,7 +74,7 @@ pub(crate) struct Shader {
     /// ([`Shader::lists_translated`]).
     lists: OnceLock<Option<Translated>>,
     /// Lazily computed static full-overwrite proof for compute shaders
-    /// (`crate::twin_overwrite`, `VICTORYX_TWIN_OVERWRITE_SKIP`).
+    /// (`crate::twin_overwrite`, `REVIVE_TWIN_OVERWRITE_SKIP`).
     overwrite: OnceLock<crate::twin_overwrite::ComputeOverwriteProfile>,
 }
 
@@ -236,7 +236,7 @@ impl Shader {
     }
 
     /// Lazily computed static full-overwrite profile for compute shaders
-    /// (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+    /// (`REVIVE_TWIN_OVERWRITE_SKIP`).
     pub(crate) fn overwrite_profile(&self) -> &crate::twin_overwrite::ComputeOverwriteProfile {
         self.overwrite
             .get_or_init(|| crate::twin_overwrite::analyze_container(self.stage, &self.container))
@@ -285,9 +285,9 @@ impl Shader {
                     done = Ok(t);
                     without = true;
                 }
-                // `VICTORYX_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                // `REVIVE_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORYX_SHADER_SAVE") {
+                if let Some(dir) = std::env::var_os("REVIVE_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
@@ -803,14 +803,14 @@ pub(crate) fn bound(this: This) {
 
 /// List method, at a list's setting of `this` (before its draws or
 /// dispatches ask for it with [`host_pipeline`]): its host pipeline is asked
-/// for now, without waiting (`make::ask_ahead`, `VICTORYX_PIPELINE_ASK_AHEAD`),
+/// for now, without waiting (`make::ask_ahead`, `REVIVE_PIPELINE_ASK_AHEAD`),
 /// so the pipelines one list misses are made at the same time on the workers
 /// rather than one after another at each draw. Never waits, never skips or
 /// changes a draw: the draw still waits for its pipeline as before.
 ///
 /// Once per title pipeline: after the first ask it is made, or asked for at
 /// the draw's priority and kept once made. The structure builder's and the
-/// skipped ones (`VICTORYX_SKIP_PIPELINES`) are never made, so never asked.
+/// skipped ones (`REVIVE_SKIP_PIPELINES`) are never made, so never asked.
 /// Only where the title's watchdog is fed (`make::ask_ahead`).
 pub(crate) fn ask_ahead(this: This) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -891,7 +891,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             } else {
                 tracing::warn!(
                     hash,
-                    "VICTORYX_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
+                    "REVIVE_SKIP_PIPELINES: expects 16-digit shader hashes, this one is ignored"
                 );
                 None
             }
@@ -902,7 +902,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORYX_SKIP_PIPELINES").unwrap_or_default();
+        let value = std::env::var("REVIVE_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() || shaders.iter().any(|shader| shader.cull || shader.is_shadow()) {
@@ -1229,7 +1229,7 @@ mod split;
 mod waited;
 
 /// The title presented a frame: the lane made in play stands back after a
-/// slow one (`make::note_present`, `VICTORYX_WARM_BACKOFF_MS`).
+/// slow one (`make::note_present`, `REVIVE_WARM_BACKOFF_MS`).
 pub(crate) fn note_present() {
     make::note_present();
 }
@@ -1339,7 +1339,7 @@ pub fn save_pipeline_cache() {
     make::end_play_lane();
     blobs::end();
     blobs::save_created();
-    // What first draws waited for in this run (`VICTORYX_WARM_BY_WAITS`).
+    // What first draws waited for in this run (`REVIVE_WARM_BY_WAITS`).
     waited::save();
     // How much of the waits in play was reading blobs from disk.
     make::say_wait_reads();

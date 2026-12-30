@@ -7,20 +7,20 @@
 //! touch new memory. Walking our own process directly via `NtGetNextThread`
 //! allocates nothing and incurs zero page faults.
 //!
-//! `VICTORYX_OWN_THREADS` (default on): when set to `0`/`off` or where the host
+//! `REVIVE_OWN_THREADS` (default on): when set to `0`/`off` or where the host
 //! does not export `NtGetNextThread`, [`each`] returns `false` so callers fall
 //! back to a Toolhelp snapshot.
 
 use std::sync::OnceLock;
 
-/// Whether threads are enumerated via `NtGetNextThread` (`VICTORYX_OWN_THREADS`, default on).
+/// Whether threads are enumerated via `NtGetNextThread` (`REVIVE_OWN_THREADS`, default on).
 fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on_unless_off("VICTORYX_OWN_THREADS");
+        let on = crate::switch::on_unless_off("REVIVE_OWN_THREADS");
         tracing::info!(
             on,
-            "threads: this process's are asked of it alone (VICTORYX_OWN_THREADS)"
+            "threads: this process's are asked of it alone (REVIVE_OWN_THREADS)"
         );
         on
     })

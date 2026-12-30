@@ -7,7 +7,7 @@
 //! independent CPU-visible VRAM path for those NVIDIA configurations.
 //!
 //! Opt-in via the F10 menu (`nvapi_cvv = on` in `settings.ini`, takes effect on next start) or
-//! `VICTORYX_CVV=1` (off by default; when off, `nvapi64.dll` is not loaded and default behaviour is
+//! `REVIVE_CVV=1` (off by default; when off, `nvapi64.dll` is not loaded and default behaviour is
 //! unchanged).
 
 use std::ffi::c_void;
@@ -97,7 +97,7 @@ fn parse_env_bool(value: &str) -> Option<bool> {
 }
 
 fn cvv_asked() -> bool {
-    if let Ok(v) = std::env::var("VICTORYX_CVV")
+    if let Ok(v) = std::env::var("REVIVE_CVV")
         && let Some(parsed) = parse_env_bool(&v)
     {
         return parsed;
@@ -152,7 +152,7 @@ pub(crate) fn has_expanded_bar(total: u64) -> bool {
 }
 
 /// Total bytes of NVAPI CPU-visible video memory reported for `device`, cached once per process.
-/// Opt-in via F10 (`nvapi_cvv = on`) or `VICTORYX_CVV=1`.
+/// Opt-in via F10 (`nvapi_cvv = on`) or `REVIVE_CVV=1`.
 pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
     static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
     *TOTAL.get_or_init(|| {

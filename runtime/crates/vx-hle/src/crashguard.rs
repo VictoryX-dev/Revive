@@ -1,6 +1,6 @@
 //! Guards in the title's code against objects the PC's memory no longer
-//! holds as the console's would (`VICTORYX_CHILD_GUARD`), and against an
-//! object the title frees twice (`VICTORYX_SR_DESTROY_GUARD`, [`install_sr_destroy`]).
+//! holds as the console's would (`REVIVE_CHILD_GUARD`), and against an
+//! object the title frees twice (`REVIVE_SR_DESTROY_GUARD`, [`install_sr_destroy`]).
 //!
 //! A composite entity (children in an array at +0x170, their count at
 //! +0x16C) passes its state on to each child with a virtual call
@@ -68,14 +68,14 @@ fn on(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
-/// Places the child guard (`VICTORYX_CHILD_GUARD`, on unless `0`).
+/// Places the child guard (`REVIVE_CHILD_GUARD`, on unless `0`).
 ///
 /// # Safety
 /// `base` is the mapped title image of the build `blake3_hex` names, and no
 /// title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if !on(std::env::var("VICTORYX_CHILD_GUARD").ok().as_deref()) {
-        tracing::info!("child guard: off (VICTORYX_CHILD_GUARD=0)");
+    if !on(std::env::var("REVIVE_CHILD_GUARD").ok().as_deref()) {
+        tracing::info!("child guard: off (REVIVE_CHILD_GUARD=0)");
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
@@ -154,15 +154,15 @@ unsafe extern "C" fn sr_destroying(_: *mut vx_loader::callhook::Regs) {
     }
 }
 
-/// Places the subrender destroy guard (`VICTORYX_SR_DESTROY_GUARD`, on
+/// Places the subrender destroy guard (`REVIVE_SR_DESTROY_GUARD`, on
 /// unless `0`).
 ///
 /// # Safety
 /// `base` is the mapped title image of the build `blake3_hex` names, and no
 /// title thread runs yet.
 pub unsafe fn install_sr_destroy(blake3_hex: &str, base: usize) {
-    if !on(std::env::var("VICTORYX_SR_DESTROY_GUARD").ok().as_deref()) {
-        tracing::info!("subrender destroy guard: off (VICTORYX_SR_DESTROY_GUARD=0)");
+    if !on(std::env::var("REVIVE_SR_DESTROY_GUARD").ok().as_deref()) {
+        tracing::info!("subrender destroy guard: off (REVIVE_SR_DESTROY_GUARD=0)");
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {

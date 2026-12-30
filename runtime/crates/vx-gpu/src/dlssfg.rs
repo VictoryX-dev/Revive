@@ -430,10 +430,10 @@ fn parse_camera_cut_reset_var(name: &str) -> bool {
 
 /// Whether engine camera-cut / motion-discontinuity detection forces a
 /// temporal reset across upscalers and frame generation
-/// (`VICTORYX_CAMERA_CUT_RESET`, default on).
+/// (`REVIVE_CAMERA_CUT_RESET`, default on).
 pub(crate) fn camera_cut_reset_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_camera_cut_reset_var("VICTORYX_CAMERA_CUT_RESET"))
+    *ON.get_or_init(|| parse_camera_cut_reset_var("REVIVE_CAMERA_CUT_RESET"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -585,7 +585,7 @@ mod camera_cut_tests {
 
     #[test]
     fn camera_cut_reset_honors_disable_switch() {
-        const VAR: &str = "VICTORYX_TEST_CAMERA_CUT_RESET_SWITCH";
+        const VAR: &str = "REVIVE_TEST_CAMERA_CUT_RESET_SWITCH";
         // SAFETY: test-exclusive environment variable name.
         unsafe { std::env::remove_var(VAR) };
         assert!(parse_camera_cut_reset_var(VAR));
@@ -692,14 +692,14 @@ fn available_dlss() -> Result<u32, String> {
 }
 
 /// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
-/// `folder_named` is whether `VICTORYX_DLSS_PATH` names a model folder
+/// `folder_named` is whether `REVIVE_DLSS_PATH` names a model folder
 /// (`crate::dlss::model_folder`); without one NGX has the program's own.
 fn models_place(folder_named: bool) -> &'static str {
     let named = folder_named;
     if named {
-        "the model folder VICTORYX_DLSS_PATH"
+        "the model folder REVIVE_DLSS_PATH"
     } else {
-        "revive-runtime.exe's folder, as VICTORYX_DLSS_PATH names no model folder"
+        "revive-runtime.exe's folder, as REVIVE_DLSS_PATH names no model folder"
     }
 }
 
@@ -891,7 +891,7 @@ mod dlssg_version_tests {
         );
         assert!(
             note.ends_with(
-                "in the model folder VICTORYX_DLSS_PATH; the nvngx_dlssg.dll loaded is version 310.2.1.0"
+                "in the model folder REVIVE_DLSS_PATH; the nvngx_dlssg.dll loaded is version 310.2.1.0"
             ),
             "{note}"
         );
@@ -903,19 +903,19 @@ mod dlssg_version_tests {
             count_note(None, false, || "its version is not known".to_owned()).expect("a note");
         assert!(
             note.ends_with(
-                "nvngx_dlssg.dll in revive-runtime.exe's folder, as VICTORYX_DLSS_PATH names no model folder; its version is not known"
+                "nvngx_dlssg.dll in revive-runtime.exe's folder, as REVIVE_DLSS_PATH names no model folder; its version is not known"
             ),
             "{note}"
         );
-        assert!(!note.contains("the model folder VICTORYX_DLSS_PATH"), "{note}");
+        assert!(!note.contains("the model folder REVIVE_DLSS_PATH"), "{note}");
     }
 
     #[test]
     fn the_models_place_is_the_folder_named_or_the_programs_own() {
-        assert_eq!(models_place(true), "the model folder VICTORYX_DLSS_PATH");
+        assert_eq!(models_place(true), "the model folder REVIVE_DLSS_PATH");
         assert_eq!(
             models_place(false),
-            "revive-runtime.exe's folder, as VICTORYX_DLSS_PATH names no model folder"
+            "revive-runtime.exe's folder, as REVIVE_DLSS_PATH names no model folder"
         );
     }
 
@@ -1161,7 +1161,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         crate::barriers::bracket_in_list(list, &depth_copy, crate::barriers::ACCESS_COPY_SOURCE),
         crate::barriers::bracket_in_list(list, &vectors_copy, crate::barriers::ACCESS_COPY_SOURCE),
     ) else {
-        // Under `VICTORYX_KEEP_SRV_LAYOUT=1`, skip the input copy when this list
+        // Under `REVIVE_KEEP_SRV_LAYOUT=1`, skip the input copy when this list
         // did not establish the layout of depth/vectors rather than guessing.
         record_pending_for(title_list, None);
         return;
@@ -1169,7 +1169,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::cardzones::own(list, CARD_INPUTS);
     to_copy.extend(v_to);
     back_from_copy.extend(v_back);
-    // When `VICTORYX_KEEP_SRV_LAYOUT` is active, title textures (`rest().is_none()`)
+    // When `REVIVE_KEEP_SRV_LAYOUT` is active, title textures (`rest().is_none()`)
     // are bracketed into `LAYOUT_COPY_SOURCE` below; report the matching read
     // state (`DEPTH_READ` or `NON_PIXEL_SHADER_RESOURCE`) to `uses` so diagnostics
     // match the actual layout.
@@ -1295,7 +1295,7 @@ pub(crate) fn submitted(lists: &[This]) {
             let mut submitted = held(&SUBMITTED);
             let mut item = item;
             // A dispatch no present took: its reset still counts; and a missed one before it
-            // (with `VICTORYX_FG_CARRY_RESET`) breaks the run as a reset does.
+            // (with `REVIVE_FG_CARRY_RESET`) breaks the run as a reset does.
             carry_reset(submitted.as_mut(), &mut item, carries_misses(), |i| &mut i.reset);
             *submitted = Some(item);
         }
@@ -1310,11 +1310,11 @@ fn take_submitted() -> Option<Inputs> {
 }
 
 /// Whether a missed upscaler dispatch before the present of the same frame makes the
-/// dispatch after it a reset (`VICTORYX_FG_CARRY_RESET`, on unless `0`/`off`). Off: as
+/// dispatch after it a reset (`REVIVE_FG_CARRY_RESET`, on unless `0`/`off`). Off: as
 /// before, the miss is forgotten when a dispatch follows it.
 fn carries_misses() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "VICTORYX_FG_CARRY_RESET", "frame generation: a missed upscale before a present resets the next")
+    crate::perf_flags::env_bool(&ON, "REVIVE_FG_CARRY_RESET", "frame generation: a missed upscale before a present resets the next")
 }
 
 /// What was submitted before `next` and not taken by a present (`previous`: `None` when
@@ -2736,7 +2736,7 @@ fn to_try(
     (generator == Generator::Dlss).then(|| {
         format!(
             "another version of nvngx_dlssg.dll in {} ({}), or another generator: \
-             VICTORYX_FRAME_GENERATOR=fsr, mvfg or ditto, or the layer's menu (with none named, FSR takes over where it \
+             REVIVE_FRAME_GENERATOR=fsr, mvfg or ditto, or the layer's menu (with none named, FSR takes over where it \
              can)",
             models_place(folder_named),
             dlssg_version()
@@ -2775,7 +2775,7 @@ mod give_up_tests {
         .expect("advice");
         assert!(
             said.starts_with(
-                "another version of nvngx_dlssg.dll in the model folder VICTORYX_DLSS_PATH (the nvngx_dlssg.dll loaded \
+                "another version of nvngx_dlssg.dll in the model folder REVIVE_DLSS_PATH (the nvngx_dlssg.dll loaded \
                  is version 310.2.1.0), or another generator"
             ),
             "{said}"
@@ -2785,7 +2785,7 @@ mod give_up_tests {
             "{said}"
         );
         assert!(
-            said.contains("VICTORYX_FRAME_GENERATOR=fsr, mvfg or ditto"),
+            said.contains("REVIVE_FRAME_GENERATOR=fsr, mvfg or ditto"),
             "{said}"
         );
     }
@@ -2798,7 +2798,7 @@ mod give_up_tests {
         .expect("advice");
         assert!(
             said.starts_with(
-                "another version of nvngx_dlssg.dll in revive-runtime.exe's folder, as VICTORYX_DLSS_PATH names no model folder (its \
+                "another version of nvngx_dlssg.dll in revive-runtime.exe's folder, as REVIVE_DLSS_PATH names no model folder (its \
                  version is not known), or another generator"
             ),
             "{said}"
@@ -3176,7 +3176,7 @@ pub(crate) fn present(
             // not double the next frame's steps.
             p.interval = next_interval(p.interval, p.step, std::mem::take(&mut p.seed));
         } else {
-            // A hitch with the gap cut off (`VICTORYX_FG_GAP_CUT=0`): the steps keep
+            // A hitch with the gap cut off (`REVIVE_FG_GAP_CUT=0`): the steps keep
             // the frame time from before it, and the frame after it is not blended
             // with the one before it. With the gap cut on, the gap above covers it.
             tracing::debug!(step_ms = p.step.as_secs_f64() * 1e3, "frame generation: a hitch kept out of the frame time");
@@ -3746,18 +3746,18 @@ pub(crate) fn before_resize() {
 }
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`VICTORYX_FG_PACE_MADE`, on unless `0`) or at the
+/// the first generated one (`REVIVE_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("REVIVE_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A step between the title's presents longer than this is a hitch (a
 /// streaming or pipeline stall, the window let go), not its frame time.
 const HITCH_STEP: Duration = Duration::from_millis(100);
 
-/// `VICTORYX_FG_HITCH_RESET` (on unless `0`/`off`/`false`/`no`): a step over
+/// `REVIVE_FG_HITCH_RESET` (on unless `0`/`off`/`false`/`no`): a step over
 /// [`HITCH_STEP`] is kept out of the frame time the generated pictures are
 /// spaced by, and the frame after it starts the generation anew. Before, half
 /// of such a step went into it: after a 150 ms stall at 50 fps the title's
@@ -3768,7 +3768,7 @@ fn hitch_reset() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
-            std::env::var("VICTORYX_FG_HITCH_RESET").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            std::env::var("REVIVE_FG_HITCH_RESET").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
             Some("0" | "off" | "false" | "no")
         )
     })
@@ -3798,17 +3798,17 @@ fn next_interval(interval: Duration, step: Duration, seed: bool) -> Duration {
 }
 
 /// Whether frames are not generated to after a gap in the title's presents, or while its
-/// window is out of focus (`VICTORYX_FG_GAP_CUT`, on unless `0`/`off`).
+/// window is out of focus (`REVIVE_FG_GAP_CUT`, on unless `0`/`off`).
 fn gap_cut() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "VICTORYX_FG_GAP_CUT", "frame generation: no generation across gaps over 100 ms or out of focus")
+    crate::perf_flags::env_bool(&ON, "REVIVE_FG_GAP_CUT", "frame generation: no generation across gaps over 100 ms or out of focus")
 }
 
-/// Whether frames off the title's rhythm are not generated to (`VICTORYX_FG_CADENCE_GATE`, on
+/// Whether frames off the title's rhythm are not generated to (`REVIVE_FG_CADENCE_GATE`, on
 /// unless `0`/`off`).
 fn cadence_gate() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "VICTORYX_FG_CADENCE_GATE", "frame generation: off-rhythm frames shown as they are")
+    crate::perf_flags::env_bool(&ON, "REVIVE_FG_CADENCE_GATE", "frame generation: off-rhythm frames shown as they are")
 }
 
 /// The longest step between the title's presents that frames are still generated across.

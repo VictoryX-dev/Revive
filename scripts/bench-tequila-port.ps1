@@ -8,7 +8,7 @@
                     `BENCH <label> <value> <unit>` lines the bench tests print. Reports median and
                     p95 (nearest rank) per label.
   -Suite translate  Builds `victory` in a base worktree (-BaseRef) and in the current tree, then
-                    for VICTORYX_HOST_MAX_WAVE 32 and 64 runs
+                    for REVIVE_HOST_MAX_WAVE 32 and 64 runs
                     `revive-runtime translate --jobs 8 <GamePath>` -Runs times. Reports wall-time
                     median and total emitted DXIL bytes, base vs head. -CountOps adds a
                     case-sensitive substring count per op name over all dumped files (of the
@@ -40,7 +40,7 @@
   directory (CARGO_TARGET_DIR + "-bench-base-<sha>" when set), so base and head never share an
   exe. The script throws if both would resolve to the same directory.
   The replacement shaders build.rs compiles into <tree>\runtime\target\shader-replace are handed
-  to each exe through VICTORYX_SHADER_REPLACE (unless the caller has set that variable).
+  to each exe through REVIVE_SHADER_REPLACE (unless the caller has set that variable).
 
   Numbers from this script are NOT gameplay numbers. Evidence classes:
   "synthetic micro-benchmark" (micro) and "offline translate" (translate).
@@ -308,15 +308,15 @@ function Measure-RawLoads([string]$dump, [string[]]$names, [int]$wave) {
 }
 
 function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tree, [string]$shaders) {
-    $env:VICTORYX_HOST_MAX_WAVE = "$wave"
+    $env:REVIVE_HOST_MAX_WAVE = "$wave"
     # build.rs compiles the replacement shaders into <tree>\runtime\target\shader-replace whatever
     # the target directory is; the exe looks for them beside its own target directory, so name
-    # them for it (unless the caller chose VICTORYX_SHADER_REPLACE, 0/off included).
+    # them for it (unless the caller chose REVIVE_SHADER_REPLACE, 0/off included).
     if ($null -eq $script:callerShaderReplace -and $shaders -ne '' -and (Test-Path -LiteralPath $shaders)) {
-        $env:VICTORYX_SHADER_REPLACE = $shaders
+        $env:REVIVE_SHADER_REPLACE = $shaders
     }
-    $env:VICTORYX_EMIT_DUMP = $null
-    Remove-Item Env:VICTORYX_EMIT_DUMP -ErrorAction SilentlyContinue
+    $env:REVIVE_EMIT_DUMP = $null
+    Remove-Item Env:REVIVE_EMIT_DUMP -ErrorAction SilentlyContinue
     $times = New-Object System.Collections.Generic.List[double]
     for ($i = 1; $i -le $Runs; $i++) {
         $code = 0
@@ -329,7 +329,7 @@ function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tre
     New-Item -ItemType Directory -Path $dump | Out-Null
     $keep = $false
     try {
-        $env:VICTORYX_EMIT_DUMP = $dump
+        $env:REVIVE_EMIT_DUMP = $dump
         $code = Invoke-Quiet $exe @('translate', '--jobs', '8', '--list', $game)
         if ($code -ne 0) { throw "translate --list failed (exit $code) for $tree tree, wave $wave, dump run." }
         $files = @(Get-ChildItem -Path $dump -File -Filter '*.dxil')
@@ -349,7 +349,7 @@ function Measure-Translate([string]$exe, [int]$wave, [string]$game, [string]$tre
         $keep = $Disasm -ne ''
     }
     finally {
-        Remove-Item Env:VICTORYX_EMIT_DUMP -ErrorAction SilentlyContinue
+        Remove-Item Env:REVIVE_EMIT_DUMP -ErrorAction SilentlyContinue
         if (-not $keep) { Remove-Item -Recurse -Force -LiteralPath $dump -ErrorAction SilentlyContinue }
     }
     $kept = if ($keep) { $dump } else { '' }
@@ -457,13 +457,13 @@ function Invoke-TranslateRuns([string]$baseTree, [string]$baseSha) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine((Get-Header 'offline translate'))
     [void]$sb.AppendLine()
-    [void]$sb.AppendLine("Base: $BaseRef ($baseSha), head: $headLabel. Wall time is the median of $Runs run(s) of translate --jobs 8; DXIL bytes are the summed size of the VICTORYX_EMIT_DUMP files from one --list run.")
+    [void]$sb.AppendLine("Base: $BaseRef ($baseSha), head: $headLabel. Wall time is the median of $Runs run(s) of translate --jobs 8; DXIL bytes are the summed size of the REVIVE_EMIT_DUMP files from one --list run.")
     [void]$sb.AppendLine()
     [void]$sb.AppendLine('| wave | metric | base | head | delta |')
     [void]$sb.AppendLine('|---|---|---|---|---|')
-    $saved = $env:VICTORYX_HOST_MAX_WAVE
-    $savedDump = $env:VICTORYX_EMIT_DUMP
-    $script:callerShaderReplace = $env:VICTORYX_SHADER_REPLACE
+    $saved = $env:REVIVE_HOST_MAX_WAVE
+    $savedDump = $env:REVIVE_EMIT_DUMP
+    $script:callerShaderReplace = $env:REVIVE_SHADER_REPLACE
     try {
         foreach ($wave in 32, 64) {
             $b = Measure-Translate $baseExe $wave $GamePath "base" (Join-Path $baseTree 'runtime\target\shader-replace')
@@ -500,12 +500,12 @@ function Invoke-TranslateRuns([string]$baseTree, [string]$baseSha) {
         }
     }
     finally {
-        if ($null -eq $saved) { Remove-Item Env:VICTORYX_HOST_MAX_WAVE -ErrorAction SilentlyContinue }
-        else { $env:VICTORYX_HOST_MAX_WAVE = $saved }
+        if ($null -eq $saved) { Remove-Item Env:REVIVE_HOST_MAX_WAVE -ErrorAction SilentlyContinue }
+        else { $env:REVIVE_HOST_MAX_WAVE = $saved }
         # (Measure-Translate clears it for the timed runs and points it at a dump dir for one.)
-        if ($null -eq $script:callerShaderReplace) { Remove-Item Env:VICTORYX_SHADER_REPLACE -ErrorAction SilentlyContinue }
-        if ($null -eq $savedDump) { Remove-Item Env:VICTORYX_EMIT_DUMP -ErrorAction SilentlyContinue }
-        else { $env:VICTORYX_EMIT_DUMP = $savedDump }
+        if ($null -eq $script:callerShaderReplace) { Remove-Item Env:REVIVE_SHADER_REPLACE -ErrorAction SilentlyContinue }
+        if ($null -eq $savedDump) { Remove-Item Env:REVIVE_EMIT_DUMP -ErrorAction SilentlyContinue }
+        else { $env:REVIVE_EMIT_DUMP = $savedDump }
     }
     Write-Report $sb.ToString().TrimEnd()
 }

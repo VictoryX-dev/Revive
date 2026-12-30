@@ -57,7 +57,7 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `VICTORYX_HDR=1` and the display is in HDR), 2: disabled (SDR).
+/// 1: enabled (HDR10 when `REVIVE_HDR=1` and the display is in HDR), 2: disabled (SDR).
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
     if let Some([min, max, max_full]) = vx_gpu::hdr::display_info() {
         if !info.is_null() {

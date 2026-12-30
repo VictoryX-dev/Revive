@@ -225,13 +225,13 @@ pub(crate) fn submitted(this: This, value: u64) {
     fence(this).submitted.fetch_max(value, Ordering::AcqRel);
 }
 
-/// `VICTORYX_FENCE_POLL_SLEEP`: `1`, `on`, `true` or `yes`; read once. With
+/// `REVIVE_FENCE_POLL_SLEEP`: `1`, `on`, `true` or `yes`; read once. With
 /// it the title's fence poll sleeps on the fence (`vx_loader::fence_poll`,
 /// [`wait_polled`]).
 pub fn poll_sleep() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_FENCE_POLL_SLEEP")
+        std::env::var("REVIVE_FENCE_POLL_SLEEP")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
@@ -296,7 +296,7 @@ static POLL_PLACE: AtomicUsize = AtomicUsize::new(0);
 
 /// Where in the title the poll [`wait_polled`] serves calls `Sleep(0)`
 /// from (`vx_loader::fence_poll::SLEEP_PLACE`): its sleeps on the fence
-/// are counted there with `VICTORYX_CARD_TIMES`.
+/// are counted there with `REVIVE_CARD_TIMES`.
 pub fn set_poll_place(at: usize) {
     POLL_PLACE.store(at, Ordering::Relaxed);
 }

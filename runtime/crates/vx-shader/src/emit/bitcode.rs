@@ -157,7 +157,7 @@ pub(crate) mod fmf {
     pub const SAFE_FAST: u8 = 0x19;
     /// Full LLVM 3.7 `fast` (`UnsafeAlgebra | nnan | ninf | nsz | arcp` = `0x1f`):
     /// emitted on non-strict `f32` `Add`/`Sub`/`Mul` when full fast-FP is
-    /// explicitly enabled (`VICTORYX_AMD_FAST_FP=1`).
+    /// explicitly enabled (`REVIVE_AMD_FAST_FP=1`).
     pub const FAST: u8 = 0x1f;
 }
 
@@ -248,7 +248,7 @@ pub(crate) struct Module {
     /// `waveReadLaneFirst` instruction ids emitted for AMD `heap_first_lane` that
     /// `fold_uniform_wave_reads` must preserve for the driver (guard from `Androtim/MiniXS` #660).
     pub(crate) pinned_wave_reads: std::collections::HashSet<u32>,
-    /// `VICTORYX_EXACT_OPT`: the integer upper bounds may use the exact range facts
+    /// `REVIVE_EXACT_OPT`: the integer upper bounds may use the exact range facts
     /// ([`Module::with_exact_ranges`]: `or`/`xor` as a sum, lane reads, loop counters bounded by
     /// their exit tests, `firstbitlo` of a value never 0), where a caller asks for them; and
     /// the rewrites of a raw view's shift guard (`share_view_shift_bounds` of its select form,
@@ -269,13 +269,13 @@ pub(crate) struct Module {
     /// Keep the non-uniform flag on `dx.op.createHandleFromHeap` intact on AMD hosts
     /// (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
     pub(crate) keep_non_uniform: bool,
-    /// Selective fast-FP mode (`VICTORYX_AMD_FAST_FP=1`; off unless asked for):
+    /// Selective fast-FP mode (`REVIVE_AMD_FAST_FP=1`; off unless asked for):
     /// emits LLVM `fast` (`0x1f`) on non-strict `f32` `Add`/`Sub`/`Mul` and enables
     /// non-strict `fmul + fadd -> FMad` contraction (`VGLALALA/vodka-rdna` `c9d5ed1f`,
     /// GPL-3.0-or-later).
     pub(crate) fast_fp: bool,
     /// The f32 facts also see a bitcast of an `i32` select or phi of constants
-    /// ([`Module::bitcast_k_choices`]). Set for `VICTORYX_EXACT_OPT`, and never with
+    /// ([`Module::bitcast_k_choices`]). Set for `REVIVE_EXACT_OPT`, and never with
     /// fast-FP: there a guard the facts newly fold away could let the `FMad` contraction (or
     /// the driver, on `fast` operations) fuse a multiply it could not fuse before, which
     /// changes bits.
@@ -299,7 +299,7 @@ pub(crate) struct Module {
     /// `PRESSURE_SAFE_PASSES` without re-hoisting loop invariants (`-licm`) or
     /// widening cross-block live ranges (`-gvn`, `-early-cse`, `-reassociate`).
     pub(crate) preserve_vgpr_pressure: bool,
-    /// `VICTORYX_WAVE_UNIFORM_OPT` as this module takes it, and whether the
+    /// `REVIVE_WAVE_UNIFORM_OPT` as this module takes it, and whether the
     /// host is NVIDIA's for it (`None`: as the process says).
     wave_uniform: Option<(bool, bool)>,
     consts: Vec<(Ty, Const)>,
@@ -2384,7 +2384,7 @@ impl Module {
         successors(self.blocks[b].term)
     }
 
-    /// `VICTORYX_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi
+    /// `REVIVE_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi
     /// and no instruction that only jumps on (the lowering gives every forward edge into a
     /// join a block of its own, for what it computes on that edge, and most stay empty) is
     /// left out: the block before it goes straight on and the target's phis name that block.
@@ -2510,7 +2510,7 @@ impl Module {
         calls.len()
     }
 
-    /// `VICTORYX_LIMIT_EXIT` (`lower::limit_exit`): a loop whose one back edge
+    /// `REVIVE_LIMIT_EXIT` (`lower::limit_exit`): a loop whose one back edge
     /// leaves for `abort` at the iteration limit (`br (count + 1 < limit),
     /// header, abort`, `count` a join of the header) tests the count at its
     /// first exit every pass goes through (a branch in the loop, above the

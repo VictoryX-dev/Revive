@@ -1,5 +1,5 @@
 //! Menus and loading screens at a screen's rate, not the card's
-//! (`VICTORYX_LOADING_REST`, on: 125 pictures a second). Ported from Xiaohu
+//! (`REVIVE_LOADING_REST`, on: 125 pictures a second). Ported from Xiaohu
 //! (GPL-3.0-or-later; its `XIAOHU_NO_WORLD_FPS`).
 //!
 //! Where no world has been drawn for [`WORLD_STAYS`], a present waits until the
@@ -17,19 +17,19 @@
 //! second after one, and a picture that took longer than 8 ms anyway does not
 //! wait.
 //!
-//! **Benchmarks are never held**: with `VICTORYX_BENCH` set at all,
-//! `VICTORYX_BENCH_COORDS=1` or `VICTORYX_BENCH_CSV` the switch is off, whatever
+//! **Benchmarks are never held**: with `REVIVE_BENCH` set at all,
+//! `REVIVE_BENCH_COORDS=1` or `REVIVE_BENCH_CSV` the switch is off, whatever
 //! it says (as `vx_hle::bench::enabled`, which this crate cannot call, and
 //! stricter).
 //!
-//! `VICTORYX_LOADING_REST=0`/`off`: at full speed, as before; a number: so
+//! `REVIVE_LOADING_REST=0`/`off`: at full speed, as before; a number: so
 //! many a second (30 to 240). The switch goes once the default was seen to cost
 //! no load time on the launcher's runs, as it did not where it came from.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const SWITCH: &str = "VICTORYX_LOADING_REST";
+const SWITCH: &str = "REVIVE_LOADING_REST";
 /// The rate unasked.
 const MENU_FPS: u32 = 125;
 /// A world drawn so short a time ago is still there.
@@ -55,12 +55,12 @@ pub(crate) fn fps_of(value: Option<&str>) -> Option<u32> {
     }
 }
 
-/// Whether a benchmark is asked for, by `var`: `VICTORYX_BENCH` there at all,
-/// `VICTORYX_BENCH_COORDS=1`, or `VICTORYX_BENCH_CSV` naming somewhere.
+/// Whether a benchmark is asked for, by `var`: `REVIVE_BENCH` there at all,
+/// `REVIVE_BENCH_COORDS=1`, or `REVIVE_BENCH_CSV` naming somewhere.
 fn benchmarking(var: impl Fn(&str) -> Option<String>) -> bool {
-    var("VICTORYX_BENCH").is_some()
-        || var("VICTORYX_BENCH_COORDS").is_some_and(|v| v.trim() == "1")
-        || var("VICTORYX_BENCH_CSV").is_some_and(|v| !v.trim().is_empty())
+    var("REVIVE_BENCH").is_some()
+        || var("REVIVE_BENCH_COORDS").is_some_and(|v| v.trim() == "1")
+        || var("REVIVE_BENCH_CSV").is_some_and(|v| !v.trim().is_empty())
 }
 
 /// The least time from one present without a world to the next; `None`: any.
@@ -278,12 +278,12 @@ mod tests {
             benchmarking(move |name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()))
         };
         assert!(!with(&[]));
-        assert!(with(&[("VICTORYX_BENCH", "builtin:smoke")]));
-        assert!(with(&[("VICTORYX_BENCH", "")]), "set at all");
-        assert!(with(&[("VICTORYX_BENCH_COORDS", "1")]));
-        assert!(!with(&[("VICTORYX_BENCH_COORDS", "0")]));
-        assert!(with(&[("VICTORYX_BENCH_CSV", "frames.csv")]));
-        assert!(!with(&[("VICTORYX_BENCH_CSV", " ")]));
+        assert!(with(&[("REVIVE_BENCH", "builtin:smoke")]));
+        assert!(with(&[("REVIVE_BENCH", "")]), "set at all");
+        assert!(with(&[("REVIVE_BENCH_COORDS", "1")]));
+        assert!(!with(&[("REVIVE_BENCH_COORDS", "0")]));
+        assert!(with(&[("REVIVE_BENCH_CSV", "frames.csv")]));
+        assert!(!with(&[("REVIVE_BENCH_CSV", " ")]));
         for asked in [None, Some("1"), Some("240")] {
             assert_eq!(interval_of(asked, true), None, "{asked:?}");
         }

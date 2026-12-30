@@ -247,7 +247,7 @@ fn quad_report(frames: f64) {
     );
 }
 
-/// `VICTORYX_NIGHT_WINDOW_BARRIER` (on by default; `0`/`off` = no wait):
+/// `REVIVE_NIGHT_WINDOW_BARRIER` (on by default; `0`/`off` = no wait):
 /// after a dispatch of `CS_DistanceWindowEmissivesCulling`, a global barrier
 /// so its compute writes (the visibility list and draw arguments of the lit
 /// windows) are ordered before later work on the queue
@@ -454,7 +454,7 @@ pub(crate) fn promoted_srv_report(frames: f64) {
     let s: [f64; 12] = std::array::from_fn(|i| PROMOTED_SRV_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if s.iter().sum::<f64>() > 0.0 {
         tracing::info!(
-            "promoted root SRVs (VICTORYX_CARD_TIMES), per frame: fed_direct={:.1} fed_pad_cpu={:.1} fed_pad_gpu={:.1} \
+            "promoted root SRVs (REVIVE_CARD_TIMES), per frame: fed_direct={:.1} fed_pad_cpu={:.1} fed_pad_gpu={:.1} \
              cache_hit={:.1} upload_direct={:.1} upload_padded={:.1} shadow_direct={:.1} shadow_pad_gpu={:.1} \
              shadow_pad_cpu={:.1} const_direct={:.1} const_padded={:.1} zeros={:.1}",
             s[0], s[1], s[11], s[2], s[3], s[4], s[5], s[6], s[10], s[7], s[8], s[9]
@@ -464,7 +464,7 @@ pub(crate) fn promoted_srv_report(frames: f64) {
         std::array::from_fn(|i| PROMOTED_TABLE_SRV_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if t.iter().sum::<f64>() > 0.0 {
         tracing::info!(
-            "promoted table SRVs space2 (VICTORYX_CARD_TIMES), per frame: raw_fed_hit={:.1} raw_fed_new={:.1} \
+            "promoted table SRVs space2 (REVIVE_CARD_TIMES), per frame: raw_fed_hit={:.1} raw_fed_new={:.1} \
              raw_staged={:.1} raw_cache={:.1} raw_other={:.1} tex_quick={:.1} tex_take={:.1} tex_other={:.1} \
              null_empty={:.1} shape_mismatch={:.1}",
             t[0], t[1], t[2], t[9], t[3], t[4], t[5], t[6], t[7], t[8]
@@ -473,7 +473,7 @@ pub(crate) fn promoted_srv_report(frames: f64) {
     let m: [f64; 16] = std::array::from_fn(|i| PROMOTED_MORE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if m.iter().sum::<f64>() > 0.0 {
         tracing::info!(
-            "promoted bundles, table UAVs and sampler tables (VICTORYX_CARD_TIMES), per frame: bundle_hit={:.1} \
+            "promoted bundles, table UAVs and sampler tables (REVIVE_CARD_TIMES), per frame: bundle_hit={:.1} \
              bundle_made={:.1} bundle_views_copied={:.1} uav_bound={:.1} uav_null={:.1} \
              (null_slot={:.1} live_mismatch={:.1}) srv_live_mismatch={:.1} sampler_tables={:.1} \
              sampler_moved={:.1} uav_no_root={:.2} uav_outside_table={:.2} uav_no_record={:.2} \
@@ -619,7 +619,7 @@ pub(crate) struct State {
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
     /// Whether `OMSetRenderTargets` currently has a synthesized read-only DSV
-    /// bound for a depth-read-only pipeline (`VICTORYX_READ_ONLY_DSV`, default ON)
+    /// bound for a depth-read-only pipeline (`REVIVE_READ_ONLY_DSV`, default ON)
     /// while the title's original DSV was `DEPTH_WRITE`.
     depth_bound_ro: bool,
     /// Whether the currently bound depth view has an explicit host `D3D12_DEPTH_STENCIL_VIEW_DESC`
@@ -1205,7 +1205,7 @@ impl PromotedStageCache {
 
 fn promoted_stage_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| opt_flag("VICTORYX_PROMOTED_STAGE_CACHE"))
+    *ON.get_or_init(|| opt_flag("REVIVE_PROMOTED_STAGE_CACHE"))
 }
 
 /// Marker error when a card-only promoted source lacks a covering shadow copy.
@@ -1449,7 +1449,7 @@ const MEMO_SLOTS: usize = 64;
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
 /// (`crate::descriptor::stage::buffer_seq`: every change of what `find`
 /// answers for an address is told, `crate::shadow`; with
-/// `VICTORYX_BUFFER_SEQ_ISOLATE=1` texture events are not counted there, as
+/// `REVIVE_BUFFER_SEQ_ISOLATE=1` texture events are not counted there, as
 /// they change no buffer copy), in the frame it was given in.
 /// Emptied when the count moves or the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
@@ -2034,12 +2034,12 @@ const LASTS_SHIFT: u32 = 27;
 const UNBUILT: u32 = 1 << 24;
 
 /// Whether a build leaves the entries its stage does not read unbuilt ([`UNBUILT`];
-/// `VICTORYX_UNBUILT=0`: every entry is found at its build, as before).
+/// `REVIVE_UNBUILT=0`: every entry is found at its build, as before).
 fn unbuilt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("VICTORYX_UNBUILT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
-        tracing::info!(on, "view tables: entries no stage of a build reads are found at their first read (VICTORYX_UNBUILT)");
+        let on = !std::env::var("REVIVE_UNBUILT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(on, "view tables: entries no stage of a build reads are found at their first read (REVIVE_UNBUILT)");
         on
     })
 }
@@ -2053,14 +2053,14 @@ fn parse_global_table_shadow(value: Option<&str>) -> bool {
 }
 
 /// Whether persistent global descriptor tables share a cross-thread, cross-list
-/// frame-half shadow snapshot (`VICTORYX_GLOBAL_TABLE_SHADOW`, default ON).
+/// frame-half shadow snapshot (`REVIVE_GLOBAL_TABLE_SHADOW`, default ON).
 fn global_table_shadow_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_GLOBAL_TABLE_SHADOW");
+        let on = vx_core::switch::on_unless_off("REVIVE_GLOBAL_TABLE_SHADOW");
         tracing::info!(
             on,
-            "view tables: cross-list persistent global table shadow cache (VICTORYX_GLOBAL_TABLE_SHADOW)"
+            "view tables: cross-list persistent global table shadow cache (REVIVE_GLOBAL_TABLE_SHADOW)"
         );
         on
     })
@@ -2962,12 +2962,12 @@ fn parse_parallel_heap_pass(value: Option<&str>) -> bool {
     })
 }
 
-/// `VICTORYX_PARALLEL_HEAP_PASS` (default on; `0`/`off`/`false`/`no` falls
+/// `REVIVE_PARALLEL_HEAP_PASS` (default on; `0`/`off`/`false`/`no` falls
 /// back to serial).
 #[cfg(not(feature = "diagnostics"))]
 fn parallel_heap_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_parallel_heap_pass(std::env::var("VICTORYX_PARALLEL_HEAP_PASS").ok().as_deref()))
+    *ON.get_or_init(|| parse_parallel_heap_pass(std::env::var("REVIVE_PARALLEL_HEAP_PASS").ok().as_deref()))
 }
 
 #[cfg(any(not(feature = "diagnostics"), test))]
@@ -5556,7 +5556,7 @@ impl State {
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
-            // (`VICTORYX_DROP_UNBUILT_RT=0` runs it).
+            // (`REVIVE_DROP_UNBUILT_RT=0` runs it).
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
@@ -6400,7 +6400,7 @@ impl State {
         true
     }
 
-    /// `VICTORYX_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
+    /// `REVIVE_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
     /// check in `heap_buffers` and `view_shifts` (default: on).
     #[inline]
     fn fast_heap_tables() -> bool {
@@ -7052,7 +7052,7 @@ impl State {
     }
 
     /// Evaluates deferred `twin_in` copies on `list` against the compute
-    /// dispatch `p` of `groups` thread groups about to run (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+    /// dispatch `p` of `groups` thread groups about to run (`REVIVE_TWIN_OVERWRITE_SKIP`).
     fn resolve_pending_twin_ins(&self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) {
         use crate::descriptor::View;
         use crate::twin_overwrite::{BoundView, evaluate_pending_for_dispatch};
@@ -7228,7 +7228,7 @@ impl State {
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }
 
-    /// With `VICTORYX_DUMP_DRAW_BYTES`, in a frame whose targets are dumped,
+    /// With `REVIVE_DUMP_DRAW_BYTES`, in a frame whose targets are dumped,
     /// after the draw's line in the frame's operations and before the draw:
     /// for each stage whose hash the switch names, the views its program
     /// reads, with where the host holds each one's bytes, to
@@ -7650,7 +7650,7 @@ impl State {
         text
     }
 
-    /// `VICTORYX_WATCH_PICKS` (`crate::pickwatch`): for a stage of `p` that
+    /// `REVIVE_WATCH_PICKS` (`crate::pickwatch`): for a stage of `p` that
     /// is the watched program, the slots it picks by the indices in its
     /// table, each with what the host heap holds there now, and the four
     /// floats of its constants.
@@ -8711,7 +8711,7 @@ impl State {
         // Each slot already has the same list lifetime as an individual
         // promoted table. All readability/ownership work above still runs.
         if all
-            && *RUNS.get_or_init(|| opt_flag("VICTORYX_BUNDLE_RUNS"))
+            && *RUNS.get_or_init(|| opt_flag("REVIVE_BUNDLE_RUNS"))
             && let Some(first) = contiguous_bundle(&slots)
         {
             self.bundle_scratch = slots;
@@ -8730,7 +8730,7 @@ impl State {
             let cached = self.bundle_cache.get(slots.as_slice()).copied().or_else(|| {
                 if count == 0
                     || self.bundle_cache.capacity() > 32
-                    || !*SUBRANGES.get_or_init(|| opt_flag("VICTORYX_BUNDLE_SUBRANGES"))
+                    || !*SUBRANGES.get_or_init(|| opt_flag("REVIVE_BUNDLE_SUBRANGES"))
                 {
                     return None;
                 }
@@ -8928,7 +8928,7 @@ impl State {
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let adapt = |actual| {
             matches!((base_shape, actual), (7, 2) | (0x47, 0x42))
-                && *ARRAYS.get_or_init(|| opt_flag("VICTORYX_ARRAY_VIEWS"))
+                && *ARRAYS.get_or_init(|| opt_flag("REVIVE_ARRAY_VIEWS"))
         };
         // Fast path 2: staged descriptor in `HostHeap` (`stage::quick` 1-load check).
         if staged_here
@@ -11417,7 +11417,7 @@ impl State {
                 })
             });
         // How many parts a split record is executed in; 0, none
-        // (`VICTORYX_SMART_SPLIT`: one part is enough at the largest render
+        // (`REVIVE_SMART_SPLIT`: one part is enough at the largest render
         // size seen, so the record is executed as made, as on a card that
         // runs it whole).
         let split_n = if water_split.is_some() {
@@ -11432,7 +11432,7 @@ impl State {
         };
         // Diagnostics: the parts a record is checked against
         // (`crate::indirect::record_check`): 1 for one executed as made by
-        // its count's bound or left whole by `VICTORYX_SMART_SPLIT`, and
+        // its count's bound or left whole by `REVIVE_SMART_SPLIT`, and
         // `split_n` for one that switch trims below every part, where the
         // clamp still writes the parts left out and a record past
         // `split_n` parts would lose its last groups unseen. Not for one in
@@ -11470,7 +11470,7 @@ impl State {
             }
             // The title's own record is executed where it is, in its host
             // copy, unless split in parts, expanded for Zero-GS rectangles, or
-            // sanitized on the GPU (`VICTORYX_CLAMP_INDIRECT`, default on for
+            // sanitized on the GPU (`REVIVE_CLAMP_INDIRECT`, default on for
             // NVIDIA GPUs whose command streamer halts with `0x887A0006` on
             // unfilled `0xFFFFFFFF` sentinel slots).
             let clamp_unsplit =
@@ -11526,7 +11526,7 @@ impl State {
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs; also one left whole or
-            // trimmed by `VICTORYX_SMART_SPLIT`, whose bound is the render
+            // trimmed by `REVIVE_SMART_SPLIT`, whose bound is the render
             // size. The title's record is read, not the clamp's parts.
             #[cfg(feature = "diagnostics")]
             let checked = check_parts.is_some_and(|n| {
@@ -11694,14 +11694,14 @@ fn split_report(frames: f64) {
     let asked = &crate::indirect::EXEMPT_ASKED;
     let [over, largest, tag] = [0, 1, 2].map(|i| asked[i].swap(0, Ordering::Relaxed));
     tracing::debug!(
-        "  indirect records executed as made, or in fewer parts by VICTORYX_SMART_SPLIT, that asked more groups \
+        "  indirect records executed as made, or in fewer parts by REVIVE_SMART_SPLIT, that asked more groups \
          than the host runs of them (must be 0; a program that does belongs in indirect.rs OVER, or its OverKind \
          is too small): {:.1} per frame; the most groups in x one asked: {largest}; a program one of them was of: \
          {}",
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
-    // The render-size bound of `VICTORYX_SMART_SPLIT` is what the arm's
+    // The render-size bound of `REVIVE_SMART_SPLIT` is what the arm's
     // capture compare relies on; one record past it loses groups, so say
     // it at warn level once, with the size the bound was taken from.
     let (smart, width, height) = crate::indirect::split_bound();
@@ -11709,7 +11709,7 @@ fn split_report(frames: f64) {
     if over != 0 && smart && !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             "indirect: a record asked more groups than its parts run (program {tag:08x}..., {largest} groups in x) \
-             with VICTORYX_SMART_SPLIT=1 at a largest render size of {width}x{height}; the split bound is wrong \
+             with REVIVE_SMART_SPLIT=1 at a largest render size of {width}x{height}; the split bound is wrong \
              for it, run without the switch"
         );
     }
@@ -11891,17 +11891,17 @@ fn lasts_of(steady: Option<Steady>) -> Lasts {
     steady.map_or(Lasts::Counts, Steady::lasts)
 }
 
-/// Parses `VICTORYX_READ_ONLY_DSV` (default ON unless explicitly disabled).
+/// Parses `REVIVE_READ_ONLY_DSV` (default ON unless explicitly disabled).
 fn parse_read_only_dsv(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Whether depth-read-only pipelines automatically bind a read-only DSV when
-/// the title's bound DSV was writable (`VICTORYX_READ_ONLY_DSV`, default ON),
+/// the title's bound DSV was writable (`REVIVE_READ_ONLY_DSV`, default ON),
 /// preserving hardware HiZ/HTILE without read-modify-write DB stalls.
 fn read_only_dsv_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_read_only_dsv(std::env::var("VICTORYX_READ_ONLY_DSV").ok().as_deref()))
+    *ON.get_or_init(|| parse_read_only_dsv(std::env::var("REVIVE_READ_ONLY_DSV").ok().as_deref()))
 }
 
 /// Whether a read-only DSV override should be bound for this draw. Requires
@@ -14496,7 +14496,7 @@ mod promoted_stage_cache_tests {
             .unwrap(),
         );
 
-        // Disabled (`VICTORYX_GLOBAL_TABLE_SHADOW=0`) neither publishes nor hits an existing entry.
+        // Disabled (`REVIVE_GLOBAL_TABLE_SHADOW=0`) neither publishes nor hits an existing entry.
         shadow.publish(0, std::sync::Arc::clone(&snap), false);
         assert!(shadow.lookup(0, &key, true).is_none());
 

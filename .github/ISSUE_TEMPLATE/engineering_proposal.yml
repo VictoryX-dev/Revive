@@ -19,7 +19,7 @@ body:
     id: proposal
     attributes:
       label: Proposal
-      description: The approach, the data structures or synchronization it changes, and the fallback (a VICTORYX_* switch off by default).
+      description: The approach, the data structures or synchronization it changes, and the fallback (a REVIVE_* switch off by default).
     validations:
       required: true
   - type: textarea

@@ -1,4 +1,4 @@
-//! `VICTORYX_QUAD_DERIVS` (`lower.rs` `Lower::fine_derivative`): a pixel program's difference
+//! `REVIVE_QUAD_DERIVS` (`lower.rs` `Lower::fine_derivative`): a pixel program's difference
 //! of two DPP quad reads of one value that is its fine derivative in every lane is lowered as
 //! DXIL's DerivFineX/DerivFineY, and only such a difference.
 //!
@@ -105,7 +105,7 @@ fn program(x: &Difference, y: &Difference) -> Vec<u32> {
     w
 }
 
-/// `words` as a pixel program, lowered with `VICTORYX_QUAD_DERIVS` `on` or off; with the names
+/// `words` as a pixel program, lowered with `REVIVE_QUAD_DERIVS` `on` or off; with the names
 /// of the DXIL operations it made.
 fn lower_ps(words: &[u32], on: bool) -> (lower::Lowered, Vec<String>) {
     let native = NativeProgram {
@@ -440,7 +440,7 @@ mod gpu {
         }
     }
 
-    /// Every bit of both derivatives the same with `VICTORYX_QUAD_DERIVS` as without, on the
+    /// Every bit of both derivatives the same with `REVIVE_QUAD_DERIVS` as without, on the
     /// card and on WARP: `cargo test --release -p vx-shader --lib quad_derivs -- --ignored
     /// --nocapture`. A run that passes on the host's card is what the switch waits for. On an
     /// RX 9070 XT (and WARP) it fails: NaN results differ in sign and payload (WARP: also the

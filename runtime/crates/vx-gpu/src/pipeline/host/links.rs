@@ -182,11 +182,11 @@ mod tests {
         // No real device, even when the cache build digest probes the view limits.
         assert!(crate::host::host_cell().set(None).is_ok());
         let _ = crate::shader_cache::build();
-        let dir = PathBuf::from(env::var_os("VICTORYX_LIST_BENCH_DIR").unwrap());
-        if let Some(dir) = env::var_os("VICTORYX_LINK_BENCH_CACHE") {
+        let dir = PathBuf::from(env::var_os("REVIVE_LIST_BENCH_DIR").unwrap());
+        if let Some(dir) = env::var_os("REVIVE_LINK_BENCH_CACHE") {
             crate::shader_cache::use_shader_cache(dir.into());
         }
-        let pairs: Vec<_> = env::var("VICTORYX_LINK_BENCH_PAIRS").unwrap()
+        let pairs: Vec<_> = env::var("REVIVE_LINK_BENCH_PAIRS").unwrap()
             .split_whitespace()
             .map(|pair| {
                 let (m, p) = pair.split_once(':').unwrap();

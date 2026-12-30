@@ -22,24 +22,24 @@
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
 //! session draws with. Set `keep_graphics_pipelines = on` or
-//! `VICTORYX_KEEP_GRAPHICS_PIPELINES=1` to retain those pipelines through first use.
+//! `REVIVE_KEEP_GRAPHICS_PIPELINES=1` to retain those pipelines through first use.
 //!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
-//! passes and frames read ([`Pending::lasting`]). With `VICTORYX_DEFER_CACHED_COMPUTE=1`
+//! passes and frames read ([`Pending::lasting`]). With `REVIVE_DEFER_CACHED_COMPUTE=1`
 //! and a supported title watchdog, an existing cached compute pipeline is
 //! loaded on first dispatch. Newly compiled compute pipelines stay resident.
 //!
 //! By default the title is held until every listed and created pipeline is
-//! made ([`hold_all_pipelines`], `VICTORYX_HOLD_ALL_PIPELINES`). With it `0`,
+//! made ([`hold_all_pipelines`], `REVIVE_HOLD_ALL_PIPELINES`). With it `0`,
 //! the listed graphics pipelines no draw of an earlier run asked for are left
-//! to their first draw, and with `VICTORYX_WARM_BACKGROUND=auto` made for
+//! to their first draw, and with `REVIVE_WARM_BACKGROUND=auto` made for
 //! their blobs in play, a few at a time ([`play_lane`]).
 //!
 //! A pipeline the title binds is asked for ahead of its draw ([`ask_ahead`],
-//! `VICTORYX_PIPELINE_ASK_AHEAD`): the workers start on it while the title
+//! `REVIVE_PIPELINE_ASK_AHEAD`): the workers start on it while the title
 //! records the rest of its list.
 
 use std::collections::VecDeque;
@@ -251,7 +251,7 @@ impl Pending {
         // amd 09023980 (issue #208: amdxc64.dll+0x861b9f).
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (VICTORYX_WARM_BAD=0: the list is unread)");
+            tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (REVIVE_WARM_BAD=0: the list is unread)");
             let _ = self.made.set(None);
             notify_done();
             return;
@@ -292,7 +292,7 @@ impl Pending {
         // Only defer a cached compute pipeline when dispatch is guaranteed to wait.
         // The heartbeat may not yet be installed when the first warm-up workers start.
         static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("VICTORYX_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
+            std::env::var("REVIVE_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
         });
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
@@ -308,7 +308,7 @@ impl Pending {
         // headroom dips causes visible ~0.5s base-pipeline fallbacks on dithered
         // foliage/clouds while workers rebuild them.
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), QUAD_COMMIT_LOW.load(Ordering::Relaxed));
-        // One the title created during its world's load (`VICTORYX_KEEP_WORLD_LOAD`)
+        // One the title created during its world's load (`REVIVE_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
@@ -318,7 +318,7 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature. When
-        // `VICTORYX_WARM_FROM_BLOBS=1` asks to load existing blobs into the
+        // `REVIVE_WARM_FROM_BLOBS=1` asks to load existing blobs into the
         // driver's cache, do not skip via the manifest either.
         let skip_manifest = warming && !super::blobs::warm_from_blobs();
         let expected = if skip_manifest { super::manifest::expected(&self.key) } else { None };
@@ -602,9 +602,9 @@ fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
-        // so `VICTORYX_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("VICTORYX_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("VICTORYX_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        // so `REVIVE_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
+        let preload = preload_asked(std::env::var("REVIVE_PRELOAD").ok().as_deref());
+        !preload && parse_keep_drawn_pipelines(std::env::var("REVIVE_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
 
@@ -701,7 +701,7 @@ fn drawn_set() -> &'static FxHashSet<String> {
         let drawn: FxHashSet<String> = super::created::drawn().into_iter().collect();
         tracing::info!(
             count = drawn.len(),
-            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (VICTORYX_KEEP_DRAWN_PIPELINES=0 to disable)"
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (REVIVE_KEEP_DRAWN_PIPELINES=0 to disable)"
         );
         drawn
     })
@@ -765,7 +765,7 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// Whether a pipeline `wanted` resident is kept: not while the Windows
 /// commit headroom is below the drawn-pipeline floor
 /// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
-/// ([`keeps_quad_variant`]) and of the world's load (`VICTORYX_KEEP_WORLD_LOAD`,
+/// ([`keeps_quad_variant`]) and of the world's load (`REVIVE_KEEP_WORLD_LOAD`,
 /// [`world_load_may_mark`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
@@ -865,7 +865,7 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet (all lanes).
 static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Hold-tier pipelines queued and not made yet: by default every listed and
-/// created one ([`hold_all_pipelines`]); with `VICTORYX_HOLD_ALL_PIPELINES=0`
+/// created one ([`hold_all_pipelines`]); with `REVIVE_HOLD_ALL_PIPELINES=0`
 /// only compute, drawn, quad, world, foreseen and requested ones (all of them
 /// still when no drawn set exists).
 static HOLD_WAITING: AtomicU64 = AtomicU64::new(0);
@@ -881,7 +881,7 @@ static LISTED_COUNT: AtomicU64 = AtomicU64::new(0);
 /// pipeline no earlier run had drawn). The cost is one long start after each
 /// update that changes translation (every pipeline compiled once); later
 /// starts pass the made ones over for their blobs (`super::manifest`).
-/// `VICTORYX_HOLD_ALL_PIPELINES=0` (or `VICTORYX_LAZY_PIPELINES=1`) leaves
+/// `REVIVE_HOLD_ALL_PIPELINES=0` (or `REVIVE_LAZY_PIPELINES=1`) leaves
 /// those no draw of an earlier run asked for to their first draw, as before.
 ///
 /// Ported from skuza-oss/vodka (GPL-3.0-or-later): its `prepareMode` full,
@@ -891,31 +891,31 @@ fn hold_all_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = hold_all_asked(
-            std::env::var("VICTORYX_PRELOAD").ok().as_deref(),
-            std::env::var("VICTORYX_HOLD_ALL_PIPELINES").ok().as_deref(),
-            std::env::var("VICTORYX_LAZY_PIPELINES").ok().as_deref(),
+            std::env::var("REVIVE_PRELOAD").ok().as_deref(),
+            std::env::var("REVIVE_HOLD_ALL_PIPELINES").ok().as_deref(),
+            std::env::var("REVIVE_LAZY_PIPELINES").ok().as_deref(),
         );
         if on {
             tracing::info!(
-                "pipelines (VICTORYX_HOLD_ALL_PIPELINES): every listed and created pipeline is made at the start, \
+                "pipelines (REVIVE_HOLD_ALL_PIPELINES): every listed and created pipeline is made at the start, \
                  none left to its first draw (a long first start after an update; 0 = lazy). \
                  Ported from skuza-oss/vodka (GPL-3.0-or-later)"
             );
         } else {
             tracing::info!(
-                "pipelines (VICTORYX_HOLD_ALL_PIPELINES=0): graphics pipelines no earlier run drew are left to their first draw"
+                "pipelines (REVIVE_HOLD_ALL_PIPELINES=0): graphics pipelines no earlier run drew are left to their first draw"
             );
         }
         on
     })
 }
 
-/// [`hold_all_pipelines`] from the values of `VICTORYX_PRELOAD`,
-/// `VICTORYX_HOLD_ALL_PIPELINES` and `VICTORYX_LAZY_PIPELINES`: on for a
-/// preload run; else as `VICTORYX_HOLD_ALL_PIPELINES` says (`0`, `off`,
+/// [`hold_all_pipelines`] from the values of `REVIVE_PRELOAD`,
+/// `REVIVE_HOLD_ALL_PIPELINES` and `REVIVE_LAZY_PIPELINES`: on for a
+/// preload run; else as `REVIVE_HOLD_ALL_PIPELINES` says (`0`, `off`,
 /// `false`, `no`: off; `1`, `on`, `true`, `yes`: on; case and surrounding
 /// whitespace ignored, so `0 ` from cmd is off); else off only with
-/// `VICTORYX_LAZY_PIPELINES` on, its alias for the opt-out.
+/// `REVIVE_LAZY_PIPELINES` on, its alias for the opt-out.
 fn hold_all_asked(preload: Option<&str>, hold_all: Option<&str>, lazy: Option<&str>) -> bool {
     if preload_asked(preload) {
         return true;
@@ -928,7 +928,7 @@ fn hold_all_asked(preload: Option<&str>, hold_all: Option<&str>, lazy: Option<&s
 }
 
 /// When the non-drawn `background_tier` graphics pipelines are made
-/// (`VICTORYX_WARM_BACKGROUND`).
+/// (`REVIVE_WARM_BACKGROUND`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WarmBackground {
     /// At their first draw.
@@ -939,7 +939,7 @@ enum WarmBackground {
     InPlay,
 }
 
-/// Parses `VICTORYX_WARM_BACKGROUND`: opt-in (`1`, `on`, `true`, `yes`) to
+/// Parses `REVIVE_WARM_BACKGROUND`: opt-in (`1`, `on`, `true`, `yes`) to
 /// eagerly warm non-drawn `background_tier` graphics pipelines after hold, or
 /// `auto` to make them in play ([`play_lane`]).
 fn parse_warm_background(value: Option<&str>) -> WarmBackground {
@@ -951,8 +951,8 @@ fn parse_warm_background(value: Option<&str>) -> WarmBackground {
 }
 
 /// Whether non-drawn `background_tier` graphics pipelines are eagerly queued
-/// for background warming (`VICTORYX_WARM_BACKGROUND=1`). Only matters with
-/// `VICTORYX_HOLD_ALL_PIPELINES=0` ([`hold_all_pipelines`], on by default,
+/// for background warming (`REVIVE_WARM_BACKGROUND=1`). Only matters with
+/// `REVIVE_HOLD_ALL_PIPELINES=0` ([`hold_all_pipelines`], on by default,
 /// leaves no pipeline in the background tier). There, off by default once a
 /// `drawn-pipelines.txt` history exists: ~90% of listed graphics pipelines are
 /// never drawn in play, so leaving them lazy cuts cold/update builds 5-10x and
@@ -963,14 +963,14 @@ fn parse_warm_background(value: Option<&str>) -> WarmBackground {
 fn warm_background() -> WarmBackground {
     static MODE: OnceLock<WarmBackground> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_warm_background(std::env::var("VICTORYX_WARM_BACKGROUND").ok().as_deref());
+        let mode = parse_warm_background(std::env::var("REVIVE_WARM_BACKGROUND").ok().as_deref());
         match mode {
             WarmBackground::Lazy => {}
             WarmBackground::Eager => tracing::info!(
-                "pipelines (VICTORYX_WARM_BACKGROUND): non-drawn background-tier pipelines are eagerly warmed in the background"
+                "pipelines (REVIVE_WARM_BACKGROUND): non-drawn background-tier pipelines are eagerly warmed in the background"
             ),
             WarmBackground::InPlay => tracing::info!(
-                "pipelines (VICTORYX_WARM_BACKGROUND=auto): non-drawn background-tier pipelines are made in play, a few at a time"
+                "pipelines (REVIVE_WARM_BACKGROUND=auto): non-drawn background-tier pipelines are made in play, a few at a time"
             ),
         }
         mode
@@ -979,8 +979,8 @@ fn warm_background() -> WarmBackground {
 
 /// Whether `p` belongs in the low-priority background lane rather than holding
 /// the menu or `wait_until_all_made`. None does by default
-/// ([`hold_all_pipelines`]). With `VICTORYX_HOLD_ALL_PIPELINES=0` (and no
-/// `VICTORYX_PRELOAD=1` or `keep_graphics_pipelines`), non-drawn graphics
+/// ([`hold_all_pipelines`]). With `REVIVE_HOLD_ALL_PIPELINES=0` (and no
+/// `REVIVE_PRELOAD=1` or `keep_graphics_pipelines`), non-drawn graphics
 /// pipelines do once a `drawn-pipelines.txt` history exists.
 fn is_background_tier(p: &Pending, priority: u8) -> bool {
     if priority == REQUESTED
@@ -1032,7 +1032,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let live_wait = (!holding_input()).then(Instant::now);
         start(p, REQUESTED);
         if skips_unmade_geometry(p) {
-            // `VICTORYX_ASYNC_GEOMETRY`: drawn with nothing while it is made.
+            // `REVIVE_ASYNC_GEOMETRY`: drawn with nothing while it is made.
             note_geometry_left_out(frame);
             if let Some(began) = first_wait {
                 super::waited::note(&p.key, began.elapsed());
@@ -1097,7 +1097,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// bind is no draw: `asked`, the drawn list (`super::created::note_drawn`)
 /// and the first wait's time ([`ready`]) are left to the draw that comes.
 /// A quad mask variant is left out: its draws go on with the base pipeline
-/// while it is made. `VICTORYX_PIPELINE_ASK_AHEAD=0` turns it off.
+/// while it is made. `REVIVE_PIPELINE_ASK_AHEAD=0` turns it off.
 ///
 /// A draw then waits as before ([`ready`]); nothing is skipped or drawn
 /// with another pipeline.
@@ -1164,14 +1164,14 @@ static ASKED_AHEAD: AtomicU64 = AtomicU64::new(0);
 /// Successful raises at bind time for work a worker had already taken.
 static BOOSTS_AT_BIND: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORYX_PIPELINE_ASK_AHEAD`: on unless `0`, `off`, `false` or `no`.
+/// `REVIVE_PIPELINE_ASK_AHEAD`: on unless `0`, `off`, `false` or `no`.
 fn ask_ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_ask_ahead(std::env::var("VICTORYX_PIPELINE_ASK_AHEAD").ok().as_deref());
+        let on = parse_ask_ahead(std::env::var("REVIVE_PIPELINE_ASK_AHEAD").ok().as_deref());
         if on {
             tracing::info!(
-                "pipelines (VICTORYX_PIPELINE_ASK_AHEAD): a pipeline not made yet is asked for when the title binds it, ahead of its draw"
+                "pipelines (REVIVE_PIPELINE_ASK_AHEAD): a pipeline not made yet is asked for when the title binds it, ahead of its draw"
             );
         }
         on
@@ -1182,7 +1182,7 @@ fn parse_ask_ahead(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
-/// `VICTORYX_ASYNC_GEOMETRY=1` (off by default; IT LOWERS THE PICTURE): a
+/// `REVIVE_ASYNC_GEOMETRY=1` (off by default; IT LOWERS THE PICTURE): a
 /// draw in play whose pipeline is not made yet is left out rather than
 /// waited for ([`ready`]), if the pipeline draws depth-tested to colour
 /// targets (`GraphicsState::draws_depth_tested_colour`: world geometry and
@@ -1203,10 +1203,10 @@ fn parse_ask_ahead(value: Option<&str>) -> bool {
 fn async_geometry() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_ASYNC_GEOMETRY").as_deref().map(str::trim) == Ok("1");
+        let on = std::env::var("REVIVE_ASYNC_GEOMETRY").as_deref().map(str::trim) == Ok("1");
         if on {
             tracing::warn!(
-                "pipelines (VICTORYX_ASYNC_GEOMETRY): draws of world geometry whose pipeline is still being made are \
+                "pipelines (REVIVE_ASYNC_GEOMETRY): draws of world geometry whose pipeline is still being made are \
                  left out in play; the picture differs from the console's in those frames"
             );
         }
@@ -1254,7 +1254,7 @@ fn note_geometry_left_out(frame: u64) {
             frame = *at,
             draws = *count,
             total = total - 1,
-            "pipelines: draws of geometry left out while their pipelines are made (VICTORYX_ASYNC_GEOMETRY)"
+            "pipelines: draws of geometry left out while their pipelines are made (REVIVE_ASYNC_GEOMETRY)"
         );
     }
     (*at, *count) = (frame, 1);
@@ -1268,7 +1268,7 @@ enum BudgetedWait {
 }
 
 /// A quad mask variant that is not lasting is never waited for unless
-/// `VICTORYX_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
+/// `REVIVE_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
 /// wait budget: its draw has the base pipeline meanwhile
 /// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
 /// into a target kept across frames) keeps the default wait: drawn whole
@@ -1294,7 +1294,7 @@ fn budgeted_wait(
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
-/// being made, `VICTORYX_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By
+/// being made, `REVIVE_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By
 /// default it does not: a variant not made yet is made on the thread that
 /// waits for it, the title's, a graphics compile of up to 2.7 s in one run
 /// at sea with the whole frame held. Drawn with its base pipeline meanwhile,
@@ -1303,9 +1303,9 @@ fn budgeted_wait(
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        let on = std::env::var("REVIVE_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
         if on {
-            tracing::info!("pipelines: draws wait for their quad mask variant being made (VICTORYX_QUAD_VARIANT_WAIT)");
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (REVIVE_QUAD_VARIANT_WAIT)");
         }
         on
     })
@@ -1316,16 +1316,16 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`VICTORYX_PIPELINE_WAIT_MS=<ms>`) for
+/// Opt-in per-frame wait budget (`REVIVE_PIPELINE_WAIT_MS=<ms>`) for
 /// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("VICTORYX_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = parse_wait_budget(std::env::var("REVIVE_PIPELINE_WAIT_MS").ok().as_deref());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (VICTORYX_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use opt-in per-frame wait budget (REVIVE_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -1370,7 +1370,7 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 
 /// Whether the watchdog is fed for the whole run and not only while a title
 /// thread waits for a pipeline: with GPU-based validation on
-/// (`VICTORYX_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
+/// (`REVIVE_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
 /// patches every shader, a pipeline's first use then takes a third of a
 /// second to a second with no title thread in [`wait_for`], and the
 /// world's first frame outlasts the watchdog's 30 seconds (one run
@@ -1427,7 +1427,7 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
-/// `VICTORYX_PIPELINE_WAIT_MOST_S`, off by default: the longest a draw waits
+/// `REVIVE_PIPELINE_WAIT_MOST_S`, off by default: the longest a draw waits
 /// in [`wait_for`] for a pipeline another thread makes. The title's watchdog
 /// is fed during that wait however long it is, so a compile the driver never
 /// ends holds the title for good instead of having it ended after 30 s; with
@@ -1440,12 +1440,12 @@ fn blocked_ms() -> f64 {
 fn wait_most() -> Option<Duration> {
     static MOST: OnceLock<Option<Duration>> = OnceLock::new();
     *MOST.get_or_init(|| {
-        let most = parse_wait_most(std::env::var("VICTORYX_PIPELINE_WAIT_MOST_S").ok().as_deref());
+        let most = parse_wait_most(std::env::var("REVIVE_PIPELINE_WAIT_MOST_S").ok().as_deref());
         if let Some(most) = most {
             tracing::info!(
                 s = most.as_secs(),
                 "pipelines: draws wait no longer than this for a pipeline the driver does not finish \
-                 (VICTORYX_PIPELINE_WAIT_MOST_S); compute, culling and baking still wait until it is made"
+                 (REVIVE_PIPELINE_WAIT_MOST_S); compute, culling and baking still wait until it is made"
             );
         }
         most
@@ -1471,7 +1471,7 @@ fn gives_up(lasting: bool, waited: Duration, most: Option<Duration>) -> bool {
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
 ///
-/// With `VICTORYX_PIPELINE_WAIT_MOST_S` it can end with `p` not made
+/// With `REVIVE_PIPELINE_WAIT_MOST_S` it can end with `p` not made
 /// ([`wait_most`]), and from then on does so at once.
 ///
 /// A compute pipeline is made here too, not put at the front of the queue
@@ -1539,7 +1539,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     pso = %p.key(),
                     shaders = ?p.shaders,
                     "pipeline: the driver has not finished it in all this time, its draws are left out until it has \
-                     (VICTORYX_PIPELINE_WAIT_MOST_S)"
+                     (REVIVE_PIPELINE_WAIT_MOST_S)"
                 );
                 break;
             }
@@ -2065,7 +2065,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`VICTORYX_SKIP_PIPELINES`).
+/// shaders is skipped (`REVIVE_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
@@ -2092,7 +2092,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`VICTORYX_KEEP_WORLD_LOAD`, on unless `0`; ported from
+    // kept once made (`REVIVE_KEEP_WORLD_LOAD`, on unless `0`; ported from
     // `larpcity/larp#6458`, GPL-3.0-or-later). Otherwise these are made and
     // let go with nothing asking, and the world's first frames make them again
     // at their draws (139 in the first second of one run, a 1.6 s frame).
@@ -2114,14 +2114,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     } else if warm_background() == WarmBackground::InPlay {
         defer_to_play(&p);
     }
-    // `VICTORYX_QUAD_PREWARM`: a creation before the render phases (the menu's
+    // `REVIVE_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
     // under the commit guard). Without it, on a start with no list of
     // variants (a new install) each variant's first draw finds none: drawn
     // whole with its base pipeline until the workers have made it
     // (`BudgetedWait::SkipQuadVariant`, the dithered fade-in flickering), or
-    // made on the draw thread with `VICTORYX_QUAD_VARIANT_WAIT=1`. `shared` and
+    // made on the draw thread with `REVIVE_QUAD_VARIANT_WAIT=1`. `shared` and
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
     if quad_prewarm()
@@ -2218,7 +2218,7 @@ fn under_world_load_cap(marked: u64, cap: usize) -> bool {
     usize::try_from(marked).is_ok_and(|marked| marked < cap)
 }
 
-/// Whether `VICTORYX_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
+/// Whether `REVIVE_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
 /// load: on by default unless an off word (`0`, `off`, `false`, `no`).
 fn parse_keep_world_load(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -2228,7 +2228,7 @@ fn parse_keep_world_load(value: Option<&str>) -> bool {
 
 fn keep_world_load() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_keep_world_load(std::env::var("VICTORYX_KEEP_WORLD_LOAD").ok().as_deref()))
+    *ON.get_or_init(|| parse_keep_world_load(std::env::var("REVIVE_KEEP_WORLD_LOAD").ok().as_deref()))
 }
 
 /// The detour of the title's render-phase build is placed
@@ -2279,7 +2279,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
-/// `VICTORYX_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
+/// `REVIVE_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 /// How many threads [`pretranslate_chunk_shaders`] uses for parallel shader
 /// translation: one per physical core (assuming 2-way SMT), capped at 12 so
@@ -2527,7 +2527,7 @@ fn listed() {
     progress();
 }
 
-/// `VICTORYX_QUAD_PREWARM=1`: [`listed`] and [`created`] also prewarm the quad
+/// `REVIVE_QUAD_PREWARM=1`: [`listed`] and [`created`] also prewarm the quad
 /// mask variant of every pipeline that can take the mask
 /// (`GraphicsState::takes_quad_mask`), not only those a draw asked for in an
 /// earlier run. Opt-in: upstream's #109 narrowed the startup prewarm to
@@ -2538,21 +2538,21 @@ fn listed() {
 fn quad_prewarm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_quad_prewarm(std::env::var("VICTORYX_QUAD_PREWARM").ok().as_deref());
+        let on = parse_quad_prewarm(std::env::var("REVIVE_QUAD_PREWARM").ok().as_deref());
         if on {
-            tracing::info!("pipelines (VICTORYX_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
+            tracing::info!("pipelines (REVIVE_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
         }
         on
     })
 }
 
-/// The value of `VICTORYX_QUAD_PREWARM`: on only for `1`.
+/// The value of `REVIVE_QUAD_PREWARM`: on only for `1`.
 fn parse_quad_prewarm(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
 /// Quad mask variants queued with their pipeline's creation before the
-/// render phases (`VICTORYX_QUAD_PREWARM`).
+/// render phases (`REVIVE_QUAD_PREWARM`).
 static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`listed`] has queued all it had.
@@ -2630,7 +2630,7 @@ pub fn wait_until_all_made() {
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
             world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
-            "pipelines: the world's load is over, no more of its pipelines are marked to keep (VICTORYX_KEEP_WORLD_LOAD=0 to disable)"
+            "pipelines: the world's load is over, no more of its pipelines are marked to keep (REVIVE_KEEP_WORLD_LOAD=0 to disable)"
         );
     }
 }
@@ -2654,7 +2654,7 @@ fn finished(p: &Pending) {
 /// outside the background lane is queued and not made (asked for by a draw,
 /// or bound ahead of one, or of the hold tier: [`HOLD_WAITING`]), or a title
 /// thread waits for one ([`IN_WAIT`]) or makes one ([`HERE_NOW`]). The
-/// prefix send (`VICTORYX_THIN_PREFIX_SEND`) goes only while not, so that a
+/// prefix send (`REVIVE_THIN_PREFIX_SEND`) goes only while not, so that a
 /// rewrite does not wait at its gate behind a compile. Conservative (any
 /// pipeline, not only the submission's), one look at three counters.
 pub(crate) fn asked_unmade() -> bool {
@@ -2777,10 +2777,10 @@ fn progress() {
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
-                            "pipelines (VICTORYX_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
+                            "pipelines (REVIVE_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("VICTORYX_PRELOAD").ok().as_deref()) {
+                    if preload_asked(std::env::var("REVIVE_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
                 }
@@ -2950,7 +2950,7 @@ struct Queue {
     play_making: usize,
     /// The shaders ([`stage_keys`]) whose first pipeline a worker is making
     /// now, with that worker, until it comes for its next one
-    /// ([`Queue::done`]); kept only with `VICTORYX_COMPILE_DEDUP`.
+    /// ([`Queue::done`]); kept only with `REVIVE_COMPILE_DEDUP`.
     compiling: Vec<(usize, usize)>,
     /// Every shader a worker has begun a pipeline of ([`Queue::begin`]).
     compile_started: Option<FxHashSet<usize>>,
@@ -3082,7 +3082,7 @@ fn stage_keys(p: &Pending) -> impl Iterator<Item = usize> + '_ {
 /// The next queued pipeline of `lane`: the first one none of whose shaders
 /// another worker is compiling ([`Queue::compiling`]) among the first
 /// `lookahead`, else the first. With `lookahead` 0 the first, as before
-/// `VICTORYX_COMPILE_DEDUP`.
+/// `REVIVE_COMPILE_DEDUP`.
 ///
 /// A material's variants stand side by side in the queue and share their
 /// shaders. Two workers that take two of them at once both stand for the
@@ -3107,19 +3107,19 @@ fn pop_queued(lane: &mut VecDeque<Arc<Pending>>, compiling: &[(usize, usize)], l
     lane.remove(at)
 }
 
-/// How far [`pop_queued`] looks: `VICTORYX_COMPILE_LOOKAHEAD` (default 256,
-/// 1 to 4096) with `VICTORYX_COMPILE_DEDUP` on, else 0.
+/// How far [`pop_queued`] looks: `REVIVE_COMPILE_LOOKAHEAD` (default 256,
+/// 1 to 4096) with `REVIVE_COMPILE_DEDUP` on, else 0.
 fn compile_lookahead() -> usize {
     static LOOKAHEAD: OnceLock<usize> = OnceLock::new();
     *LOOKAHEAD.get_or_init(|| {
         let lookahead = parse_compile_lookahead(
-            std::env::var("VICTORYX_COMPILE_DEDUP").ok().as_deref(),
-            std::env::var("VICTORYX_COMPILE_LOOKAHEAD").ok().as_deref(),
+            std::env::var("REVIVE_COMPILE_DEDUP").ok().as_deref(),
+            std::env::var("REVIVE_COMPILE_LOOKAHEAD").ok().as_deref(),
         );
         if lookahead != 0 {
             tracing::info!(
                 lookahead,
-                "pipelines: a worker takes a queued pipeline whose new shaders no other worker is compiling (VICTORYX_COMPILE_DEDUP)"
+                "pipelines: a worker takes a queued pipeline whose new shaders no other worker is compiling (REVIVE_COMPILE_DEDUP)"
             );
         }
         lookahead
@@ -3192,8 +3192,8 @@ fn others_wanted() -> bool {
 }
 
 /// How long the lane made in play stands back after a sign that the title
-/// needs the processors (`VICTORYX_WARM_BACKOFF_MS`, only with
-/// `VICTORYX_WARM_BACKGROUND=auto`): `None` while it does not.
+/// needs the processors (`REVIVE_WARM_BACKOFF_MS`, only with
+/// `REVIVE_WARM_BACKGROUND=auto`): `None` while it does not.
 ///
 /// [`others_wanted`] holds the lane back only while urgent work is queued
 /// or waited for at that instant. In an area change the title asks for its
@@ -3209,12 +3209,12 @@ fn others_wanted() -> bool {
 fn warm_backoff() -> Option<Duration> {
     static BACKOFF: OnceLock<Option<Duration>> = OnceLock::new();
     *BACKOFF.get_or_init(|| {
-        let raw = std::env::var("VICTORYX_WARM_BACKOFF_MS").ok();
+        let raw = std::env::var("REVIVE_WARM_BACKOFF_MS").ok();
         let backoff = parse_warm_backoff(raw.as_deref()).filter(|_| warm_background() == WarmBackground::InPlay);
         if let Some(d) = backoff {
             tracing::info!(
                 ms = d.as_millis() as u64,
-                "pipelines in play: the lane stands back after an urgent pipeline or a slow frame (VICTORYX_WARM_BACKOFF_MS)"
+                "pipelines in play: the lane stands back after an urgent pipeline or a slow frame (REVIVE_WARM_BACKOFF_MS)"
             );
         }
         backoff
@@ -3224,7 +3224,7 @@ fn warm_backoff() -> Option<Duration> {
 /// The back-off PengVIn uses ([`warm_backoff`]).
 const WARM_BACKOFF_DEFAULT: Duration = Duration::from_millis(750);
 
-/// The words `VICTORYX_WARM_BACKOFF_MS` takes: unset, `0` or `off` for none
+/// The words `REVIVE_WARM_BACKOFF_MS` takes: unset, `0` or `off` for none
 /// (the lane as it was), `on` for [`WARM_BACKOFF_DEFAULT`], or milliseconds
 /// (up to a minute).
 fn parse_warm_backoff(raw: Option<&str>) -> Option<Duration> {
@@ -3387,7 +3387,7 @@ fn play_order(jobs: &mut [Arc<Pending>], drawn_shaders: &FxHashSet<usize>) {
     jobs.sort_by_cached_key(|p| {
         let shared = p.shaders.iter().filter(|s| drawn_shaders.contains(&shader_id(s))).count();
         let effect = p.graphics.as_deref().is_some_and(GraphicsState::draws_without_depth);
-        // Ahead of the rank, with `VICTORYX_WARM_BY_WAITS`: what first draws
+        // Ahead of the rank, with `REVIVE_WARM_BY_WAITS`: what first draws
         // of earlier runs waited for longest and most often ([`order_by_waits`]).
         let waited = if by_waits { super::waited::priority_of(&p.key) } else { 0 };
         (
@@ -3399,7 +3399,7 @@ fn play_order(jobs: &mut [Arc<Pending>], drawn_shaders: &FxHashSet<usize>) {
 }
 
 /// Puts `jobs` in the order of what first draws of earlier runs waited for
-/// longest and most often (`super::waited`, `VICTORYX_WARM_BY_WAITS`), the
+/// longest and most often (`super::waited`, `REVIVE_WARM_BY_WAITS`), the
 /// list's own order among equals. The menu's hold makes all of them before
 /// the world in any order; this one counts where it ends with some still
 /// unmade ([`HOLD_STUCK`]).
@@ -3408,7 +3408,7 @@ fn order_by_waits(jobs: &mut [Arc<Pending>]) {
 }
 
 /// What was handed to the lane made in play since the last time and is still
-/// left for it, in its order. Not among them: what `VICTORYX_SKIP_PIPELINES`
+/// left for it, in its order. Not among them: what `REVIVE_SKIP_PIPELINES`
 /// leaves out, and (`struck`) what the driver's compiler crashed on once
 /// ([`strikes`]), which its first draw tries again rather than this lane.
 /// Ahead of them what is foreseen of those drawn since ([`DRAWN_NOW`]): the
@@ -3491,7 +3491,7 @@ fn play_ends(compiler_crashes: u64, disk_free: Option<u64>) -> Option<&'static s
 }
 
 /// Makes the never-drawn graphics pipelines in play
-/// (`VICTORYX_WARM_BACKGROUND=auto`), for their blobs on disk and the
+/// (`REVIVE_WARM_BACKGROUND=auto`), for their blobs on disk and the
 /// driver's own cache, so that a first draw takes its pipeline from there in
 /// milliseconds and does not stand for the driver's compile. Runs on the
 /// thread that queued the listed ones ([`listed`]) and returns when the lane
@@ -3554,7 +3554,7 @@ fn play_lane(drawn_shaders: &FxHashSet<usize>, mut last: Vec<Arc<Pending>>) {
         pipelines = of,
         workers = cap,
         crashed_the_compiler_once = struck.len(),
-        "pipelines in play: those no draw asked for yet are made in the background (VICTORYX_WARM_BACKGROUND=auto)"
+        "pipelines in play: those no draw asked for yet are made in the background (REVIVE_WARM_BACKGROUND=auto)"
     );
     let (mut said, mut said_done, mut all_made) = (began, 0, false);
     let (mut commit_at, mut disk_at): (Option<Instant>, Option<Instant>) = (None, None);
@@ -3698,18 +3698,18 @@ impl Passing {
 /// count, of which those past the first leave when the hold ends.
 /// On AMD the count in play is capped at 8: the driver's compiler (amdxc64)
 /// crashes under parallel load (issue #208); a crash is caught and that
-/// pipeline left out (`VICTORYX_COMPILER_GUARD`). The
+/// pipeline left out (`REVIVE_COMPILER_GUARD`). The
 /// hold's count is not: a first start from nothing took 14.7 minutes with 8
 /// and 6.4 with 16 on a 16-thread Ryzen with an RX 9070 XT, one caught crash
 /// in each (2026-12-07). An explicit
-/// `VICTORYX_PRELOAD_THREADS` (or `VICTORYX_PRELOAD_CPU`) value still wins:
+/// `REVIVE_PRELOAD_THREADS` (or `REVIVE_PRELOAD_CPU`) value still wins:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("VICTORYX_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("VICTORYX_PRELOAD_CPU"))
+    let env_val = std::env::var("REVIVE_PRELOAD_THREADS")
+        .or_else(|_| std::env::var("REVIVE_PRELOAD_CPU"))
         .ok();
     let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
@@ -3731,7 +3731,7 @@ fn worker_count() -> (usize, usize) {
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at {play_cap} in play and <= 12 while held (amdxc64 contention/crashes, issue #208); VICTORYX_PRELOAD_THREADS wins"
+            "host pipeline workers: AMD default capped at {play_cap} in play and <= 12 while held (amdxc64 contention/crashes, issue #208); REVIVE_PRELOAD_THREADS wins"
         );
     } else if asked.is_none() && nvidia_host() {
         // NVIDIA's compiler (`nvwgf2umx.dll` / `ptxas`) has a larger per-thread
@@ -3744,7 +3744,7 @@ fn worker_count() -> (usize, usize) {
             workers,
             while_held,
             logical,
-            "host pipeline workers: NVIDIA default capped within steady RAM limit (<= 12); VICTORYX_PRELOAD_THREADS wins"
+            "host pipeline workers: NVIDIA default capped within steady RAM limit (<= 12); REVIVE_PRELOAD_THREADS wins"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -3817,11 +3817,11 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
 /// the title's programs (taken from the Darner fork, `0a7cc751e`).
-/// `VICTORYX_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
+/// `REVIVE_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
 fn worker_stack() -> Option<usize> {
-    let mb = std::env::var("VICTORYX_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let mb = std::env::var("REVIVE_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
@@ -3856,10 +3856,10 @@ fn workers() -> bool {
 
 /// Whether the workers run at normal priority while the title is held at
 /// its menu ([`holding_input`]), and below normal only from then on.
-/// `VICTORYX_PIPELINE_HOLD_PRIORITY=normal|below`.
+/// `REVIVE_PIPELINE_HOLD_PRIORITY=normal|below`.
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
-    *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("VICTORYX_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
+    *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("REVIVE_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
 }
 
 fn parse_raise_in_hold(value: Option<&str>) -> bool {
@@ -3967,7 +3967,7 @@ fn set_own_thread_priority_to(priority: i32) -> bool {
 }
 
 /// The priority a worker is raised to while a draw waits for the pipeline
-/// it makes ([`boost_on_pop`], [`boost_maker`]): `VICTORYX_WAIT_BOOST=above`
+/// it makes ([`boost_on_pop`], [`boost_maker`]): `REVIVE_WAIT_BOOST=above`
 /// (or `1`) or `highest` (or `2`) lifts it over the title's own raised
 /// threads, which at normal can still keep it off a processor while the
 /// render thread waits on it; unset, `normal` or anything else: normal, as
@@ -3978,10 +3978,10 @@ fn set_own_thread_priority_to(priority: i32) -> bool {
 fn wait_boost_priority() -> i32 {
     static PRIORITY: OnceLock<i32> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
-        let raw = std::env::var("VICTORYX_WAIT_BOOST").ok();
+        let raw = std::env::var("REVIVE_WAIT_BOOST").ok();
         let priority = parse_wait_boost(raw.as_deref());
         if raw.is_some() {
-            tracing::info!(priority, "pipeline worker priority while a draw waits (VICTORYX_WAIT_BOOST)");
+            tracing::info!(priority, "pipeline worker priority while a draw waits (REVIVE_WAIT_BOOST)");
         }
         priority
     })
@@ -4408,7 +4408,7 @@ fn say_drained() {
 /// unknown AMD cards, while RX 6000 (RDNA 2) and RX 7000 (RDNA 3) cards
 /// ([`GLASS_SAFE`]) compile and run it cleanly (fixing black/flickering car
 /// glass; `vodka-rdna` `b1a7f0e2` & `iceboerg00/larp-amd` `amd-4.7`, GPL-3.0-or-later).
-/// `VICTORYX_AMD_GLASS_PREPASS=1` forces it on everywhere; `=0` leaves it out
+/// `REVIVE_AMD_GLASS_PREPASS=1` forces it on everywhere; `=0` leaves it out
 /// on all AMD cards.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
@@ -4427,7 +4427,7 @@ fn amd_glass_out_for(asked: Option<bool>, glass_safe: bool) -> bool {
 
 fn amd_glass_out() -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORYX_AMD_GLASS_PREPASS").ok().as_deref().map(str::trim) {
+    let asked = *ASKED.get_or_init(|| match std::env::var("REVIVE_AMD_GLASS_PREPASS").ok().as_deref().map(str::trim) {
         Some("1" | "on" | "true" | "yes") => Some(true),
         Some("0" | "off" | "false" | "no") => Some(false),
         _ => None,
@@ -4435,7 +4435,7 @@ fn amd_glass_out() -> bool {
     amd_glass_out_for(asked, GLASS_SAFE.load(Ordering::Relaxed))
 }
 
-/// Parses `VICTORYX_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
+/// Parses `REVIVE_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut hashes = Vec::new();
     let mut invalid = Vec::new();
@@ -4460,17 +4460,17 @@ fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     (hashes, invalid)
 }
 
-/// Shader hashes whose pipelines are skipped via `VICTORYX_LEAVE_OUT=<hash>[,...]`.
+/// Shader hashes whose pipelines are skipped via `REVIVE_LEAVE_OUT=<hash>[,...]`.
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORYX_LEAVE_OUT").ok();
+        let value = std::env::var("REVIVE_LEAVE_OUT").ok();
         let (hashes, invalid) = parse_leave_out(value.as_deref());
         if !invalid.is_empty() {
             tracing::warn!(
                 invalid = ?invalid,
                 valid = hashes.len(),
-                "VICTORYX_LEAVE_OUT ignored invalid shader hash entries"
+                "REVIVE_LEAVE_OUT ignored invalid shader hash entries"
             );
         }
         hashes
@@ -4479,7 +4479,7 @@ fn leave_out() -> &'static [String] {
 
 /// Depth prepass pixel shader of car-lamp glass (`PS_AlphaPrepass`): kept by
 /// default for 100% console draw parity (`0` dropped draws). Opt-in
-/// `VICTORYX_AMD_LAMP_PREPASS=0` skips it if car headlamps/taillamps sparkle
+/// `REVIVE_AMD_LAMP_PREPASS=0` skips it if car headlamps/taillamps sparkle
 /// on Radeon cards under Windows D3D12 (Clancy & ButterCream finding).
 const AMD_LAMP_PREPASS: &str = "3f1c61d954b46f31";
 
@@ -4490,7 +4490,7 @@ fn amd_lamp_left_out_for(keep: Option<bool>, _is_amd: bool, _on_wine: bool, has_
 fn amd_lamp_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let keep = *ASKED.get_or_init(|| {
-        match std::env::var("VICTORYX_AMD_LAMP_PREPASS")
+        match std::env::var("REVIVE_AMD_LAMP_PREPASS")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
@@ -4519,13 +4519,13 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in VICTORYX_LEAVE_OUT");
+        return Some("named in REVIVE_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (VICTORYX_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some("AMD amdxc64 breakable-glass prepass crash workaround (REVIVE_AMD_GLASS_PREPASS=1 keeps it)");
     }
     if amd_lamp_left_out(shaders) {
-        return Some("AMD car-lamp glass depth prepass sparkle fix (VICTORYX_AMD_LAMP_PREPASS=1 keeps it)");
+        return Some("AMD car-lamp glass depth prepass sparkle fix (REVIVE_AMD_LAMP_PREPASS=1 keeps it)");
     }
     None
 }
@@ -4545,16 +4545,16 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed or hung on.
-/// Loaded on first use; `VICTORYX_WARM_BAD=0` leaves the file unread.
+/// Loaded on first use; `REVIVE_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<FxHashSet<String>>> = Mutex::new(None);
 /// Lock-free fast path for [`is_bad_key`]: once `BAD_KEYS` has been loaded and
 /// is empty (the common case), skip locking `BAD_KEYS` on every PSO compile.
 static BAD_KEYS_LOADED: AtomicBool = AtomicBool::new(false);
 static HAS_BAD_KEYS: AtomicBool = AtomicBool::new(false);
 
-/// Whether `warm-bad.txt` is ignored (`VICTORYX_WARM_BAD=0`).
+/// Whether `warm-bad.txt` is ignored (`REVIVE_WARM_BAD=0`).
 fn warm_bad_disabled() -> bool {
-    std::env::var("VICTORYX_WARM_BAD").is_ok_and(|v| v.trim() == "0")
+    std::env::var("REVIVE_WARM_BAD").is_ok_and(|v| v.trim() == "0")
 }
 
 /// Whether the host GPU is an AMD card (read-only use of the existing host
@@ -4723,10 +4723,10 @@ fn is_bad_key(key: &str) -> bool {
 }
 
 /// Whether the driver's compiler crashes are caught
-/// (`VICTORYX_COMPILER_GUARD=0`: not).
+/// (`REVIVE_COMPILER_GUARD=0`: not).
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("REVIVE_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Worker threads that can be told apart by the guard, over the run.
@@ -4840,7 +4840,7 @@ fn guard_start() {
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
-        tracing::info!("the driver's compiler crashing on a worker is caught (VICTORYX_COMPILER_GUARD=0: not)");
+        tracing::info!("the driver's compiler crashing on a worker is caught (REVIVE_COMPILER_GUARD=0: not)");
     });
 }
 
@@ -4966,7 +4966,7 @@ fn watch() {
                 crate::host::fail(format_args!(
                     "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
                      the driver is stuck where the crash left it. The pipeline it crashed on is in warm-bad.txt, \
-                     and the next run passes over it (issue #208; VICTORYX_COMPILER_GUARD=0: not caught)",
+                     and the next run passes over it (issue #208; REVIVE_COMPILER_GUARD=0: not caught)",
                     STUCK_AFTER_CRASH.as_secs(),
                     making_now()
                 ));
@@ -4993,7 +4993,7 @@ fn lost(slot: usize) {
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (issue #208; VICTORYX_COMPILER_GUARD=0: not caught)"
+        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (issue #208; REVIVE_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
@@ -5033,7 +5033,7 @@ fn lost(slot: usize) {
     if caught > MAX_GUARD_REPLACEMENTS {
         crate::host::fail(format_args!(
             "pipelines: the driver's compiler crashed {caught} times in this run; each crash is noted in warm-bad.txt \
-             and a pipeline that crashes it in two runs is left out from then on (issue #208; VICTORYX_COMPILER_GUARD=0: \
+             and a pipeline that crashes it in two runs is left out from then on (issue #208; REVIVE_COMPILER_GUARD=0: \
              not caught)"
         ));
     } else if !spawn_worker() {
@@ -5044,15 +5044,15 @@ fn lost(slot: usize) {
 /// Workers [`lost`] replaces in one run before the run is ended.
 const MAX_GUARD_REPLACEMENTS: u64 = 4;
 
-/// `VICTORYX_PRELOAD=1` (off unless set): the run only makes the pipelines the
+/// `REVIVE_PRELOAD=1` (off unless set): the run only makes the pipelines the
 /// list of earlier runs names, then leaves before any input, once the
 /// list and the blobs are on disk; the next start finds them all and its
-/// hold at the menu is short. `VICTORYX_PRELOAD_FLUSH_S` (default 120): how long
+/// hold at the menu is short. `REVIVE_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("VICTORYX_PRELOAD_FLUSH_S").ok().as_deref()));
+    let limit = Duration::from_secs(flush_limit_s(std::env::var("REVIVE_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
     while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
         std::thread::sleep(Duration::from_millis(100));
@@ -5065,10 +5065,10 @@ fn preload_done(made: u64) {
 
 const PRELOAD_FLUSH_S: u64 = 120;
 
-/// Whether `VICTORYX_PRELOAD`'s value asks for a preload run, which leaves
+/// Whether `REVIVE_PRELOAD`'s value asks for a preload run, which leaves
 /// before any input: only `1` (or `on`, `true`, `yes`), case and
 /// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
-/// keeps the space in `set VICTORYX_PRELOAD=0 && ...`) among them, is a
+/// keeps the space in `set REVIVE_PRELOAD=0 && ...`) among them, is a
 /// normal run.
 fn preload_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -5076,10 +5076,10 @@ fn preload_asked(value: Option<&str>) -> bool {
 
 pub(super) fn is_preload_run() -> bool {
     static PRELOAD: OnceLock<bool> = OnceLock::new();
-    *PRELOAD.get_or_init(|| preload_asked(std::env::var("VICTORYX_PRELOAD").ok().as_deref()))
+    *PRELOAD.get_or_init(|| preload_asked(std::env::var("REVIVE_PRELOAD").ok().as_deref()))
 }
 
-/// `VICTORYX_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
+/// `REVIVE_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
 fn flush_limit_s(value: Option<&str>) -> u64 {
     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
 }
@@ -5233,7 +5233,7 @@ mod tests {
     }
 
     /// Every listed and created pipeline is held for unless the switch says
-    /// `0` (or its alias `VICTORYX_LAZY_PIPELINES` says `1`); a preload run
+    /// `0` (or its alias `REVIVE_LAZY_PIPELINES` says `1`); a preload run
     /// always is.
     #[test]
     fn every_pipeline_is_held_for_unless_turned_off() {
@@ -5511,7 +5511,7 @@ mod tests {
     #[test]
     fn preload_runs_only_when_asked_for() {
         assert!(!preload_asked(None));
-        // `set VICTORYX_PRELOAD=0 && revive-runtime ...` in cmd keeps the space before `&&`.
+        // `set REVIVE_PRELOAD=0 && revive-runtime ...` in cmd keeps the space before `&&`.
         for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
             assert!(!preload_asked(Some(off)), "{off:?}");
         }
@@ -6180,7 +6180,7 @@ mod tests {
     #[test]
     fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
         let b = Some(Duration::from_millis(8));
-        // With VICTORYX_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
+        // With REVIVE_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped_once in [false, true] {
@@ -6693,7 +6693,7 @@ mod tests {
         assert_eq!(warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some(1)), Some(Some(1)));
     }
 
-    /// One kept resident (the world's load, `VICTORYX_KEEP_WORLD_LOAD`, or any
+    /// One kept resident (the world's load, `REVIVE_KEEP_WORLD_LOAD`, or any
     /// other reason) is not made only for its blob, so the manifest never
     /// passes it over unless the commit guard clears retention.
     #[test]

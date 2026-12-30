@@ -1,5 +1,5 @@
 //! More of the frame task graph's parallel-for batch contexts
-//! (`VICTORYX_JOBPOOL_SCALE`).
+//! (`REVIVE_JOBPOOL_SCALE`).
 //!
 //! Each batch of a parallel-for takes one context (0x9660 bytes) from a
 //! lock-free free list the title makes once at boot; the last of the
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 const MAX_COUNT: u32 = 4096;
 /// The largest scale taken.
 const MAX_SCALE: u32 = 64;
-/// The scale when `VICTORYX_JOBPOOL_SCALE` is unset.
+/// The scale when `REVIVE_JOBPOOL_SCALE` is unset.
 const DEFAULT_SCALE: u32 = 4;
 
 /// The title's lookup, the pool's hash, the scale and a context's bytes.
@@ -36,7 +36,7 @@ static HASH: AtomicU32 = AtomicU32::new(0);
 static SCALE: AtomicU32 = AtomicU32::new(1);
 static ELEMENT: AtomicU32 = AtomicU32::new(0);
 
-/// The scale `VICTORYX_JOBPOOL_SCALE` asks for: [`DEFAULT_SCALE`] when
+/// The scale `REVIVE_JOBPOOL_SCALE` asks for: [`DEFAULT_SCALE`] when
 /// unset, `None` (the title's count) for empty, `0`, `1` or an off word,
 /// 2 to [`MAX_SCALE`] (more is taken as it), `Err` for anything else.
 fn parse_scale(value: Option<&str>) -> Result<Option<u32>, String> {
@@ -47,7 +47,7 @@ fn parse_scale(value: Option<&str>) -> Result<Option<u32>, String> {
         return Ok(None);
     }
     match v.parse::<u32>() {
-        Err(_) => Err(format!("VICTORYX_JOBPOOL_SCALE={v} is not a whole number from 0 to {MAX_SCALE}")),
+        Err(_) => Err(format!("REVIVE_JOBPOOL_SCALE={v} is not a whole number from 0 to {MAX_SCALE}")),
         Ok(0 | 1) => Ok(None),
         Ok(n) => Ok(Some(n.min(MAX_SCALE))),
     }
@@ -87,10 +87,10 @@ extern "system" fn size_looked_up(table: usize, buckets: u32, hash: u32, default
 /// Aims the batch pool maker's size lookup at ours in the image at `base`,
 /// if it is a build there is a table for. Call before the title runs.
 pub fn install(hash: &str, base: usize) {
-    let scale = match parse_scale(std::env::var("VICTORYX_JOBPOOL_SCALE").ok().as_deref()) {
+    let scale = match parse_scale(std::env::var("REVIVE_JOBPOOL_SCALE").ok().as_deref()) {
         Ok(Some(scale)) => scale,
         Ok(None) => {
-            tracing::info!("job pool: the title's count (VICTORYX_JOBPOOL_SCALE)");
+            tracing::info!("job pool: the title's count (REVIVE_JOBPOOL_SCALE)");
             return;
         }
         Err(e) => {

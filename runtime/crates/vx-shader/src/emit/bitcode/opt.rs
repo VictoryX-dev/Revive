@@ -47,7 +47,7 @@
 //!   the side (the console compiler's tail merging) is copied into each block
 //!   that branches to it, so every path runs its own copy. Ported from
 //!   `Edynu/larp-amd-rdna` (`8043e27b`, `8e709ff4`, `fe091163`, `ef5c6921`).
-//! - `VICTORYX_AMD_NESTS` (`opt/nests.rs`): wide side joins (`>= 16` incoming
+//! - `REVIVE_AMD_NESTS` (`opt/nests.rs`): wide side joins (`>= 16` incoming
 //!   edges) in targeted compute programs (`CS_ScreenProbes_ActivateRays`,
 //!   `0x39f0_e9ae_b156_a61c`) are structured into a nested `meet` chain on
 //!   native Windows AMD so `amdxc64.dll` does not duplicate downstream code per
@@ -58,9 +58,9 @@
 //!   ([`Module::hoist_loop_invariants`]). Its own bit, apart from [`FIXED`],
 //!   so it can be measured alone: what it moves is live across the whole
 //!   loop, and the driver's compiler often keeps uniform values in vector
-//!   registers. `VICTORYX_SHADER_OPT=767` is the default without it.
+//!   registers. `REVIVE_SHADER_OPT=767` is the default without it.
 //!
-//! Which passes run is `emit::shader_opt()` (`VICTORYX_SHADER_OPT`), part of
+//! Which passes run is `emit::shader_opt()` (`REVIVE_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::hash::{Hash, Hasher};
@@ -107,7 +107,7 @@ pub const FIXED: u32 = 64;
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// A block that only jumps on is left out ([`Module::forward`]), in compute
-/// programs. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=1663` leaves it out
+/// programs. On by default ([`ALL`]); `REVIVE_SHADER_OPT=1663` leaves it out
 /// (`1151` leaves out both it and [`TAILS`]).
 pub const JUMPS: u32 = 128;
 /// Not a pass: run [`JUMPS`] in programs of every stage, not only compute.
@@ -117,13 +117,13 @@ pub const JUMPS_ALL: u32 = 256;
 const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
 /// A join entered from the side inside a loop is copied into each block that
 /// branches to it ([`Module::tails`]), in programs of every stage, after
-/// [`DEAD`] and [`JUMPS`]. On by default ([`ALL`]); `VICTORYX_SHADER_OPT=1279`
+/// [`DEAD`] and [`JUMPS`]. On by default ([`ALL`]); `REVIVE_SHADER_OPT=1279`
 /// leaves it out.
 pub const TAILS: u32 = 512;
 /// Loop-invariant work moved to the loop's preheader
 /// ([`Module::hoist_loop_invariants`]), at most [`MAX_HOIST_PER_LOOP`] values a
 /// loop. Before this bit it ran with [`FIXED`]. On by default ([`ALL`]);
-/// `VICTORYX_SHADER_OPT=767` (the default before this bit) leaves it out.
+/// `REVIVE_SHADER_OPT=767` (the default before this bit) leaves it out.
 pub const LICM: u32 = 1024;
 /// Selective fast-FP mode: emits LLVM `fast` (`0x1f`) on non-strict `f32`
 /// `Add`/`Sub`/`Mul` and contracts single-use same-block non-strict
@@ -149,75 +149,75 @@ const BALANCED_HOIST_PER_LOOP: usize = 12;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | JUMPS | JUMPS_ALL | TAILS | LICM | GUARDS;
-/// The passes that run when `VICTORYX_SHADER_OPT` names none (before host
+/// The passes that run when `REVIVE_SHADER_OPT` names none (before host
 /// `FAST_FP` resolution).
 pub const ALL: u32 = MODULE | FIRST;
-/// Every pass bit `VICTORYX_SHADER_OPT` accepts.
+/// Every pass bit `REVIVE_SHADER_OPT` accepts.
 pub const KNOWN: u32 = ALL | FAST_FP | FAST_MUL_LEGACY;
 
-/// `VICTORYX_EXACT_VIEW_ID` (default on; `0`, `off`, `false` turns it off):
+/// `REVIVE_EXACT_VIEW_ID` (default on; `0`, `off`, `false` turns it off):
 /// computes exact input-to-output scalar dependency bitmatrices for VS and PS
 /// and emits identical tables in `dx.viewIdState` and `PSV0`.
 pub(crate) fn exact_view_id() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_EXACT_VIEW_ID"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_EXACT_VIEW_ID"))
 }
 
-/// `VICTORYX_WAVE_UNIFORM_OPT` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_WAVE_UNIFORM_OPT` (default on; `0`, `off` or `false` turns it off):
 /// loop-aware wave-uniformity analysis ([`Module::wave_uniformity`]) for
 /// wave/lighting early-out gates.
 pub(crate) fn wave_uniform_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_WAVE_UNIFORM_OPT"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_WAVE_UNIFORM_OPT"))
 }
 
-/// `VICTORYX_ABI_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_ABI_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
 /// widens raw SRV loads across non-buffer writes (texture/output stores) and up
 /// to 8-byte holes, fuses computed-offset 16-byte `cbufferLoadLegacy` rows,
 /// deduplicates bindless heap handles, and forwards overlapping raw lanes.
 pub(super) fn abi_wide_loads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_ABI_WIDE_LOADS"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_ABI_WIDE_LOADS"))
 }
 
-/// `VICTORYX_NEXTGEN_CODEGEN` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_NEXTGEN_CODEGEN` (default on; `0`, `off` or `false` turns it off):
 /// aligned 16-byte tagged-heap raw load widening and exact algebraic/clamp/select
 /// strength reductions.
 pub(super) fn nextgen_codegen() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_NEXTGEN_CODEGEN"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_NEXTGEN_CODEGEN"))
 }
 
-/// `VICTORYX_GFX_REG_OPT` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_GFX_REG_OPT` (default on; `0`, `off` or `false` turns it off):
 /// pixel shader register-pressure relief (excludes bound root handles from live
 /// register counts, sinks stage inputs, delays single-use input casts, and
 /// enables cross-block sinking + remat on high-pressure `Auto` pixel shaders).
 pub(super) fn gfx_reg_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_GFX_REG_OPT"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_GFX_REG_OPT"))
 }
 
-/// `VICTORYX_MATERIAL_READS` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_MATERIAL_READS` (default on; `0`, `off` or `false` turns it off):
 /// reuses identical explicit-LOD material SRV reads across single-predecessor
 /// edges within a short write-free window.
 pub(super) fn material_reads_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_MATERIAL_READS"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_MATERIAL_READS"))
 }
 
-/// `VICTORYX_REMATERIALIZE` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_REMATERIALIZE` (default on; `0`, `off` or `false` turns it off):
 /// splits long-lived cheap integer lifetimes in high-pressure blocks.
 pub(super) fn rematerialize_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_REMATERIALIZE"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_REMATERIALIZE"))
 }
 
-/// `VICTORYX_SCHED_LOADS` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_SCHED_LOADS` (default on; `0`, `off` or `false` turns it off):
 /// pulls pure raw SRV and `textureLoad` reads earlier across ALU when register
 /// headroom permits.
 pub(super) fn sched_loads_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_SCHED_LOADS"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_SCHED_LOADS"))
 }
 
 /// What [`Module::wave_uniformity`] proved: the values that are one value
@@ -830,7 +830,7 @@ impl Module {
                     && passes & FACTS != 0
                     && crate::emit::lower::repeated_tests_enabled()
                 {
-                    // AMD-only repeated-test fold (`VICTORYX_REPEATED_TESTS`) for programs
+                    // AMD-only repeated-test fold (`REVIVE_REPEATED_TESTS`) for programs
                     // outside `AmdBranches::Skinning` (which uses the join-preserving fold).
                     changed |= self.thread();
                 }
@@ -1294,7 +1294,7 @@ impl Module {
         self.funcs.iter().map(effect).collect()
     }
 
-    /// `VICTORYX_EXEC_CLEANUP` once more after [`Self::guard_material_work`]: the wave
+    /// `REVIVE_EXEC_CLEANUP` once more after [`Self::guard_material_work`]: the wave
     /// skips it makes are nested guards whose votes their way in already answers, and no
     /// clean-up round runs after it. Compute stages only ([`Self::fold_exec_masks`]).
     pub(crate) fn exec_cleanup_after_guards(&mut self) {
@@ -1309,7 +1309,7 @@ impl Module {
     }
 
     /// What [`Self::fold_exec_masks`] would fold in this module as it stands, changing
-    /// nothing (the translate tool's census, whatever `VICTORYX_EXEC_CLEANUP` says).
+    /// nothing (the translate tool's census, whatever `REVIVE_EXEC_CLEANUP` says).
     pub(crate) fn exec_fold_candidates(&self) -> simplify::ExecFolds {
         if self.pixel_stage {
             return simplify::ExecFolds::default();
@@ -1856,7 +1856,7 @@ impl Module {
         }
     }
 
-    /// Whether `VICTORYX_WAVE_UNIFORM_OPT` is on for this module, and whether
+    /// Whether `REVIVE_WAVE_UNIFORM_OPT` is on for this module, and whether
     /// its host is NVIDIA's.
     pub(super) fn wave_uniform_mode(&self) -> (bool, bool) {
         self.wave_uniform
@@ -1922,7 +1922,7 @@ impl Module {
     }
 
     /// Computes exact input-to-output scalar dependencies for VS/PS graphics
-    /// stages (`VICTORYX_EXACT_VIEW_ID`).
+    /// stages (`REVIVE_EXACT_VIEW_ID`).
     pub(crate) fn view_id_deps(
         &self,
         inputs: &[crate::emit::container::SigElement],

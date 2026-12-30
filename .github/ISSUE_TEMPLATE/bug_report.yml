@@ -54,7 +54,7 @@ body:
   - type: textarea
     id: switches
     attributes:
-      label: VICTORYX_* switches and settings changed from the defaults
+      label: REVIVE_* switches and settings changed from the defaults
       render: text
   - type: textarea
     id: log

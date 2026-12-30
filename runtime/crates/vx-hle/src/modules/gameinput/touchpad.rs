@@ -8,7 +8,7 @@
 //! - DualShock 4 USB `0x01`: count at byte `33` (up to 3), 9-byte packets from `34` (`1920 x 943`).
 //! - DualShock 4 Bluetooth `0x11`: count at byte `35` (up to 4), 9-byte packets from `36` (`1920 x 943`).
 //!
-//! Configured by `VICTORYX_DS_TOUCHPAD`:
+//! Configured by `REVIVE_DS_TOUCHPAD`:
 //! - `0` / `off`: disable capacitive touchpad features (physical click stays `VIEW`).
 //! - `map`: world-map 1-finger pan and 2-finger pinch-zoom only.
 //! - `on` / `1` / `auto` (default): world-map pan/pinch-zoom plus gameplay 4-direction D-pad swipes.
@@ -50,7 +50,7 @@ const SWIPE_AXIS_RATIO: f32 = 1.6;
 const SWIPE_MAX_DURATION: Duration = Duration::from_millis(450);
 const SWIPE_COOLDOWN: Duration = Duration::from_millis(150);
 
-/// Capacitive touchpad behavior (`VICTORYX_DS_TOUCHPAD`).
+/// Capacitive touchpad behavior (`REVIVE_DS_TOUCHPAD`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TouchpadMode {
     Off,
@@ -95,7 +95,7 @@ pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
 
 pub(super) fn mode() -> TouchpadMode {
     static MODE: LazyLock<TouchpadMode> =
-        LazyLock::new(|| parse_mode(std::env::var("VICTORYX_DS_TOUCHPAD").ok().as_deref()));
+        LazyLock::new(|| parse_mode(std::env::var("REVIVE_DS_TOUCHPAD").ok().as_deref()));
     *MODE
 }
 

@@ -70,7 +70,7 @@ struct TightAlignmentFeature {
 
 /// Queries whether `device` supports D3D12 Tight Alignment (Tier 1+).
 pub(crate) fn probe_tight_alignment(device: &ID3D12Device) -> bool {
-    if let Ok(v) = std::env::var("VICTORYX_TIGHT_ALIGNMENT") {
+    if let Ok(v) = std::env::var("REVIVE_TIGHT_ALIGNMENT") {
         if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
             return false;
         }
@@ -95,7 +95,7 @@ pub(crate) fn tight_alignment_supported(device: &ID3D12Device) -> bool {
         let on = probe_tight_alignment(device);
         tracing::info!(
             tight_alignment = on,
-            "placed resources: D3D12 Tight Alignment support probed (VICTORYX_TIGHT_ALIGNMENT=0 to disable)"
+            "placed resources: D3D12 Tight Alignment support probed (REVIVE_TIGHT_ALIGNMENT=0 to disable)"
         );
         on
     })
@@ -498,11 +498,11 @@ impl AllocatorCell {
 static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 /// Whether a heap's last search for a place leaves out the free lists that
-/// cannot hold the texture (`VICTORYX_TEXHEAP_FAST_SEARCH`): the place found
+/// cannot hold the texture (`REVIVE_TEXHEAP_FAST_SEARCH`): the place found
 /// is the same.
 fn fast_search() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "VICTORYX_TEXHEAP_FAST_SEARCH", "placed textures: narrowed heap search")
+    crate::perf_flags::env_bool(&ON, "REVIVE_TEXHEAP_FAST_SEARCH", "placed textures: narrowed heap search")
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
@@ -510,7 +510,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 }
 
 fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
-    let override_mb = std::env::var("VICTORYX_TEX_BLOCK_MB").ok();
+    let override_mb = std::env::var("REVIVE_TEX_BLOCK_MB").ok();
     let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures(), crate::host::uma_opt());
     // SAFETY: plain queries and object creation; the allocator holds the device
     // and the adapter it is given.
@@ -679,7 +679,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 }
 
 /// Updates D3D12MA's frame/DXGI budget tracking and, when VRAM usage exceeds
-/// the proactive residency watermark (`VICTORYX_VRAM_WATERMARK_PCT`, default 88%),
+/// the proactive residency watermark (`REVIVE_VRAM_WATERMARK_PCT`, default 88%),
 /// immediately releases all empty D3D12MA pool blocks back to WDDM.
 pub(crate) fn trim_empty_blocks() {
     let Some(allocator) = ALLOCATOR.get() else {
@@ -744,7 +744,7 @@ mod tests {
         }
     }
 
-    /// The narrowed search for a place (`VICTORYX_TEXHEAP_FAST_SEARCH`) finds
+    /// The narrowed search for a place (`REVIVE_TEXHEAP_FAST_SEARCH`) finds
     /// what the whole one does: sizes from 4 KiB to 4 MiB in a block that
     /// fills up and fragments.
     #[test]

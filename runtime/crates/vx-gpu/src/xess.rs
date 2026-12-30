@@ -1,13 +1,13 @@
 //! Intel XeSS Super Resolution (`libxess.dll`, XeSS SDK `xess.h` / `xess_d3d12.h`)
 //! in place of the title's FidelityFX upscaler: the fourth answer of [`crate::dlss`]
-//! (`VICTORYX_UPSCALER=xess` or `4`).
+//! (`REVIVE_UPSCALER=xess` or `4`).
 //!
 //! Ported from `skuza-oss/vodka` `xess.rs` and `VGLALALA/vodka-rdna` `20b03d55`
 //! (GPL-3.0-or-later), with reactive-mask (`responsive_mask`) wiring,
 //! `UltraQualityPlus` (105) preset support for 0.77x, history-gap reset
 //! tracking, and post-upscale sharpening integration.
 //!
-//! Loaded dynamically via `LoadLibraryExW` from `VICTORYX_XESS_PATH`, else
+//! Loaded dynamically via `LoadLibraryExW` from `REVIVE_XESS_PATH`, else
 //! `xess\` beside `revive-runtime.exe` or `revive-runtime.exe`'s folder. Runs
 //! on any SM 6.4+ D3D12 GPU (XMX on Intel Arc, DP4a on AMD/NVIDIA).
 
@@ -145,7 +145,7 @@ pub fn version() -> Option<String> {
 }
 
 fn library_path() -> Result<String, String> {
-    if let Some(folder) = std::env::var("VICTORYX_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
+    if let Some(folder) = std::env::var("REVIVE_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
         return library_in(&folder);
     }
     let program = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
@@ -156,7 +156,7 @@ fn library_path() -> Result<String, String> {
         .find(|file| file.is_file())
         .map(|file| file.display().to_string())
         .ok_or_else(|| {
-            format!("no {LIBRARY} beside revive-runtime.exe or in xess\\ (set VICTORYX_XESS_PATH)")
+            format!("no {LIBRARY} beside revive-runtime.exe or in xess\\ (set REVIVE_XESS_PATH)")
         })
 }
 
@@ -165,7 +165,7 @@ fn library_path() -> Result<String, String> {
 fn library_in(folder: &str) -> Result<String, String> {
     std::path::absolute(std::path::Path::new(folder.trim()).join(LIBRARY))
         .map(|file| file.display().to_string())
-        .map_err(|e| format!("VICTORYX_XESS_PATH {folder:?} is no folder: {e}"))
+        .map_err(|e| format!("REVIVE_XESS_PATH {folder:?} is no folder: {e}"))
 }
 
 /// Whether the runtime has the presets [`presets`] answers with: native
@@ -661,7 +661,7 @@ pub(crate) struct Dispatch {
 fn negate_jitter() -> bool {
     static NEGATE: OnceLock<bool> = OnceLock::new();
     *NEGATE.get_or_init(|| {
-        std::env::var("VICTORYX_XESS_JITTER")
+        std::env::var("REVIVE_XESS_JITTER")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("negate"))
     })
@@ -1118,7 +1118,7 @@ mod tests {
 
     #[test]
     fn ready_before_prepare_leaves_host_uninitialized() {
-        const CHILD: &str = "VICTORYX_XESS_READY_TEST_CHILD";
+        const CHILD: &str = "REVIVE_XESS_READY_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(!ready());
             assert!(super::ANSWER.get().is_none(), "ready() must not populate ANSWER");

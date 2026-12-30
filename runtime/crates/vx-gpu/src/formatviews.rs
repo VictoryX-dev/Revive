@@ -174,7 +174,7 @@ pub(crate) fn report(frames: f64) {
          castable {}; per frame: alias copies {:.1}, commands writing a texture and reading its cast view \
          {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
          texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}; alias copies per frame by \
-         pair (written->read; alike: but for the format; family: one copy family, VICTORYX_ALIAS_DIRECT): {}",
+         pair (written->read; alike: but for the format; family: one copy family, REVIVE_ALIAS_DIRECT): {}",
         at(N::Made),
         at(N::Alive),
         at(N::AliveBytes) as f64 / 1e6,

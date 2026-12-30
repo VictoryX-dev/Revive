@@ -246,7 +246,7 @@ extern "system" fn create_queue(
 fn staging_override() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("VICTORYX_DSTORAGE_STAGING_MB")
+        std::env::var("REVIVE_DSTORAGE_STAGING_MB")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -508,7 +508,7 @@ fn total_ram_gib() -> Option<u64> {
 
 /// Physical-RAM worker tiers matching `vx_gpu::pipeline::make::memory_cap`.
 ///
-/// Unset `VICTORYX_DSTORAGE_WORKERS` shares system RAM with concurrent host
+/// Unset `REVIVE_DSTORAGE_WORKERS` shares system RAM with concurrent host
 /// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
 /// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
 /// default, plus per-worker decode allocations and thread stacks). Bounding
@@ -517,7 +517,7 @@ fn total_ram_gib() -> Option<u64> {
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
 /// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `VICTORYX_DSTORAGE_WORKERS` /
+/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `REVIVE_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -573,7 +573,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("VICTORYX_DSTORAGE_WORKERS")
+        let workers = std::env::var("REVIVE_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -632,7 +632,7 @@ enum Wake {
 impl Wake {
     /// After a submit that moved `reads` reads to the workers, with
     /// `sleepers` of them waiting: all of them, as always, unless
-    /// `VICTORYX_DSTORAGE_TARGETED_WAKE` is on ([`targeted_wake`]); then
+    /// `REVIVE_DSTORAGE_TARGETED_WAKE` is on ([`targeted_wake`]); then
     /// only as many as there are new reads, so a submit of one read does
     /// not wake every worker to find nothing and sleep again (a burst of
     /// thread switches at an area change). Waking fewer never strands a
@@ -657,15 +657,15 @@ impl Wake {
     }
 }
 
-/// `VICTORYX_DSTORAGE_TARGETED_WAKE` (default on; `=0` wakes every worker):
+/// `REVIVE_DSTORAGE_TARGETED_WAKE` (default on; `=0` wakes every worker):
 /// a submit wakes only as many file workers as it brought reads
 /// ([`Wake::after_submit`]). Read once.
 fn targeted_wake() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_DSTORAGE_TARGETED_WAKE");
+        let on = vx_core::switch::on_unless_off("REVIVE_DSTORAGE_TARGETED_WAKE");
         if on {
-            tracing::info!("VICTORYX_DSTORAGE_TARGETED_WAKE: a submit wakes as many file workers as it has reads");
+            tracing::info!("REVIVE_DSTORAGE_TARGETED_WAKE: a submit wakes as many file workers as it has reads");
         }
         on
     })
@@ -815,11 +815,11 @@ impl Deref for SourceBytes {
 }
 
 /// Whether DirectStorage workers boost to `THREAD_PRIORITY_NORMAL` across all
-/// cores while queued reads back up (`VICTORYX_DSTORAGE_BOOST=0` disables).
+/// cores while queued reads back up (`REVIVE_DSTORAGE_BOOST=0` disables).
 fn burst_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("VICTORYX_DSTORAGE_BOOST")
+        !std::env::var("REVIVE_DSTORAGE_BOOST")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
@@ -1168,7 +1168,7 @@ impl Lane {
 fn charge_plain_reads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_DSTORAGE_CHARGE_PLAIN")
+        std::env::var("REVIVE_DSTORAGE_CHARGE_PLAIN")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
     })
 }

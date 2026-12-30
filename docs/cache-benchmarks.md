@@ -65,7 +65,7 @@ backing commitments. It says nothing about bytes written to a page file.
 The experiment follows the Windows
 [section allocation rules](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw).
 
-The new `VICTORYX_PHYSICAL_SEC_RESERVE=1` experiment is off by default.
+The new `REVIVE_PHYSICAL_SEC_RESERVE=1` experiment is off by default.
 On native Windows it uses the runtime's existing commit-on-map path for
 ordinary sections of at least 1 GiB. Smaller sections and the separate alias
 pool retain their policies. The threshold is a conservative test choice.

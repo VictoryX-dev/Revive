@@ -34,7 +34,7 @@ impl AmdBranches {
     }
 }
 
-/// Whether `VICTORYX_AMD_PLAIN_BRANCHES` is `all` (the default) rather than
+/// Whether `REVIVE_AMD_PLAIN_BRANCHES` is `all` (the default) rather than
 /// `classifier`: every AMD program branches on plain conditions, not only the shadow
 /// classifier. AMD's RDNA compiler (`amdxc64.dll`) was seen taking the wrong side of
 /// `br i1 (xor i1 c, true)` in the classifier (lost direct light) and in the terrain
@@ -46,7 +46,7 @@ impl AmdBranches {
 pub(crate) fn plain_branches_everywhere() -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALL.get_or_init(|| {
-        !std::env::var_os("VICTORYX_AMD_PLAIN_BRANCHES")
+        !std::env::var_os("REVIVE_AMD_PLAIN_BRANCHES")
             .is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("classifier"))
     })
 }
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn workarounds_are_scoped_to_the_vendor_and_program() {
         use AmdBranches::{Off, Plain, Skinning};
-        // (hash, with VICTORYX_AMD_PLAIN_BRANCHES=all, with =classifier)
+        // (hash, with REVIVE_AMD_PLAIN_BRANCHES=all, with =classifier)
         for (hash, all, classifier) in [
             (0x9991e29feaa26e3e, Plain, Plain),
             (0xdd24ff46af3ae6ee, Skinning, Skinning),
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn the_amd_branch_scope_keys_the_shader_cache() {
-        assert!(crate::SWITCHES.contains(&"VICTORYX_AMD_PLAIN_BRANCHES"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_AMD_PLAIN_BRANCHES"));
     }
 
     /// A branch on 65 negations of a condition (as a value defined through itself in an

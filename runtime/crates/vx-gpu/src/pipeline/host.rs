@@ -24,7 +24,7 @@ mod links;
 mod meshtrim;
 
 pub(super) fn mesh_trim_enabled() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| vx_core::switch::on_unless_off("VICTORYX_MESH_TRIM"));
+    static ON: LazyLock<bool> = LazyLock::new(|| vx_core::switch::on_unless_off("REVIVE_MESH_TRIM"));
     *ON
 }
 
@@ -195,7 +195,7 @@ fn d16_bias_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
-            std::env::var("VICTORYX_D16_BIAS").ok().as_deref().map(str::trim),
+            std::env::var("REVIVE_D16_BIAS").ok().as_deref().map(str::trim),
             Some("0" | "off" | "false" | "no")
         )
     })
@@ -228,7 +228,7 @@ impl GraphicsState {
     }
 
     /// Whether it draws depth-tested to colour targets: the world's geometry
-    /// and its materials, the draws `VICTORYX_ASYNC_GEOMETRY` may leave out
+    /// and its materials, the draws `REVIVE_ASYNC_GEOMETRY` may leave out
     /// while their pipeline is made (`super::make::skips_unmade_geometry`).
     /// Not a depth-only pass (a shadow map's casters, missing from a cached
     /// cascade for its lifetime) and not a screen pass or an effect.
@@ -759,9 +759,9 @@ impl Stage {
 
 /// Whether replaced rectangle-list vertex shaders bypass `rect_list_gs` and
 /// expand console rectangles into triangle lists directly via `SV_VertexID`
-/// (2 triangles = 6 vertices per 3-vertex rectangle). `VICTORYX_ZERO_GS_RECT=1`
+/// (2 triangles = 6 vertices per 3-vertex rectangle). `REVIVE_ZERO_GS_RECT=1`
 /// (or `on`/`true`/`yes`) or `0` (or `off`/`false`/`no`) says; unset, it is on only
-/// when the retired replacements are read (`VICTORYX_RETIRED_REPLACEMENTS=0`): the
+/// when the retired replacements are read (`REVIVE_RETIRED_REPLACEMENTS=0`): the
 /// five rectangle vertex replacements it needs are all retired
 /// (`shader_replace::RETIRED`), so by default it is off and the rectangle
 /// pipelines are as on a build without those files.
@@ -769,7 +769,7 @@ pub(crate) fn zero_gs_rect_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         parse_zero_gs_rect(
-            std::env::var("VICTORYX_ZERO_GS_RECT").ok().as_deref(),
+            std::env::var("REVIVE_ZERO_GS_RECT").ok().as_deref(),
             crate::shader_replace::retired_left_out(),
         )
     })
@@ -802,7 +802,7 @@ pub(crate) enum RectMode {
 }
 
 /// Decides whether a graphics pipeline with `topology_is_rects` can run in
-/// Zero-GS `ExpandTriangles` mode (only when `VICTORYX_ZERO_GS_RECT` is on AND
+/// Zero-GS `ExpandTriangles` mode (only when `REVIVE_ZERO_GS_RECT` is on AND
 /// the vertex shader was actually replaced by `shader_replace`), else falls
 /// back to `rect_list_gs` (`PassThrough`) or `None`.
 fn use_zero_gs_rects(topology_is_rects: bool, vs_replaced: bool, zero_gs_enabled: bool) -> bool {
@@ -841,7 +841,7 @@ pub(crate) struct HostPipeline {
     pub(crate) quad_stage: bool,
     /// True when the pipeline never writes depth (`DepthWriteMask == ZERO`)
     /// nor stencil (`!StencilEnable || StencilWriteMask == 0`), allowing
-    /// `draw.rs` to bind a read-only DSV (`VICTORYX_READ_ONLY_DSV`).
+    /// `draw.rs` to bind a read-only DSV (`REVIVE_READ_ONLY_DSV`).
     pub(crate) depth_read_only: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
@@ -911,7 +911,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 /// and Intel too (black sunlit blocks). Select the unpromoted translation
 /// before building both the binding plan and the PSO. Unpromoted bindings
 /// change only how the two programs bind what they read, never what they
-/// compute. On every vendor unless `VICTORYX_SUN_TILE_GUARD` is `0`/`off`
+/// compute. On every vendor unless `REVIVE_SUN_TILE_GUARD` is `0`/`off`
 /// (NVIDIA only, as before); [`sun_tile_guard_everywhere`]. Ported from
 /// skuza-oss/vodka 1280548 (#2571, GPL-3.0-or-later).
 fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool, everywhere: bool) -> bool {
@@ -921,13 +921,13 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool, every
 }
 
 /// [`sun_tile_lean_compute_guard`] on every vendor: on unless
-/// `VICTORYX_SUN_TILE_GUARD` is `0` or `off`. It changes two pipelines'
+/// `REVIVE_SUN_TILE_GUARD` is `0` or `off`. It changes two pipelines'
 /// root signatures, so it is part of the warm manifest's identity (not
 /// runtime-only).
 fn sun_tile_guard_everywhere() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(vx_core::switch::word("VICTORYX_SUN_TILE_GUARD", &["0", "1", "off", "on"]), Some("0" | "off"))
+        !matches!(vx_core::switch::word("REVIVE_SUN_TILE_GUARD", &["0", "1", "off", "on"]), Some("0" | "off"))
     })
 }
 
@@ -1003,7 +1003,7 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        // When `VICTORYX_ZERO_GS_RECT=0` disables Zero-GS on a `RECTANGLES`
+        // When `REVIVE_ZERO_GS_RECT=0` disables Zero-GS on a `RECTANGLES`
         // pipeline whose vertex shader was replaced by a 6-vertex Zero-GS
         // `shader_replace` module, select `Shader::lists_translated()` for the
         // vertex stage so `RectMode::PassThrough` pairs `rect_list_gs` with
@@ -1298,11 +1298,11 @@ impl HostPipeline {
         }
 
         // A pipeline the title makes for rectangles either:
-        // - runs Zero-GS (`RectMode::ExpandTriangles`) when `VICTORYX_ZERO_GS_RECT`
+        // - runs Zero-GS (`RectMode::ExpandTriangles`) when `REVIVE_ZERO_GS_RECT`
         //   is enabled AND the vertex stage came from `shader_replace` (its
         //   replacement VS expands 3->6 vertices via `SV_VertexID` with no GS), or
         // - attaches `rect_list_gs` (`RectMode::PassThrough`) as a safety fallback
-        //   for unreplaced vertex shaders or `VICTORYX_ZERO_GS_RECT=0`.
+        //   for unreplaced vertex shaders or `REVIVE_ZERO_GS_RECT=0`.
         let zero_gs_rects = use_zero_gs_rects(
             g.topology.0 == RECTANGLES,
             picked[0].replaced,
@@ -2725,7 +2725,7 @@ mod direct_tests {
         assert_eq!(root_dwords(&params), 32 + 30);
         assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
 
-        // When `VICTORYX_ZERO_GS_RECT=0` forces an unreplaced VS fallback, stage 0
+        // When `REVIVE_ZERO_GS_RECT=0` forces an unreplaced VS fallback, stage 0
         // selects `lists_translated()` (the original 3-vertex console VS) while
         // keeping stage 1 on its direct bindings when root dwords fit.
         let (params, _ranges, bound) = bindings(
@@ -2757,7 +2757,7 @@ mod direct_tests {
         }
 
         // Zero-GS only activates when topology is RECTANGLES, VS was replaced by
-        // `shader_replace`, AND `VICTORYX_ZERO_GS_RECT` is enabled.
+        // `shader_replace`, AND `REVIVE_ZERO_GS_RECT` is enabled.
         assert!(super::use_zero_gs_rects(true, true, true));
         // Safety fallbacks: unreplaced VS, switch=0, or non-rect topology keep GS / None.
         assert!(!super::use_zero_gs_rects(true, false, true));
@@ -2885,12 +2885,12 @@ mod direct_tests {
 }
 
 /// Whether Root Signature 1.1 `DATA_STATIC_WHILE_SET_AT_EXECUTE` and unused-stage
-/// `DENY_*_SHADER_ROOT_ACCESS` flags are enabled (`VICTORYX_RS11_STATIC`, default ON).
+/// `DENY_*_SHADER_ROOT_ACCESS` flags are enabled (`REVIVE_RS11_STATIC`, default ON).
 /// Exported so `pipeline/manifest.rs` can include it in the PSO disk-cache key.
 pub(crate) fn rs11_static_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("VICTORYX_RS11_STATIC")
+        !std::env::var("REVIVE_RS11_STATIC")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
@@ -2899,7 +2899,7 @@ pub(crate) fn rs11_static_enabled() -> bool {
 /// `larpcity/larp` #5497 / `Androtim/MiniXS` #567 and extended for Phase 3):
 /// read-only layer metadata (`SLOT_STRIDES`, `SLOT_SHIFTS`) and RTAS root SRVs
 /// (`is_rtas_slot`) use `DATA_STATIC_WHILE_SET_AT_EXECUTE` when
-/// `VICTORYX_RS11_STATIC` is enabled. Promoted direct constant SRVs
+/// `REVIVE_RS11_STATIC` is enabled. Promoted direct constant SRVs
 /// (`is_direct_constant_slot`) use `DATA_STATIC_WHILE_SET_AT_EXECUTE` only when
 /// `!any_stage_stores` (a `ConstantKind::Card` direct constant may point into a
 /// GPU-writable shadow buffer). `SLOT_MEMORY` (`t253`) and all UAVs stay

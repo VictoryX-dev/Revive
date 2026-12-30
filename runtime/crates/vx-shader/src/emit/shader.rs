@@ -17,7 +17,7 @@ thread_local! {
     /// its clean-up, for tests.
     pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// Tests: the clean-up without the exact integer range rewrites even with
-    /// `VICTORYX_EXACT_OPT` ([`Module::set_exact_ranges`]), for a test of another rewrite behind
+    /// `REVIVE_EXACT_OPT` ([`Module::set_exact_ranges`]), for a test of another rewrite behind
     /// the switch that compares whole translations with and without it.
     pub(crate) static TEST_NO_EXACT_RANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -39,15 +39,15 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
 /// First shader register (`b<PROMOTED_CBV_BASE>` in [`ROOT_CBV_SPACE`]) used
 /// for static table-bound constant buffers promoted to native root CBVs
-/// (`VICTORYX_PROMOTE_CBVS`).
+/// (`REVIVE_PROMOTE_CBVS`).
 pub const PROMOTED_CBV_BASE: u8 = 128;
 /// First shader register (`t<PROMOTED_SRV_BASE>` in [`ROOT_CBV_SPACE`]) used
 /// for static read-only raw/structured table buffer SRVs promoted to native
-/// root SRVs (`VICTORYX_PROMOTE_SRVS`).
+/// root SRVs (`REVIVE_PROMOTE_SRVS`).
 pub const PROMOTED_SRV_BASE: u8 = 128;
 /// Bit position in a non-heap [`SLOT_TABLES`] word where `shift >> 2` (`0..=3`,
 /// for raw buffer view shifts 0, 4, 8 or 12) is packed when `HostShader::packed_shifts`
-/// is true (`VICTORYX_PACKED_SHIFTS`).
+/// is true (`REVIVE_PACKED_SHIFTS`).
 pub const SHIFT_PACK_SHIFT: u32 = 28;
 /// Mask stripping [`BYTES_IN_HEAP`] and packed shift bits (`28..=31`) from a
 /// [`SLOT_TABLES`] word to recover the clean host view-heap slot index.
@@ -366,7 +366,7 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The mesh programs of this process's translations that `VICTORYX_MESH_OUTPUTS_ONCE` changed
+/// The mesh programs of this process's translations that `REVIVE_MESH_OUTPUTS_ONCE` changed
 /// (`bitcode/mesh_once.rs`), and the output writes it took out of them. Each form a program is
 /// finished in counts (a translation may finish two).
 static MESH_ONCE_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -569,7 +569,7 @@ impl Shader {
         g
     }
 
-    /// `VICTORYX_LDS_HOIST` (off unless asked for): a compute program with no group memory
+    /// `REVIVE_LDS_HOIST` (off unless asked for): a compute program with no group memory
     /// of its own keeps the dispatch-invariant values of its loops in it
     /// (`Module::spill_loop_invariants_to_lds`, which says when and how), at most 1 KiB:
     /// the `[N x i32]` this then declares. With the fill at the entry, only in a group of
@@ -1136,7 +1136,7 @@ impl Shader {
         {
             passes &= !super::bitcode::opt::JUMPS;
         }
-        // Compute (or pixel when VICTORYX_LIMIT_EXIT=2) loops that still branch to the
+        // Compute (or pixel when REVIVE_LIMIT_EXIT=2) loops that still branch to the
         // iteration-limit abort block leave by their own exit instead (ported from
         // Edynu/larp-amd-rdna `5ab0e8cb`/`3651f5de`/`fc2c608e`/`2f22949a`).
         let abort = self.abort.filter(|_| {
@@ -1211,7 +1211,7 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
-        // `VICTORYX_MESH_OUTPUTS_ONCE`, behind the clean-up, on the program as it is written:
+        // `REVIVE_MESH_OUTPUTS_ONCE`, behind the clean-up, on the program as it is written:
         // every test of one condition is one value by now, which the pass looks for, and
         // nothing after it decides anything about the program's arithmetic, so every other
         // instruction is the one the translation has with the switch off.
@@ -1686,7 +1686,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        // (`VICTORYX_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // (`REVIVE_JOIN_EDGES`: one exit block for a loop whose exits all lead
         // to one join, as DXC writes them; before the latches are made one)
         if super::join_edges() {
             self.m.skip_empty_edges();
@@ -1856,13 +1856,13 @@ impl Shader {
     }
 }
 
-/// `VICTORYX_EARLY_DEPTH_RECOVER` (default on; `0`, `off` or `false` turns it off):
+/// `REVIVE_EARLY_DEPTH_RECOVER` (default on; `0`, `off` or `false` turns it off):
 /// recover `ForceEarlyDepthStencil` on clean pixel shaders whose post-opt IR has
 /// no discards, UAV writes, ROVs, quad-masking, or depth/coverage/stencil exports.
 /// Adapted from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later).
 fn early_depth_recover() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_switch_on("VICTORYX_EARLY_DEPTH_RECOVER"))
+    *ON.get_or_init(|| super::lower::env_switch_on("REVIVE_EARLY_DEPTH_RECOVER"))
 }
 
 #[cfg(test)]
@@ -1870,7 +1870,7 @@ mod tests {
     use super::*;
     use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
 
-    /// Pure decision table for `VICTORYX_HEAP_FIRST_LANE`: on by default on Windows
+    /// Pure decision table for `REVIVE_HEAP_FIRST_LANE`: on by default on Windows
     /// AMD only, off on NVIDIA and under Wine, and explicitly overrideable.
     #[test]
     fn heap_first_lane_decision_table() {

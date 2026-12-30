@@ -1,4 +1,4 @@
-//! `VICTORYX_JOIN_WAKE=0|off|report|1|on|all` (auto-enabled as `1` on CPUs
+//! `REVIVE_JOIN_WAKE=0|off|report|1|on|all` (auto-enabled as `1` on CPUs
 //! with 12+ logical threads, off below): when the title's main thread enters a
 //! task-graph join (`TaskGraph_WaitAndReset`, title+0x5098940) with the graph
 //! not done, job workers sleeping while work sits queued in pools 0 and 1 are
@@ -27,15 +27,15 @@
 //! Three more switches, all off by default and for A/B only (they change
 //! when threads run, not what they do), each needing the join hook above:
 //!
-//! - `VICTORYX_JOINWAKE_SPILL=1`: when pool 0 has more busy plus queued
+//! - `REVIVE_JOINWAKE_SPILL=1`: when pool 0 has more busy plus queued
 //!   work than workers, the excess also asks for workers of the pool that
 //!   pool 0 links to (its +0x28; the title's own pending-signal function,
 //!   title+0x4da4200, hands excess over the same way).
-//! - `VICTORYX_JOINWAKE_5DF640=1`: the same wake before the main thread
+//! - `REVIVE_JOINWAKE_5DF640=1`: the same wake before the main thread
 //!   blocks in the title's descriptor wait (the call at title+0x5df640 in
 //!   title+0x5df600, to the wait thunk title+0x1784d0), so its job workers
 //!   are running while it sleeps there too.
-//! - `VICTORYX_MAIN_PRIO=1` (or `2`): the main thread, once identified at
+//! - `REVIVE_MAIN_PRIO=1` (or `2`): the main thread, once identified at
 //!   its world join, is raised to above normal (`2`: highest); never
 //!   lowered. On the console the main thread has a core to itself; here
 //!   it competes with our own workers and the title's job threads.
@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use vx_loader::callhook::{self, Regs};
 
-/// Logical-thread floor above which `VICTORYX_JOIN_WAKE` auto-enables as `1`.
+/// Logical-thread floor above which `REVIVE_JOIN_WAKE` auto-enables as `1`.
 const AUTO_JOIN_WAKE_THREADS: usize = 12;
 
 /// The one build whose bytes these are.
@@ -145,11 +145,11 @@ enum Mode {
 static MODE: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
-/// `VICTORYX_JOINWAKE_SPILL` placed (its bytes matched).
+/// `REVIVE_JOINWAKE_SPILL` placed (its bytes matched).
 static SPILL: AtomicBool = AtomicBool::new(false);
-/// `VICTORYX_MAIN_PRIO`: the priority the main thread is raised to (0: none).
+/// `REVIVE_MAIN_PRIO`: the priority the main thread is raised to (0: none).
 static MAIN_PRIO: AtomicI32 = AtomicI32::new(0);
-/// `VICTORYX_JOINWAKE_5DF640` placed (its bytes matched, the call redirected).
+/// `REVIVE_JOINWAKE_5DF640` placed (its bytes matched, the call redirected).
 static DESC_WAIT: AtomicBool = AtomicBool::new(false);
 
 /// Joins, with queued work while a worker slept, wake calls, workers
@@ -299,7 +299,7 @@ fn read_and_wake(m: Mode) -> (bool, u64) {
     (helped, wake(&plan, busy))
 }
 
-/// The main thread's priority `VICTORYX_MAIN_PRIO`'s `raw` value asks for:
+/// The main thread's priority `REVIVE_MAIN_PRIO`'s `raw` value asks for:
 /// `1`/`on` above normal, `2` highest; unset, `0`, `off` and anything
 /// else: none.
 fn main_priority(raw: Option<&str>) -> Option<i32> {
@@ -317,7 +317,7 @@ fn raises(wanted: i32, before: i32) -> bool {
 }
 
 /// Once, on the main thread when it is identified: raises it to
-/// `VICTORYX_MAIN_PRIO`'s priority.
+/// `REVIVE_MAIN_PRIO`'s priority.
 #[cold]
 fn identified_main() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
@@ -330,15 +330,15 @@ fn identified_main() {
     // SAFETY: as above.
     let before = unsafe { GetThreadPriority(thread) };
     if !raises(wanted, before) {
-        tracing::info!(priority = before, "join wake: the title's main thread already runs at or above VICTORYX_MAIN_PRIO");
+        tracing::info!(priority = before, "join wake: the title's main thread already runs at or above REVIVE_MAIN_PRIO");
         return;
     }
     // SAFETY: as above.
     if unsafe { SetThreadPriority(thread, wanted) } != 0 {
-        tracing::info!(from = before, to = wanted, "join wake: the title's main thread raised (VICTORYX_MAIN_PRIO)");
+        tracing::info!(from = before, to = wanted, "join wake: the title's main thread raised (REVIVE_MAIN_PRIO)");
     } else {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(%error, "join wake: the title's main thread not raised (VICTORYX_MAIN_PRIO)");
+        tracing::warn!(%error, "join wake: the title's main thread not raised (REVIVE_MAIN_PRIO)");
     }
 }
 
@@ -390,7 +390,7 @@ unsafe extern "C" fn entered(regs: *mut Regs) {
     let _ = OPEN.try_with(|o| o.set((graph, now_us())));
 }
 
-/// Before the main thread's descriptor wait (`VICTORYX_JOINWAKE_5DF640`):
+/// Before the main thread's descriptor wait (`REVIVE_JOINWAKE_5DF640`):
 /// the join's wake, so the workers run while it sleeps there.
 unsafe extern "C" fn descriptor_wait(_regs: *mut Regs) {
     if !on_main(None) {
@@ -406,7 +406,7 @@ fn asked(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
-/// Places `VICTORYX_JOINWAKE_SPILL` and `VICTORYX_JOINWAKE_5DF640` if asked
+/// Places `REVIVE_JOINWAKE_SPILL` and `REVIVE_JOINWAKE_5DF640` if asked
 /// for and their bytes match; each is left out alone if not.
 ///
 /// # Safety
@@ -417,33 +417,33 @@ unsafe fn install_extras(base: usize) {
         // SAFETY: inside the mapped image (the caller's promise).
         unsafe { std::slice::from_raw_parts((base + off) as *const u8, len) }
     };
-    if asked(std::env::var("VICTORYX_JOINWAKE_SPILL").ok().as_deref()) {
+    if asked(std::env::var("REVIVE_JOINWAKE_SPILL").ok().as_deref()) {
         if bytes(SIGNAL_PENDING, SIGNAL_PENDING_BYTES.len()) == SIGNAL_PENDING_BYTES {
             SPILL.store(true, Relaxed);
-            tracing::info!("join wake (VICTORYX_JOINWAKE_SPILL=1): pool 0's excess asks for its linked pool's workers");
+            tracing::info!("join wake (REVIVE_JOINWAKE_SPILL=1): pool 0's excess asks for its linked pool's workers");
         } else {
-            tracing::warn!("join wake (VICTORYX_JOINWAKE_SPILL): the pending-signal function is not the known bytes; not placed");
+            tracing::warn!("join wake (REVIVE_JOINWAKE_SPILL): the pending-signal function is not the known bytes; not placed");
         }
     }
-    if asked(std::env::var("VICTORYX_JOINWAKE_5DF640").ok().as_deref()) {
+    if asked(std::env::var("REVIVE_JOINWAKE_5DF640").ok().as_deref()) {
         if bytes(DESC_WAIT_FN, DESC_WAIT_BODY.len()) != DESC_WAIT_BODY
             || bytes(WAIT_THUNK, WAIT_THUNK_BYTES.len()) != WAIT_THUNK_BYTES
         {
-            tracing::warn!("join wake (VICTORYX_JOINWAKE_5DF640): the descriptor wait is not the known bytes; not placed");
+            tracing::warn!("join wake (REVIVE_JOINWAKE_5DF640): the descriptor wait is not the known bytes; not placed");
         // SAFETY: the caller's promise; redirect_call checks the call again.
         } else if let Err(e) = unsafe { callhook::redirect_call(base + DESC_WAIT_CALL, base + WAIT_THUNK, descriptor_wait) } {
-            tracing::warn!("join wake (VICTORYX_JOINWAKE_5DF640): the descriptor wait not hooked ({e})");
+            tracing::warn!("join wake (REVIVE_JOINWAKE_5DF640): the descriptor wait not hooked ({e})");
         } else {
             DESC_WAIT.store(true, Relaxed);
-            tracing::info!("join wake (VICTORYX_JOINWAKE_5DF640=1): wakes before the main thread's descriptor wait");
+            tracing::info!("join wake (REVIVE_JOINWAKE_5DF640=1): wakes before the main thread's descriptor wait");
         }
     }
-    let raw = std::env::var("VICTORYX_MAIN_PRIO").ok();
+    let raw = std::env::var("REVIVE_MAIN_PRIO").ok();
     if let Some(p) = main_priority(raw.as_deref()) {
         MAIN_PRIO.store(p, Relaxed);
-        tracing::info!(priority = p, "join wake (VICTORYX_MAIN_PRIO): the title's main thread is raised once identified");
+        tracing::info!(priority = p, "join wake (REVIVE_MAIN_PRIO): the title's main thread is raised once identified");
     } else if raw.as_deref().is_some_and(|v| !matches!(v.trim(), "" | "0" | "off")) {
-        tracing::warn!("join wake (VICTORYX_MAIN_PRIO): not 0, 1 or 2; the main thread keeps its priority");
+        tracing::warn!("join wake (REVIVE_MAIN_PRIO): not 0, 1 or 2; the main thread keeps its priority");
     }
 }
 
@@ -481,23 +481,23 @@ pub fn main_tid() -> Option<u32> {
     }
 }
 
-/// Places the join's hooks for `VICTORYX_JOIN_WAKE`, if enabled (auto on 12+
+/// Places the join's hooks for `REVIVE_JOIN_WAKE`, if enabled (auto on 12+
 /// logical threads) and the bytes match the known build.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title code runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let raw = std::env::var("VICTORYX_JOIN_WAKE").ok();
+    let raw = std::env::var("REVIVE_JOIN_WAKE").ok();
     let m = match parse_mode(raw.as_deref(), logical) {
         Ok(Mode::Off) => return,
         Ok(m) => m,
         Err(other) => {
-            tracing::warn!("join wake (VICTORYX_JOIN_WAKE={other}): not 0, report, 1 or all; nothing placed");
+            tracing::warn!("join wake (REVIVE_JOIN_WAKE={other}): not 0, report, 1 or all; nothing placed");
             return;
         }
     };
-    let refused = |why: String| tracing::warn!("join wake (VICTORYX_JOIN_WAKE): refused: {why}; nothing placed");
+    let refused = |why: String| tracing::warn!("join wake (REVIVE_JOIN_WAKE): refused: {why}; nothing placed");
     if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
         return refused(format!("the image {blake3_hex} is not the known build"));
     }
@@ -535,7 +535,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             _ => "all",
         },
         logical,
-        "join wake (VICTORYX_JOIN_WAKE): placed at the title's task-graph join (0 disables)"
+        "join wake (REVIVE_JOIN_WAKE): placed at the title's task-graph join (0 disables)"
     );
     if reports(m, SPILL.load(Relaxed), DESC_WAIT.load(Relaxed), MAIN_PRIO.load(Relaxed)) {
         let _ = std::thread::Builder::new().name("vx-join-wake".into()).spawn(|| {

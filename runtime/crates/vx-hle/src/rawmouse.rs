@@ -1,4 +1,4 @@
-//! The mouse's raw input on a thread of its own (`VICTORYX_MOUSE_RAW_THREAD`,
+//! The mouse's raw input on a thread of its own (`REVIVE_MOUSE_RAW_THREAD`,
 //! on by default; `0` takes it back to the title's window).
 //!
 //! Ported from skuza-oss/vodka (GPL-3.0-or-later): `crates/larp-hle/src/mouselook.rs`
@@ -33,7 +33,7 @@ const OWNER_CHECK_MS: u32 = 1000;
 #[cfg(windows)]
 const TIMED_OUT: &str = "timed out starting";
 
-/// Whether `VICTORYX_MOUSE_RAW_THREAD` (its value, if set) asks for the thread:
+/// Whether `REVIVE_MOUSE_RAW_THREAD` (its value, if set) asks for the thread:
 /// on unless one of the usual off words.
 fn wanted_by(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -68,14 +68,14 @@ fn owner(devices: &[(u16, u16, usize)], ours: usize) -> Owner {
     }
 }
 
-/// Starts the thread, once, unless `VICTORYX_MOUSE_RAW_THREAD` turns it off;
+/// Starts the thread, once, unless `REVIVE_MOUSE_RAW_THREAD` turns it off;
 /// returns when its window has the mouse's raw input or did not get it (then
 /// the title's window takes it, as before).
 #[cfg(windows)]
 pub fn start() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if !wanted_by(std::env::var("VICTORYX_MOUSE_RAW_THREAD").ok().as_deref()) {
-        tracing::info!("mouse: raw input on the title's window (VICTORYX_MOUSE_RAW_THREAD=0)");
+    if !wanted_by(std::env::var("REVIVE_MOUSE_RAW_THREAD").ok().as_deref()) {
+        tracing::info!("mouse: raw input on the title's window (REVIVE_MOUSE_RAW_THREAD=0)");
         return;
     }
     STARTED.get_or_init(|| {
@@ -91,7 +91,7 @@ pub fn start() {
         };
         match outcome {
             Ok(()) => tracing::info!(
-                "mouse: raw input on a thread of its own (the camera's counts no longer wait for the title's message pump; VICTORYX_MOUSE_RAW_THREAD)"
+                "mouse: raw input on a thread of its own (the camera's counts no longer wait for the title's message pump; REVIVE_MOUSE_RAW_THREAD)"
             ),
             // Still starting: it may yet take the mouse (it logs when it does).
             Err(why) if why == TIMED_OUT => tracing::warn!(
@@ -190,7 +190,7 @@ fn run(tx: std::sync::mpsc::SyncSender<Result<(), String>>) {
     ACTIVE.store(true, Ordering::Release);
     if tx.send(Ok(())).is_err() {
         // `start` stopped waiting (and said so): the thread has it now.
-        tracing::info!("mouse: the raw-input thread took the mouse after its start wait (VICTORYX_MOUSE_RAW_THREAD)");
+        tracing::info!("mouse: the raw-input thread took the mouse after its start wait (REVIVE_MOUSE_RAW_THREAD)");
     }
     // SAFETY: zeroed MSG is a valid out value.
     let mut msg: MSG = unsafe { std::mem::zeroed() };

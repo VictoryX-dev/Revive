@@ -226,12 +226,12 @@ pub(super) fn default_text() -> String {
          ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
          ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
          ; cannot be written here (the variable takes any).\n\
-         ; Values: default, a folder's path. Takes effect at the next start. VICTORYX_PIPELINE_CACHE_DIR wins over it.\n\
+         ; Values: default, a folder's path. Takes effect at the next start. REVIVE_PIPELINE_CACHE_DIR wins over it.\n\
          pipeline_cache_dir = default\n\
          \n\
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
-         ; Values: default (off), off, on. Takes effect at the next start. VICTORYX_KEEP_GRAPHICS_PIPELINES wins.\n\
+         ; Values: default (off), off, on. Takes effect at the next start. REVIVE_KEEP_GRAPHICS_PIPELINES wins.\n\
          keep_graphics_pipelines = default\n",
     );
     out

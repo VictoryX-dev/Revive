@@ -2411,10 +2411,10 @@ mod tests {
 
     /// PNG pictures of the menu over a bright and a dark frame (a tab with a row picked, the
     /// list of a row's values open, the reset question) and of the pipelines' progress panel,
-    /// written where `VICTORYX_MENU_PREVIEWS` says (nothing is written without it).
+    /// written where `REVIVE_MENU_PREVIEWS` says (nothing is written without it).
     #[test]
     fn menu_previews() {
-        let Some(dir) = std::env::var_os("VICTORYX_MENU_PREVIEWS") else { return };
+        let Some(dir) = std::env::var_os("REVIVE_MENU_PREVIEWS") else { return };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("the folder");
         let shots = [
@@ -2476,11 +2476,11 @@ mod tests {
         }
     }
 
-    /// A picture of the look in `VICTORYX_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `REVIVE_MENU_SHOT` (a .ppm file), to compare with Darner's.
     #[test]
-    #[ignore = "writes a picture; run with VICTORYX_MENU_SHOT"]
+    #[ignore = "writes a picture; run with REVIVE_MENU_SHOT"]
     fn look_picture() {
-        let Some(path) = std::env::var_os("VICTORYX_MENU_SHOT") else { return };
+        let Some(path) = std::env::var_os("REVIVE_MENU_SHOT") else { return };
         let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
@@ -2489,12 +2489,12 @@ mod tests {
         std::fs::write(path, ppm).unwrap();
     }
 
-    /// A picture of the performance panel in this look in `VICTORYX_PERF_SHOT` (a .ppm file).
+    /// A picture of the performance panel in this look in `REVIVE_PERF_SHOT` (a .ppm file).
     #[test]
-    #[ignore = "writes a picture; run with VICTORYX_PERF_SHOT"]
+    #[ignore = "writes a picture; run with REVIVE_PERF_SHOT"]
     fn perf_picture() {
         use vx_gpu::overlay::{Band, Panel, Row, Span, Tone};
-        let Some(path) = std::env::var_os("VICTORYX_PERF_SHOT") else { return };
+        let Some(path) = std::env::var_os("REVIVE_PERF_SHOT") else { return };
         let span = |column: u16, text: &str, tone: Tone| Span { column, text: text.into(), tone };
         let line = |label: &str, value: &str| Row { band: Band::Plain, spans: vec![span(0, label, Tone::Dim), span(18, value, Tone::Value)] };
         let bars = (0..120u32).map(|i| ((90 + (i * 37) % 60) as u8, if i % 29 == 0 { Tone::Fixed } else { Tone::Value })).collect();

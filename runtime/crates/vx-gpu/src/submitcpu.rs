@@ -12,12 +12,12 @@
 //! have gone to the card meanwhile, and the bytes of the alias pool's
 //! zeroing done by a clear and by a copy.
 //!
-//! Every switch is read once. `VICTORYX_BUDGET_ZERO_AT_CLOSE`,
-//! `VICTORYX_THIN_EMPTY_ELIDE`,
-//! `VICTORYX_MERGE_PRELUDES`, `VICTORYX_FOLD_PRELUDES`,
-//! `VICTORYX_GROUP_MARK_REUSE`, `VICTORYX_QUERY_CHUNK_POOL` and the card's
+//! Every switch is read once. `REVIVE_BUDGET_ZERO_AT_CLOSE`,
+//! `REVIVE_THIN_EMPTY_ELIDE`,
+//! `REVIVE_MERGE_PRELUDES`, `REVIVE_FOLD_PRELUDES`,
+//! `REVIVE_GROUP_MARK_REUSE`, `REVIVE_QUERY_CHUNK_POOL` and the card's
 //! clock without its own signal per title submission
-//! (`VICTORYX_CARD_CLOCK_OWN_FENCES=0`, `VICTORYX_CARD_CLOCK=auto`) are on
+//! (`REVIVE_CARD_CLOCK_OWN_FENCES=0`, `REVIVE_CARD_CLOCK=auto`) are on
 //! by default after a review of what each changes (fewer lists and calls,
 //! the same commands on the card in the same order); the rest are off
 //! unless set.
@@ -52,7 +52,7 @@ fn read_once(cell: &OnceLock<bool>, var: &str, default: bool) -> bool {
     })
 }
 
-/// `VICTORYX_BUDGET_ZERO_AT_CLOSE` (on by default; `0` disables): the indirect
+/// `REVIVE_BUDGET_ZERO_AT_CLOSE` (on by default; `0` disables): the indirect
 /// budget a list's clamps charge is zeroed at the end of the list's run,
 /// ready for the next one, instead of in the middle of the list before its
 /// first clamp (`crate::host` `HostList::budget`).
@@ -62,10 +62,10 @@ pub(crate) fn budget_zero_at_close() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_BUDGET_ZERO_AT_CLOSE", true)
+    read_once(&ON, "REVIVE_BUDGET_ZERO_AT_CLOSE", true)
 }
 
-/// `VICTORYX_CARD_CLOCK_OWN_FENCES`: with `1` the card's clock (the busy
+/// `REVIVE_CARD_CLOCK_OWN_FENCES`: with `1` the card's clock (the busy
 /// share of the frame line and the HUD) sends a signal of its own on a
 /// queue's clock fence behind every send, as it did before. With `0`, the
 /// default: a title submission, which signals the host's fence right behind
@@ -76,15 +76,15 @@ pub(crate) fn budget_zero_at_close() -> bool {
 /// skuza-oss/vodka (GPL-3.0-or-later) runs by default.
 pub(crate) fn card_clock_own_fences() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_CARD_CLOCK_OWN_FENCES", false)
+    read_once(&ON, "REVIVE_CARD_CLOCK_OWN_FENCES", false)
 }
 
-/// When the card's clock runs (`VICTORYX_CARD_CLOCK`).
+/// When the card's clock runs (`REVIVE_CARD_CLOCK`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClockMode {
     /// `auto`, the default: while something reads the busy share as it
-    /// goes (the HUD shown, a diagnostics build, `VICTORYX_CARD_TIMES`,
-    /// the bench recorder `VICTORYX_BENCH_CSV`).
+    /// goes (the HUD shown, a diagnostics build, `REVIVE_CARD_TIMES`,
+    /// the bench recorder `REVIVE_BENCH_CSV`).
     Auto,
     /// `1`: always, as before (the frame line's busy share in every log).
     Always,
@@ -114,9 +114,9 @@ pub(crate) struct ClockReaders {
     pub diagnostics: bool,
     /// The HUD is shown.
     pub hud: bool,
-    /// The card's times are on (`VICTORYX_CARD_TIMES`).
+    /// The card's times are on (`REVIVE_CARD_TIMES`).
     pub times: bool,
-    /// The per-frame recorder (`VICTORYX_BENCH_CSV`), whose `card_idle_ms`
+    /// The per-frame recorder (`REVIVE_BENCH_CSV`), whose `card_idle_ms`
     /// column is the clock's.
     pub recorder: bool,
 }
@@ -131,7 +131,7 @@ pub(crate) fn clock_wanted(mode: ClockMode, readers: ClockReaders) -> bool {
     }
 }
 
-/// `VICTORYX_CARD_CLOCK`: whether the card's clock (`crate::host`
+/// `REVIVE_CARD_CLOCK`: whether the card's clock (`crate::host`
 /// `CardClock`: a signal on a fence of its own behind each send that does
 /// not signal the host's fence, two threads per host queue that wait for
 /// them) runs now. Read once; the HUD is asked each time, as it can be
@@ -140,9 +140,9 @@ pub(crate) fn clock_wanted(mode: ClockMode, readers: ClockReaders) -> bool {
 pub(crate) fn card_clock_wanted() -> bool {
     static MODE: OnceLock<ClockMode> = OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        let mode = clock_mode(std::env::var("VICTORYX_CARD_CLOCK").ok().as_deref());
+        let mode = clock_mode(std::env::var("REVIVE_CARD_CLOCK").ok().as_deref());
         if mode != ClockMode::Auto {
-            tracing::info!(?mode, "submission CPU: VICTORYX_CARD_CLOCK set");
+            tracing::info!(?mode, "submission CPU: REVIVE_CARD_CLOCK set");
         }
         mode
     });
@@ -162,7 +162,7 @@ pub(crate) fn card_clock_wanted() -> bool {
     }
 }
 
-/// `VICTORYX_THIN_EMPTY_ELIDE`: a deferred recording that holds only state
+/// `REVIVE_THIN_EMPTY_ELIDE`: a deferred recording that holds only state
 /// commands since its reset, with nothing handed over, is done at its close
 /// with no list of ours and no translation (`crate::list::thin`). On by
 /// default (as skuza-oss/vodka runs it, always): D3D12 lists inherit no
@@ -174,20 +174,20 @@ pub(crate) fn thin_empty_elide() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_THIN_EMPTY_ELIDE", true)
+    read_once(&ON, "REVIVE_THIN_EMPTY_ELIDE", true)
 }
 
-/// `VICTORYX_MERGE_PRELUDES`: a title list submitted again whose waits are
+/// `REVIVE_MERGE_PRELUDES`: a title list submitted again whose waits are
 /// recorded again, and that has fills done on the card ahead of it, gets
 /// one list of ours ahead of it holding both (the same global barrier, then
 /// the same copies), instead of two (`crate::host` `HostList::prelude`). On
 /// by default; `0` sends two lists as before.
 pub(crate) fn merge_preludes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_MERGE_PRELUDES", true)
+    read_once(&ON, "REVIVE_MERGE_PRELUDES", true)
 }
 
-/// `VICTORYX_FOLD_PRELUDES`: the work of the lists of ours ahead of title
+/// `REVIVE_FOLD_PRELUDES`: the work of the lists of ours ahead of title
 /// lists (waits recorded again, fills done on the card) is collected while
 /// title lists are not sent and recorded into one list of ours ahead of the
 /// next title list sent or of a fence group's end, and a title list holding
@@ -202,20 +202,20 @@ pub(crate) fn fold_preludes() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_FOLD_PRELUDES", true)
+    read_once(&ON, "REVIVE_FOLD_PRELUDES", true)
 }
 
-/// `VICTORYX_GROUP_MARK_REUSE`: a fence group end of a submission with no
+/// `REVIVE_GROUP_MARK_REUSE`: a fence group end of a submission with no
 /// list sent since the last one takes that one's fence value instead of a
 /// signal of its own (the card reaches both at the same point). On by
 /// default; `0` signals each as before. Ported from skuza-oss/vodka
 /// `plan_group_actions` (GPL-3.0-or-later).
 pub(crate) fn group_mark_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_GROUP_MARK_REUSE", true)
+    read_once(&ON, "REVIVE_GROUP_MARK_REUSE", true)
 }
 
-/// `VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS` (off by default; `1`/`on`/`true`/`yes`
+/// `REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS` (off by default; `1`/`on`/`true`/`yes`
 /// enables): advances monotonic per-queue host fence watermarks on
 /// already-completed fences, coalesces adjacent same-queue same-fence waits
 /// inside `Host::submit` / `sparse_unmaps_send`, elides already-completed
@@ -228,10 +228,10 @@ pub(crate) fn elide_redundant_queue_waits() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS", false)
+    read_once(&ON, "REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS", false)
 }
 
-/// `VICTORYX_QUERY_CHUNK_POOL`: the host occlusion query heaps and their
+/// `REVIVE_QUERY_CHUNK_POOL`: the host occlusion query heaps and their
 /// read-back buffers (`crate::query` chunks) go to a shared pool at a host
 /// list's reset and are taken from it, instead of each list keeping its
 /// own and new ones being made for lists that have none. On by default;
@@ -239,7 +239,7 @@ pub(crate) fn elide_redundant_queue_waits() -> bool {
 /// `ChunkPool`.
 pub(crate) fn query_chunk_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_QUERY_CHUNK_POOL", true)
+    read_once(&ON, "REVIVE_QUERY_CHUNK_POOL", true)
 }
 
 /// Whether a list may start on a budget the end of its last run zeroed: only
@@ -293,7 +293,7 @@ pub(crate) fn pure_state_closed() {
 }
 
 /// A pure-state recording was marked done without a list of ours
-/// (`VICTORYX_THIN_EMPTY_ELIDE`).
+/// (`REVIVE_THIN_EMPTY_ELIDE`).
 pub(crate) fn empty_elided() {
     THIN[ELIDED].fetch_add(1, Relaxed);
 }
@@ -306,7 +306,7 @@ pub(crate) fn cut_in_flight() {
     THIN[CUT_IN_FLIGHT].fetch_add(1, Relaxed);
 }
 
-/// `VICTORYX_FOLD_PRELUDES` and `VICTORYX_GROUP_MARK_REUSE`: title lists
+/// `REVIVE_FOLD_PRELUDES` and `REVIVE_GROUP_MARK_REUSE`: title lists
 /// folded, lists of ours that took the work of more than one run, fence
 /// group ends that took the last one's value.
 static FOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -331,7 +331,7 @@ pub(crate) fn mark_reused() {
     FOLD[MARKS_REUSED].fetch_add(1, Relaxed);
 }
 
-/// `VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS`: monotonic queue waits elided by
+/// `REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS`: monotonic queue waits elided by
 /// watermark, elided because the fence already completed, same-queue waits
 /// coalesced in a submission, held queue runs coalesced across met waits, and
 /// empty writes-only lists elided from `ExecuteCommandLists`.
@@ -362,7 +362,7 @@ pub(crate) fn writes_only_elided() {
     WAIT_ELIDE[WRITES_ONLY_ELIDED].fetch_add(1, Relaxed);
 }
 
-/// The prefix send (`VICTORYX_THIN_PREFIX_SEND`, `crate::queue` `ThinBatch`):
+/// The prefix send (`REVIVE_THIN_PREFIX_SEND`, `crate::queue` `ThinBatch`):
 /// prefixes sent; refused because a global table rewrite was under way
 /// (or on the thread itself), because another call held the title queue,
 /// because the queue held work; rewrites that waited at the gate for a
@@ -587,7 +587,7 @@ pub(crate) mod tests {
 
     #[test]
     fn budget_zero_at_close_is_on_by_default() {
-        if !off_word(std::env::var("VICTORYX_BUDGET_ZERO_AT_CLOSE").ok().as_deref()) {
+        if !off_word(std::env::var("REVIVE_BUDGET_ZERO_AT_CLOSE").ok().as_deref()) {
             assert!(budget_zero_at_close());
         }
         assert!(!with_budget_zero_at_close(false, budget_zero_at_close));
@@ -596,7 +596,7 @@ pub(crate) mod tests {
 
     #[test]
     fn elide_redundant_queue_waits_is_off_by_default_and_honors_override() {
-        if !on_word(std::env::var("VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS").ok().as_deref()) {
+        if !on_word(std::env::var("REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS").ok().as_deref()) {
             assert!(!elide_redundant_queue_waits());
         }
         assert!(!with_elide_redundant_queue_waits(false, elide_redundant_queue_waits));

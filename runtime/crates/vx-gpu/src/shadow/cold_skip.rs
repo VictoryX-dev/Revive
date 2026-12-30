@@ -1,5 +1,5 @@
 //! Refreshes of host copies that pass over title memory nothing was written in
-//! (`VICTORYX_COLD_SKIP=0` disables, `VICTORYX_COLD_SKIP=alt` alternates; on by default).
+//! (`REVIVE_COLD_SKIP=0` disables, `REVIVE_COLD_SKIP=alt` alternates; on by default).
 //!
 //! Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later), paired with `vx-gpu`'s
 //! flat `PageU64` chunk bitmask for O(1) mark tracking.
@@ -19,11 +19,11 @@ use std::ops::Range;
 /// Pages of a chunk: 2 MiB of 64 KiB pages.
 pub(crate) const CHUNK_PAGES: usize = 32;
 
-/// `VICTORYX_COLD_SKIP`: 0 off, 1 on (default), 2 alternating (`alt`).
+/// `REVIVE_COLD_SKIP`: 0 off, 1 on (default), 2 alternating (`alt`).
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let val = std::env::var("VICTORYX_COLD_SKIP").ok();
+        let val = std::env::var("REVIVE_COLD_SKIP").ok();
         match val.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("0" | "false" | "off" | "no") => 0,
             Some("alt") => 2,

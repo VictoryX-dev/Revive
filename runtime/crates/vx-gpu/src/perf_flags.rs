@@ -14,7 +14,7 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 }
 
 /// [`env_bool`] for switches that also take `false` and `no` (any case) as off,
-/// as the shader translator's switches do (`VICTORYX_TWIN_TRIM`).
+/// as the shader translator's switches do (`REVIVE_TWIN_TRIM`).
 #[inline]
 pub(crate) fn env_bool_words(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -34,7 +34,7 @@ fn flag_on_words(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 /// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set VICTORYX_OPT_COPY_BATCH=0 ` in a
+/// `0` / `off`. The value is trimmed first: `set REVIVE_OPT_COPY_BATCH=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value
@@ -46,25 +46,25 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "VICTORYX_FAST_HEAP_TABLES", "fast heap table cache")
+    env_bool(&ON, "REVIVE_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "VICTORYX_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_bool(&ON, "REVIVE_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "VICTORYX_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_bool(&ON, "REVIVE_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "VICTORYX_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_bool(&ON, "REVIVE_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
 #[inline]
@@ -72,7 +72,7 @@ pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
         &ON,
-        "VICTORYX_OPT_RELEASE_HELD",
+        "REVIVE_OPT_RELEASE_HELD",
         "non-blocking release_held + bounded COM reaper",
     )
 }

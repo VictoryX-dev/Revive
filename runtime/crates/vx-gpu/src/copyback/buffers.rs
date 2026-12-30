@@ -267,7 +267,7 @@ const ITEM_COPIES: usize = FIRST_COPIES + 6;
 const ITEM_NOT_COPIED: usize = FIRST_COPIES + 7;
 const ITEMS_FREED: usize = FIRST_COPIES + 8;
 /// Textures written by an earlier part of a split submission, held for its
-/// last part (`VICTORYX_READBACKS_WHOLE`), and held textures taken at the last
+/// last part (`REVIVE_READBACKS_WHOLE`), and held textures taken at the last
 /// part that its own lists did not write.
 const HELD_FOR_LAST: usize = FIRST_COPIES + 9;
 const TAKEN_AT_LAST: usize = FIRST_COPIES + 10;
@@ -287,13 +287,13 @@ const N: usize = READ_NO_BUFFER + 1;
 #[cfg(not(feature = "diagnostics"))]
 const N: usize = FIRST_COPIES + 11;
 
-/// `VICTORYX_READBACKS_WHOLE=0` (or `off`/`false`/`no`) copies readback
+/// `REVIVE_READBACKS_WHOLE=0` (or `off`/`false`/`no`) copies readback
 /// textures behind each split part of a cut submission instead of deferring
 /// them to the submission's last part; on by default (ported from
 /// `iamsandakelum/ravana` `f8b8c145`, GPL-3.0-or-later).
 pub(crate) fn whole_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_whole_enabled(std::env::var("VICTORYX_READBACKS_WHOLE").ok().as_deref()))
+    *ON.get_or_init(|| parse_whole_enabled(std::env::var("REVIVE_READBACKS_WHOLE").ok().as_deref()))
 }
 
 fn parse_whole_enabled(value: Option<&str>) -> bool {

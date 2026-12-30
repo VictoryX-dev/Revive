@@ -71,7 +71,7 @@ fn planned(map: &crate::host::FastMap<usize, Arc<Plan>>, placed: usize, formats:
     map.get(&placed).filter(|plan| plan.formats == formats).cloned()
 }
 
-/// `VICTORYX_ALIAS_DIRECT=1` (default off): a placed view's texture alike
+/// `REVIVE_ALIAS_DIRECT=1` (default off): a placed view's texture alike
 /// to the written one but for a format of the same copy family
 /// ([`copy_family`]) is brought up to date by one `CopyResource`, not two
 /// copies through a buffer. The same bits either way; it saves the buffer
@@ -82,9 +82,9 @@ fn planned(map: &crate::host::FastMap<usize, Arc<Plan>>, placed: usize, formats:
 fn alias_direct() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_ALIAS_DIRECT");
+        let on = vx_core::switch::on("REVIVE_ALIAS_DIRECT");
         if on {
-            tracing::info!("alias copies: textures of one copy family copied directly (VICTORYX_ALIAS_DIRECT=1)");
+            tracing::info!("alias copies: textures of one copy family copied directly (REVIVE_ALIAS_DIRECT=1)");
         }
         on
     })
@@ -185,7 +185,7 @@ fn alias_counted(plan: &Plan) {
 /// Diagnostics, for the `format views` line: the alias copies per frame by
 /// format pair since the last call, `written->read`, with `alike` when the
 /// textures are alike but for the format and `family` when the formats are
-/// of one copy family (what `VICTORYX_ALIAS_DIRECT` copies directly).
+/// of one copy family (what `REVIVE_ALIAS_DIRECT` copies directly).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn alias_pairs(frames: f64) -> String {
     let pairs = std::mem::take(&mut *ALIAS_PAIRS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -232,7 +232,7 @@ fn alias_writes(mut record: impl FnMut(D3D12_TEXTURE_BARRIER), write: impl FnOnc
     record(barrier([copy, shading], [dest, read]));
 }
 
-/// `VICTORYX_ALIAS_COPY_BARRIERS` (default on; `0` leaves them out, as
+/// `REVIVE_ALIAS_COPY_BARRIERS` (default on; `0` leaves them out, as
 /// before): [`alias_writes`] around the copies into a placed view's texture.
 /// A switch only in case a driver's debug layer finds the texture in
 /// another layout than common.
@@ -240,11 +240,11 @@ fn alias_copy_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let off = matches!(
-            vx_core::switch::word("VICTORYX_ALIAS_COPY_BARRIERS", &["0", "1", "off", "on"]),
+            vx_core::switch::word("REVIVE_ALIAS_COPY_BARRIERS", &["0", "1", "off", "on"]),
             Some("0" | "off")
         );
         if off {
-            tracing::info!("alias copies: no barriers on the view's texture (VICTORYX_ALIAS_COPY_BARRIERS=0)");
+            tracing::info!("alias copies: no barriers on the view's texture (REVIVE_ALIAS_COPY_BARRIERS=0)");
         }
         !off
     })
@@ -289,7 +289,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         written_as = of_from.Format.0,
                         read_as = of_to.Format.0,
                         "alias copies: a view placed in the memory of a texture the host writes, in another format of \
-                         its copy family, is read from that texture by one direct copy (VICTORYX_ALIAS_DIRECT)"
+                         its copy family, is read from that texture by one direct copy (REVIVE_ALIAS_DIRECT)"
                     );
                     let plan = Arc::new(Plan { formats, alike, through: None });
                     map.insert(placed as usize, plan.clone());
@@ -373,7 +373,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let keep_srv = crate::barriers::keep_srv_layout();
     // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read when
-    // `VICTORYX_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`. A failed
+    // `REVIVE_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`. A failed
     // bracket leaves the view stale so the next draw can retry.
     let Some((to_copy, back_from_copy, source_is_dsr)) =
         crate::barriers::bracket_in_list(list, &source_copy, crate::barriers::ACCESS_COPY_SOURCE)
@@ -397,7 +397,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     #[cfg(feature = "diagnostics")]
     alias_counted(&plan);
     // The view's texture: the title does not track it, so nothing else
-    // orders its reads around the copy (`VICTORYX_ALIAS_COPY_BARRIERS=0`:
+    // orders its reads around the copy (`REVIVE_ALIAS_COPY_BARRIERS=0`:
     // as before, the copy's write implicitly promoted).
     let record = |mut barrier: D3D12_TEXTURE_BARRIER| {
         // SAFETY: a borrowed pointer to the live destination, for the call;
@@ -412,7 +412,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         unsafe { list.list7.Barrier(&[group]) };
     };
     let Some(through) = plan.through.as_ref() else {
-        // One copy family (`VICTORYX_ALIAS_DIRECT`): the same bits by one
+        // One copy family (`REVIVE_ALIAS_DIRECT`): the same bits by one
         // copy, between the source's bracket as the staged copy has it.
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
@@ -880,7 +880,7 @@ mod alias_tests {
         assert!(planned(&map, 1, [first, view]).is_none());
     }
 
-    /// `VICTORYX_ALIAS_DIRECT`: only textures alike but for formats of one
+    /// `REVIVE_ALIAS_DIRECT`: only textures alike but for formats of one
     /// copy family are copied directly; depth formats and other families
     /// (the title's R32_UINT written and R9G9B9E5 read) stay staged.
     #[test]

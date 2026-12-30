@@ -45,7 +45,7 @@
 //! the address bound.
 //!
 //! Diagnostics builds count it in the frame lines ([`report`]);
-//! `VICTORYX_STREAMED_FINAL_CHECK=1` checks the title's statement
+//! `REVIVE_STREAMED_FINAL_CHECK=1` checks the title's statement
 //! (`crate::finals`).
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -283,7 +283,7 @@ pub(crate) fn report(frames: f64) {
     );
     if crate::finals::check::on(Class::Streamed) {
         tracing::debug!(
-            "  streamed chunks checked (VICTORYX_STREAMED_FINAL_CHECK) per frame: {:.0} ranges checksummed again \
+            "  streamed chunks checked (REVIVE_STREAMED_FINAL_CHECK) per frame: {:.0} ranges checksummed again \
              ({:.1} MB read for checksums in all); since the start {} ranges whose title bytes changed while final \
              (expected 0), {} whose bytes could not be read at their first copy (not checked)",
             per(CHECKS),

@@ -1,6 +1,6 @@
 //! The title's task-queue function calls code of ours first, so that the
-//! benchmark harness (`vx_hle::bench`, `VICTORYX_BENCH` /
-//! `VICTORYX_BENCH_COORDS`) can run its teleports, time and weather changes
+//! benchmark harness (`vx_hle::bench`, `REVIVE_BENCH` /
+//! `REVIVE_BENCH_COORDS`) can run its teleports, time and weather changes
 //! on a thread that has the game's task queues. Applied only when the
 //! harness is on (the caller decides); otherwise the title is left alone.
 //!
@@ -148,7 +148,7 @@ pub unsafe fn apply_logged(base: usize, size: usize, callback: usize) {
     let site = format_args!("{QUEUE_AT:#x}");
     let state = match done {
         Patched::Done => {
-            tracing::info!(%site, "title queue: the task-queue function at title+site calls ours first, for the benchmark harness (VICTORYX_BENCH)");
+            tracing::info!(%site, "title queue: the task-queue function at title+site calls ours first, for the benchmark harness (REVIVE_BENCH)");
             Ok(())
         }
         Patched::Differs => {

@@ -857,7 +857,7 @@ impl Rotations {
 
 /// Bit-exact AVX2 FFT butterfly and sine-window overlap-add kernels
 /// (adapted from `skuza-oss/vodka` `24c529a`, GPL-3.0-or-later).
-/// Selected once per process and stored on [`Decoder`]; set `VICTORYX_XMA_SIMD=0`
+/// Selected once per process and stored on [`Decoder`]; set `REVIVE_XMA_SIMD=0`
 /// to force scalar execution.
 mod kernels {
     use super::{OnceLock, Rotations};
@@ -873,7 +873,7 @@ mod kernels {
     impl Kernels {
         pub(super) fn configured() -> Self {
             static KERNELS: OnceLock<Kernels> = OnceLock::new();
-            *KERNELS.get_or_init(|| Self::select(std::env::var("VICTORYX_XMA_SIMD").ok().as_deref()))
+            *KERNELS.get_or_init(|| Self::select(std::env::var("REVIVE_XMA_SIMD").ok().as_deref()))
         }
 
         pub(super) fn select(_setting: Option<&str>) -> Self {
@@ -2568,14 +2568,14 @@ mod tests {
         }
     }
 
-    /// Walks and decodes saved input buffers (`VICTORYX_XMA_STREAMS=<dir>` of
+    /// Walks and decodes saved input buffers (`REVIVE_XMA_STREAMS=<dir>` of
     /// `*.xma` files with their `*.ctx` context words, made outside the
     /// repository): the frames walked from the first packet must be the
     /// frames the packet headers count, and every frame must decode.
     #[test]
     #[ignore = "needs streams outside the repository"]
     fn walks_saved_streams() {
-        let dir = std::env::var("VICTORYX_XMA_STREAMS").unwrap();
+        let dir = std::env::var("REVIVE_XMA_STREAMS").unwrap();
         let mut bad = 0;
         let mut streams = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -2609,18 +2609,18 @@ mod tests {
             );
             bad += u32::from(walked != counted || errors > 0);
         }
-        assert!(streams > 0, "VICTORYX_XMA_STREAMS contains no .xma files");
+        assert!(streams > 0, "REVIVE_XMA_STREAMS contains no .xma files");
         assert_eq!(bad, 0);
     }
 
     /// Decodes a stream's packets and compares with a reference decode of
-    /// the same file (16-bit PCM): `VICTORYX_XMA_REFERENCE=<dir>` holding
+    /// the same file (16-bit PCM): `REVIVE_XMA_REFERENCE=<dir>` holding
     /// `mono.xmadata`/`mono.ref` and `stereo.xmadata`/`stereo.ref` (made
     /// outside the repository).
     #[test]
     #[ignore = "needs reference files outside the repository"]
     fn matches_a_reference_decoder() {
-        let dir = std::path::PathBuf::from(std::env::var("VICTORYX_XMA_REFERENCE").unwrap());
+        let dir = std::path::PathBuf::from(std::env::var("REVIVE_XMA_REFERENCE").unwrap());
         for (name, channels) in [("mono", 1), ("stereo", 2)] {
             let data = std::fs::read(dir.join(format!("{name}.xmadata"))).unwrap();
             let reference: Vec<i16> = std::fs::read(dir.join(format!("{name}.ref")))
@@ -2918,7 +2918,7 @@ mod tests {
         assert_eq!(auto, scalar);
         assert_eq!(
             Kernels::configured(),
-            Kernels::select(std::env::var("VICTORYX_XMA_SIMD").ok().as_deref())
+            Kernels::select(std::env::var("REVIVE_XMA_SIMD").ok().as_deref())
         );
     }
 

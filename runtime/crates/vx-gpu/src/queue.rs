@@ -45,7 +45,7 @@ struct Queue {
     held: std::sync::Mutex<Vec<Held>>,
     /// The title's calls on the queue, in order, while a submission's lists
     /// ahead of its first cut are sent before the rest is queued
-    /// (`VICTORYX_THIN_PREFIX_SEND`, [`guest_order`]): taken before `held`.
+    /// (`REVIVE_THIN_PREFIX_SEND`, [`guest_order`]): taken before `held`.
     order: std::sync::Mutex<()>,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
@@ -432,10 +432,10 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 //
 // A present runs what queues still hold: a wait is not kept across frames.
 
-/// `VICTORYX_THIN_PREFIX_SEND` can send a submission's lists ahead of its
+/// `REVIVE_THIN_PREFIX_SEND` can send a submission's lists ahead of its
 /// first cut while the rest is translated ([`ThinBatch`]). Not with
 /// diagnostics (their pass and capture views look at every host list before
-/// the detach) or `VICTORYX_SUBMIT_AHEAD` (its own line), and only with
+/// the detach) or `REVIVE_SUBMIT_AHEAD` (its own line), and only with
 /// submissions sent ahead ([`crate::host::late`]). Ported from
 /// `skuza-oss/vodka` (`queue.rs`, GPL-3.0-or-later).
 fn pipeline_enabled() -> bool {
@@ -480,7 +480,7 @@ pub(crate) struct ThinBatch<'a> {
     /// The lists sent ahead (the first of the submission's lists).
     sent: usize,
     /// Their readbacks' hold for the submission's last part
-    /// (`VICTORYX_READBACKS_WHOLE`).
+    /// (`REVIVE_READBACKS_WHOLE`).
     split_held: Option<std::sync::Arc<crate::copyback::buffers::Held>>,
 }
 
@@ -622,7 +622,7 @@ fn submit_cut(
     let Some(host) = crate::host::host() else {
         return;
     };
-    // `VICTORYX_SUBMIT_AHEAD=1`: detach host lists on the title thread and
+    // `REVIVE_SUBMIT_AHEAD=1`: detach host lists on the title thread and
     // prepare/submit on the dedicated layer thread.
     if crate::submitahead::on() {
         debug_assert_eq!(sent, 0, "no prefix send with submit-ahead");
@@ -745,7 +745,7 @@ fn submit_cut(
     release_held(false, Releaser::Queue);
 }
 
-/// `VICTORYX_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission
+/// `REVIVE_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission
 /// sent on the dedicated layer thread (ported from `iceboerg00/larp-amd`,
 /// GPL-3.0-or-later).
 pub(crate) struct Ahead {
@@ -923,7 +923,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         let _released = crate::heapfeed::Released::part();
                         // Coalesce immediately following `Held::Run` parts separated only by
                         // already-met `Held::Value` (and, with
-                        // `VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS`, already-met `Held::Wait`)
+                        // `REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS`, already-met `Held::Wait`)
                         // waits that require no stricter cross-queue wait than
                         // `after[other_hq].max(other_ready)`, eliminating redundant
                         // `Host::submit`, `card_before`, `copyback`, and
@@ -1304,7 +1304,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        // Lists whose calls are written down (`VICTORYX_DEFER_LISTS`): the lists
+        // Lists whose calls are written down (`REVIVE_DEFER_LISTS`): the lists
         // of ours translated from them.
         let made;
         let mut batch = None;
@@ -1899,7 +1899,7 @@ extern "system" fn present(
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
-    // A menu's or loading screen's rest (`VICTORYX_LOADING_REST`), outside
+    // A menu's or loading screen's rest (`REVIVE_LOADING_REST`), outside
     // the present's own time and zone.
     drop(_timed);
     drop(_zones);
@@ -2805,7 +2805,7 @@ mod tests {
         use std::time::{Duration, Instant};
         const LANDING: Duration = Duration::from_millis(150);
         crate::host::host().expect("a D3D12 device");
-        assert!(crate::host::late(), "flights are settled only with late submission (VICTORYX_GPU_TIMING unset)");
+        assert!(crate::host::late(), "flights are settled only with late submission (REVIVE_GPU_TIMING unset)");
         crate::host::set_line_landing(true);
         let landed = std::thread::spawn(|| {
             std::thread::sleep(LANDING);

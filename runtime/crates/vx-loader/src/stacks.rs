@@ -1,4 +1,4 @@
-//! Where every thread is: `VICTORYX_STACKS=<seconds>[,<seconds>...]` prints
+//! Where every thread is: `REVIVE_STACKS=<seconds>[,<seconds>...]` prints
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
@@ -32,10 +32,10 @@ thread_local! {
         std::cell::RefCell::new((vec![0; COPY_BYTES + COPY_SLACK], 0));
 }
 
-/// Reads `VICTORYX_STACKS` and, if set, starts a thread that prints every
+/// Reads `REVIVE_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
 pub fn dump_stacks_on_schedule() {
-    let Ok(list) = std::env::var("VICTORYX_STACKS") else {
+    let Ok(list) = std::env::var("REVIVE_STACKS") else {
         return;
     };
     let mut times: Vec<f64> = list

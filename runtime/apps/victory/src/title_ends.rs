@@ -1,6 +1,6 @@
 //! Places where the title ends the game, or stands still for good, over
 //! something its own code does not look at, build 1.0.2.1 only:
-//! `VICTORYX_TITLE_ENDS`. Unset, all of the guards are in; `1` the same, `0`
+//! `REVIVE_TITLE_ENDS`. Unset, all of the guards are in; `1` the same, `0`
 //! none, names with commas between them only those ([`GUARDS`]).
 //!
 //! Each was found and explained by other projects, from what their players
@@ -17,7 +17,7 @@
 //! goes by: how many of its frames it waits before it gives a save up.
 //!
 //! Two of the reference's guards are in this runtime already and are not
-//! made again: a part of a thing that is gone (`VICTORYX_CHILD_GUARD`,
+//! made again: a part of a thing that is gone (`REVIVE_CHILD_GUARD`,
 //! `vx-hle` `crashguard.rs`) and the room of the render phases' queue
 //! (`hooks::phase_queue_room`). Its others are not ported.
 //!
@@ -32,7 +32,7 @@ mod missing_parts;
 use vx_loader::DetourError;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-const SWITCH: &str = "VICTORYX_TITLE_ENDS";
+const SWITCH: &str = "REVIVE_TITLE_ENDS";
 
 /// A place in the title and the code that stands there.
 struct Site {
@@ -245,12 +245,12 @@ mod tests {
     }
 
     /// The retail build's executable itself, which is only read
-    /// (`VICTORYX_TEST_TITLE_EXE=<file>`, outside the repository): every
+    /// (`REVIVE_TEST_TITLE_EXE=<file>`, outside the repository): every
     /// site of every guard holds the bytes written down here.
     #[test]
     #[ignore = "needs the title's executable, outside the repository"]
     fn the_sites_are_those_of_the_retail_image() {
-        let path = std::env::var_os("VICTORYX_TEST_TITLE_EXE").expect("VICTORYX_TEST_TITLE_EXE names the executable");
+        let path = std::env::var_os("REVIVE_TEST_TITLE_EXE").expect("REVIVE_TEST_TITLE_EXE names the executable");
         let file = std::fs::read(&path).expect("the title's executable is read");
         assert_eq!(blake3::hash(&file).to_hex().as_str(), RETAIL_BUILD, "another build");
         let image = vx_pe::ImageInfo::parse(&file).expect("a PE image");

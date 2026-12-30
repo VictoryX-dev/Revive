@@ -1,4 +1,4 @@
-//! The mouse buttons as the 8 ms poll reads them (`VICTORYX_MOUSE_BUTTON_POLL`,
+//! The mouse buttons as the 8 ms poll reads them (`REVIVE_MOUSE_BUTTON_POLL`,
 //! on by default; `0` goes back to the title window's button messages alone).
 //!
 //! Ported from skuza-oss/vodka (GPL-3.0-or-later): `crates/larp-hle/src/modules/gameinput/mnk.rs`
@@ -36,7 +36,7 @@ const TAP_KEEP_US: u64 = 500_000;
 /// meets its late message and is not pressed again.
 const SEEN_MARGIN_US: u64 = 50_000;
 
-/// Whether `VICTORYX_MOUSE_BUTTON_POLL` (its value, if set) asks for the poll's
+/// Whether `REVIVE_MOUSE_BUTTON_POLL` (its value, if set) asks for the poll's
 /// reading: on unless one of the usual off words.
 pub(super) fn wanted_by(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {

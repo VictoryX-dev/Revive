@@ -29,7 +29,7 @@ fn host_gpu_failed(what: &str) -> ! {
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // The steps below wait for other threads (the input's, the recording's,
     // the log's reader): the process ends with the same code when they have
-    // not come to their end in time (`VICTORYX_CRASH_EXIT_S`).
+    // not come to their end in time (`REVIVE_CRASH_EXIT_S`).
     let _ = vx_loader::crash_exit::arm(DXGI_ERROR_DEVICE_REMOVED);
     super::gameinput::shutdown();
     vx_loader::log_crash(&format!("ReVIve: host GPU failure: {what}"));
@@ -44,7 +44,7 @@ fn host_gpu_failed(what: &str) -> ! {
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines in
 /// `pipelines` (beside it, `<cache>/pipelines`, unless the user names
-/// another folder: `VICTORYX_PIPELINE_CACHE_DIR`).
+/// another folder: `REVIVE_PIPELINE_CACHE_DIR`).
 pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
     vx_gpu::pipeline::use_pipeline_cache(pipelines);
     vx_gpu::shader_cache::use_shader_cache(dir);

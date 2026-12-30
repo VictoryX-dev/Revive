@@ -1,5 +1,5 @@
 //! Isolates the two sources of DLSS current-color bias / history-rejection
-//! masks when diagnosing specular or foliage shimmer (`VICTORYX_DLSS_BIAS_MASK`).
+//! masks when diagnosing specular or foliage shimmer (`REVIVE_DLSS_BIAS_MASK`).
 //!
 //! By default (`auto`), supplies the title's reactive mask to both DLSS Super
 //! Resolution and DLSS Ray Reconstruction, with a luminance-derived fallback
@@ -53,7 +53,7 @@ impl Policy {
 
 fn policy() -> Policy {
     static MODE: OnceLock<Policy> = OnceLock::new();
-    *MODE.get_or_init(|| Policy::parse(&std::env::var("VICTORYX_DLSS_BIAS_MASK").unwrap_or_default()))
+    *MODE.get_or_init(|| Policy::parse(&std::env::var("REVIVE_DLSS_BIAS_MASK").unwrap_or_default()))
 }
 
 pub(super) fn use_title() -> bool {

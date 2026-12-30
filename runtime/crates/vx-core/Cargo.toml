@@ -14,7 +14,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
-# Lets `VICTORYX_LOG` enable debug and trace output.
+# Lets `REVIVE_LOG` enable debug and trace output.
 diagnostics = []
 
 [lints]

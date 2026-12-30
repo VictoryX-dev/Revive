@@ -1,5 +1,5 @@
 //! A take from one of the title's element pools that comes back empty
-//! instead of trapping (`VICTORYX_POOL_EMPTY_SOFT`).
+//! instead of trapping (`REVIVE_POOL_EMPTY_SOFT`).
 //!
 //! The take (title+0xC3_2580) pops the pool's lock-free free list and makes
 //! an element in the slot. When the list is empty (head 0x1FFFE) or the
@@ -74,7 +74,7 @@ impl Why {
     }
 }
 
-/// `VICTORYX_POOL_EMPTY_SOFT`: on unless `0` or an off word.
+/// `REVIVE_POOL_EMPTY_SOFT`: on unless `0` or an off word.
 fn enabled(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
 }
@@ -168,8 +168,8 @@ fn place(
 /// takes, in the image at `base`, if it is the build the table is for.
 /// Call before the title runs.
 pub fn install(hash: &str, base: usize) {
-    if !enabled(std::env::var("VICTORYX_POOL_EMPTY_SOFT").ok().as_deref()) {
-        tracing::info!("pool full: an empty take still traps (VICTORYX_POOL_EMPTY_SOFT=0)");
+    if !enabled(std::env::var("REVIVE_POOL_EMPTY_SOFT").ok().as_deref()) {
+        tracing::info!("pool full: an empty take still traps (REVIVE_POOL_EMPTY_SOFT=0)");
         return;
     }
     let Some(p) = vx_game::hooks::hooks(hash).and_then(|h| h.pool_full) else {

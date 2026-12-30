@@ -2,7 +2,7 @@
 //!
 //! The stall observer (`vx_gpu`'s `stall`) says what *our* threads wait
 //! for, and prints every thread's unwound stack only at three times
-//! `VICTORYX_STALL_S` (60 s by default), once a run. Neither ties a stall to
+//! `REVIVE_STALL_S` (60 s by default), once a run. Neither ties a stall to
 //! title code: title functions often have no unwind data, so an unwound
 //! stack stops at the first of them, and a player has usually closed the
 //! game long before a minute has passed. Four of our runs ended at the

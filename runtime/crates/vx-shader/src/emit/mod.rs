@@ -118,13 +118,13 @@ pub mod hlsl_aot;
 pub use hlsl_aot::{AotHlslProgram, translate_aot_hlsl, translate_aot_hlsl_container};
 mod interphigh;
 mod lower;
-/// `VICTORYX_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
+/// `REVIVE_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
 #[cfg(all(test, windows))]
 mod loop_exit_tests;
-/// `VICTORYX_QUAD_DERIVS`'s derivatives: counted, and compared bit for bit on the host GPU.
+/// `REVIVE_QUAD_DERIVS`'s derivatives: counted, and compared bit for bit on the host GPU.
 #[cfg(test)]
 mod quad_derivs_tests;
-/// `VICTORYX_SPLIT_MAD`: which multiply-adds stay one `FMad`.
+/// `REVIVE_SPLIT_MAD`: which multiply-adds stay one `FMad`.
 #[cfg(test)]
 mod split_mad_tests;
 mod made;
@@ -189,7 +189,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `VICTORYX_SHADER_LOOP_LIMIT` (decimal or
+/// With the `diagnostics` feature, `REVIVE_SHADER_LOOP_LIMIT` (decimal or
 /// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
@@ -199,7 +199,7 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORYX_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(std::env::var("REVIVE_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -207,7 +207,7 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
-/// with the `diagnostics` feature and `VICTORYX_LOOP_REPORT` set (not `0`),
+/// with the `diagnostics` feature and `REVIVE_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop
 /// header's console offset into the host's report buffer
 /// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
@@ -221,7 +221,7 @@ pub fn loop_limit() -> u32 {
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORYX_LOOP_REPORT").is_some_and(|v| v != "0")
+        cfg!(feature = "diagnostics") && std::env::var_os("REVIVE_LOOP_REPORT").is_some_and(|v| v != "0")
     })
 }
 
@@ -256,7 +256,7 @@ fn windows_switch(name: &str) -> bool {
     }
 }
 
-/// `VICTORYX_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// `REVIVE_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
 /// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
 /// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
 /// already does, instead of returning from the program at the latch. That return inside each
@@ -271,10 +271,10 @@ fn windows_switch(name: &str) -> bool {
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("VICTORYX_LOOP_EXIT"))
+    *ON.get_or_init(|| windows_switch("REVIVE_LOOP_EXIT"))
 }
 
-/// `VICTORYX_JOIN_EDGES`: empty edge blocks are left out of the module
+/// `REVIVE_JOIN_EDGES`: empty edge blocks are left out of the module
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
 /// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
@@ -284,7 +284,7 @@ pub fn loop_exit() -> bool {
 /// takes it). Ported from cool_fox 1e316adbe.
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("VICTORYX_JOIN_EDGES"))
+    *ON.get_or_init(|| windows_switch("REVIVE_JOIN_EDGES"))
 }
 
 /// Use the host's float multiply for `v_mul_legacy_f32` when operands are finite
@@ -293,7 +293,7 @@ pub(crate) const FAST_MUL_LEGACY: u32 = bitcode::opt::FAST_MUL_LEGACY;
 
 /// Whether an AMD host uses NaN/Inf-safe fast float math (`FAST_FP` with `0x19`
 /// = `UnsafeAlgebra | nsz | arcp` instead of `0x1f`, and `FAST_MUL_LEGACY` off;
-/// `VICTORYX_AMD_FAST_FP=1` restores full `0x1f` + `FAST_MUL_LEGACY`). With
+/// `REVIVE_AMD_FAST_FP=1` restores full `0x1f` + `FAST_MUL_LEGACY`). With
 /// `nnan`/`ninf` (`0x02 | 0x04`) and `FAST_MUL_LEGACY`, `amdxc64.dll` optimized
 /// away NaN/Inf guards and turned `0 * Inf` into NaN, producing solid black
 /// shadow patches in shaded areas on RX 6000/7000/9000 cards.
@@ -312,9 +312,9 @@ pub fn amd_strict_fp() -> bool {
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
-/// `VICTORYX_SHADER_OPT`:
+/// `REVIVE_SHADER_OPT`:
 /// - unset: every pass. On AMD hosts `FAST_FP` and `FAST_MUL_LEGACY` are left
-///   out (exact float math) unless `VICTORYX_AMD_FAST_FP=1`, which restores full
+///   out (exact float math) unless `REVIVE_AMD_FAST_FP=1`, which restores full
 ///   `0x1f` + `FAST_MUL_LEGACY`.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
@@ -338,7 +338,7 @@ pub fn amd_strict_fp() -> bool {
 pub fn shader_opt() -> u32 {
     static EXPLICIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let explicit = *EXPLICIT.get_or_init(|| {
-        parse_explicit_shader_opt(std::env::var("VICTORYX_SHADER_OPT").ok().as_deref())
+        parse_explicit_shader_opt(std::env::var("REVIVE_SHADER_OPT").ok().as_deref())
     });
     match explicit {
         Some(n) => n & bitcode::opt::KNOWN,
@@ -372,11 +372,11 @@ pub fn shader_opt() -> u32 {
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
 /// This is an opt-in workaround for an AMD RDNA 2 DXIL compiler miscompile;
-/// it leaves translations unchanged unless VICTORYX_DEFER_DISCARDS=1.
+/// it leaves translations unchanged unless REVIVE_DEFER_DISCARDS=1.
 pub fn defer_pixel_discards() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("VICTORYX_DEFER_DISCARDS").is_ok_and(|value| {
+        std::env::var("REVIVE_DEFER_DISCARDS").is_ok_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "on"
@@ -386,11 +386,11 @@ pub fn defer_pixel_discards() -> bool {
 }
 
 thread_local! {
-    /// See [`with_exact_opt`]: this thread's choice over `VICTORYX_EXACT_OPT`, if any.
+    /// See [`with_exact_opt`]: this thread's choice over `REVIVE_EXACT_OPT`, if any.
     static EXACT_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORYX_EXACT_OPT`: the translator's exact rewrites of the `perf/translator-exact` work
+/// `REVIVE_EXACT_OPT`: the translator's exact rewrites of the `perf/translator-exact` work
 /// (each one gives the same bits as the translation without it for every input). On unless
 /// the switch is `0` (or `off` / `false`), which leaves every one of them out and gives the
 /// DXIL of the translator before them, byte for byte: the way to tell whether one of them is
@@ -403,10 +403,10 @@ pub fn exact_opt() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_exact_opt(std::env::var("VICTORYX_EXACT_OPT").ok().as_deref()))
+    *ON.get_or_init(|| parse_exact_opt(std::env::var("REVIVE_EXACT_OPT").ok().as_deref()))
 }
 
-/// Runs `f` with [`exact_opt`] as `on` on this thread, whatever `VICTORYX_EXACT_OPT` says:
+/// Runs `f` with [`exact_opt`] as `on` on this thread, whatever `REVIVE_EXACT_OPT` says:
 /// so one process translates a program both ways (the differential GPU test), without the
 /// environment, which a process reads once.
 pub fn with_exact_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
@@ -414,12 +414,12 @@ pub fn with_exact_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
-    /// See [`with_mesh_outputs_once`]: this thread's choice over `VICTORYX_MESH_OUTPUTS_ONCE`,
+    /// See [`with_mesh_outputs_once`]: this thread's choice over `REVIVE_MESH_OUTPUTS_ONCE`,
     /// if any.
     static MESH_OUTPUTS_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORYX_MESH_OUTPUTS_ONCE`: a mesh program writes each of its outputs in one place
+/// `REVIVE_MESH_OUTPUTS_ONCE`: a mesh program writes each of its outputs in one place
 /// (`bitcode/mesh_once.rs`, which says why and when a program is left as it is). AMD's
 /// compiler keeps an output written in several places in the group's memory and one written
 /// once in the lane's registers, which lets an RDNA card run more waves of the program at a
@@ -435,7 +435,7 @@ pub fn mesh_outputs_once() -> bool {
     }
     static ASKED: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     let asked = *ASKED
-        .get_or_init(|| parse_mesh_outputs_once(std::env::var("VICTORYX_MESH_OUTPUTS_ONCE").ok().as_deref()));
+        .get_or_init(|| parse_mesh_outputs_once(std::env::var("REVIVE_MESH_OUTPUTS_ONCE").ok().as_deref()));
     mesh_outputs_once_on(asked, host_is_amd())
 }
 
@@ -446,7 +446,7 @@ fn mesh_outputs_once_on((on, here): (bool, bool), amd: bool) -> bool {
 }
 
 /// Runs `f` with [`mesh_outputs_once`] as `on` on this thread, whatever
-/// `VICTORYX_MESH_OUTPUTS_ONCE` and the card say: so one process translates a mesh program
+/// `REVIVE_MESH_OUTPUTS_ONCE` and the card say: so one process translates a mesh program
 /// both ways (to compare them), without the environment, which a process reads once.
 pub fn with_mesh_outputs_once<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&MESH_OUTPUTS_ONCE, Some(on), f)
@@ -505,7 +505,7 @@ pub fn pinned_heap_pick_slot(base: u32, props: (u32, u32)) -> u32 {
     base + (kind << 12) + (props.1 & 0xfff)
 }
 
-/// `VICTORYX_EXACT_OPT`'s value: on unless it says `0`, `off`, `false` or `no` (any case).
+/// `REVIVE_EXACT_OPT`'s value: on unless it says `0`, `off`, `false` or `no` (any case).
 /// An unreadable value keeps the default rather than turning rewrites off by accident.
 fn parse_exact_opt(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
@@ -518,13 +518,13 @@ fn on_unless_off(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
 }
 
-/// `VICTORYX_MESH_OUTPUTS_ONCE`'s value: whether it is on ([`on_unless_off`]), and whether it
+/// `REVIVE_MESH_OUTPUTS_ONCE`'s value: whether it is on ([`on_unless_off`]), and whether it
 /// says `here` (on for every card, not AMD's alone).
 fn parse_mesh_outputs_once(value: Option<&str>) -> (bool, bool) {
     (on_unless_off(value), value.is_some_and(|v| v.trim().eq_ignore_ascii_case("here")))
 }
 
-/// `VICTORYX_SHADER_OPT`'s explicit bitmask, if set and parseable.
+/// `REVIVE_SHADER_OPT`'s explicit bitmask, if set and parseable.
 fn parse_explicit_shader_opt(value: Option<&str>) -> Option<u32> {
     value
         .map(str::trim)
@@ -534,7 +534,7 @@ fn parse_explicit_shader_opt(value: Option<&str>) -> Option<u32> {
         })
 }
 
-/// `VICTORYX_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
+/// `REVIVE_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
@@ -635,14 +635,14 @@ pub struct HostShader {
     /// `1,2,4,5,6,7,10,11` with bit `0x80` set for unsigned-integer typed views.
     pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
     /// How many of [`Self::promoted_table_srvs`], counted from its end, share
-    /// one root descriptor table (a *bundle*, `VICTORYX_BUNDLE_TABLE_SRVS`).
+    /// one root descriptor table (a *bundle*, `REVIVE_BUNDLE_TABLE_SRVS`).
     pub promoted_bundle: u8,
     /// Sampler tables bound as root descriptor tables (`s<s_reg>..` in
-    /// [`PROMOTED_TABLE_SRV_SPACE`], `VICTORYX_PROMOTE_SAMPLERS`):
+    /// [`PROMOTED_TABLE_SRV_SPACE`], `REVIVE_PROMOTE_SAMPLERS`):
     /// `(first_s_reg, table_root_slot, first_entry, count)`.
     pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
     /// Static table UAVs promoted to a 1-DWORD root descriptor table
-    /// (`u<u_reg>` in [`PROMOTED_TABLE_SRV_SPACE`], `VICTORYX_PROMOTE_TABLE_UAVS`):
+    /// (`u<u_reg>` in [`PROMOTED_TABLE_SRV_SPACE`], `REVIVE_PROMOTE_TABLE_UAVS`):
     /// `(u_reg, table_root_slot, table_entry_index, dxil_shape)`.
     pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
     /// Number of planned raw table SRVs (`t0..t(base-1)`) ahead of any promoted
@@ -683,7 +683,7 @@ pub const HEAP_PICKED: u8 = u8::MAX;
 pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
 
 /// The most root-signature DWORDs one stage's parameters may take while it
-/// carries promoted bindings (`VICTORYX_ROOT_BUDGET_GUARD`).
+/// carries promoted bindings (`REVIVE_ROOT_BUDGET_GUARD`).
 pub fn stage_root_cap(stage: HwStage) -> u32 {
     match stage {
         HwStage::Cs => ROOT_SIGNATURE_DWORDS,
@@ -1039,7 +1039,7 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
-/// What `VICTORYX_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their
+/// What `REVIVE_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]): which of them are translated with those lanes
 /// leaving at the kill instead ([`structure::without_live_quads`]).
 ///
@@ -1067,7 +1067,7 @@ enum NoLiveQuads {
     Named(Vec<u64>),
 }
 
-/// The words for every program and for none, as `VICTORYX_NO_LIVE_QUADS` takes them (case aside).
+/// The words for every program and for none, as `REVIVE_NO_LIVE_QUADS` takes them (case aside).
 const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
 
@@ -1076,7 +1076,7 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
     read_no_live_quads(value).0
 }
 
-/// [`NoLiveQuads`] of a `VICTORYX_NO_LIVE_QUADS` value, and the entries of a list that are no
+/// [`NoLiveQuads`] of a `REVIVE_NO_LIVE_QUADS` value, and the entries of a list that are no
 /// program hash and no word for every program, as written (for the log, [`no_live_quads_unread`]).
 fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     let v = value.map(str::trim).unwrap_or_default();
@@ -1173,14 +1173,14 @@ impl NoLiveQuads {
 
 fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
     static ASKED: std::sync::OnceLock<(NoLiveQuads, Vec<String>)> = std::sync::OnceLock::new();
-    ASKED.get_or_init(|| read_no_live_quads(std::env::var("VICTORYX_NO_LIVE_QUADS").ok().as_deref()))
+    ASKED.get_or_init(|| read_no_live_quads(std::env::var("REVIVE_NO_LIVE_QUADS").ok().as_deref()))
 }
 
 fn no_live_quads() -> &'static NoLiveQuads {
     &no_live_quads_read().0
 }
 
-/// The entries of `VICTORYX_NO_LIVE_QUADS` that were not read (no program hash, no word for every
+/// The entries of `REVIVE_NO_LIVE_QUADS` that were not read (no program hash, no word for every
 /// program), as written: for the log, which this crate does not write.
 pub fn no_live_quads_unread() -> &'static [String] {
     &no_live_quads_read().1
@@ -1217,7 +1217,7 @@ pub fn kills_leave_at_kill(hash: u64) -> bool {
     no_live_quads().leaves_at_kill(live_quads_host(), lower::host_is_amd(), lower::host_amd_rdna4(), hash)
 }
 
-/// `VICTORYX_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
+/// `REVIVE_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
 /// cache's key and the log. The host's vendor is read
 /// at each call (`set_host_amd`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
@@ -1232,13 +1232,13 @@ pub fn no_live_quads_key() -> Option<String> {
 /// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go
 /// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
 /// quad partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT
-/// under Proton). As `VICTORYX_LOOP_EXIT` and `VICTORYX_JOIN_EDGES`, measured on Windows only.
+/// under Proton). As `REVIVE_LOOP_EXIT` and `REVIVE_JOIN_EDGES`, measured on Windows only.
 fn live_quads_host() -> bool {
     lower::host_is_amd() && !on_wine()
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
-/// `VICTORYX_NO_LIVE_QUADS` says: the form [`NoLiveQuads`] picks, for tools and tests.
+/// `REVIVE_NO_LIVE_QUADS` says: the form [`NoLiveQuads`] picks, for tools and tests.
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -1250,7 +1250,7 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
-/// one `VICTORYX_NO_LIVE_QUADS` explicitly takes ([`NoLiveQuads`]), without the first form being tried.
+/// one `REVIVE_NO_LIVE_QUADS` explicitly takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
@@ -2020,12 +2020,12 @@ fn widen_with(
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
 /// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
-/// 19 and 29), which is no part of the index. `VICTORYX_MESH_EDGE_FLAGS=1` reads it so;
+/// 19 and 29), which is no part of the index. `REVIVE_MESH_EDGE_FLAGS=1` reads it so;
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORYX_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if *ON.get_or_init(|| std::env::var_os("REVIVE_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
         0x1FF
     } else {
         0x3FF
@@ -2078,7 +2078,7 @@ fn emit_program(
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    // `VICTORYX_INTERP_HIGH_HALF` (report or 1): count f16 interpolations once per program.
+    // `REVIVE_INTERP_HIGH_HALF` (report or 1): count f16 interpolations once per program.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
         interphigh::scan(by_hash::hash(c), native.stage, p);
     }
@@ -2536,14 +2536,14 @@ mod no_live_quads_tests {
         assert_eq!(opts & super::bitcode::opt::FAST_FP, 0);
         assert_eq!(opts & super::FAST_MUL_LEGACY, 0);
 
-        // AMD with explicit VICTORYX_AMD_FAST_FP=1: full 0x1f + FAST_MUL_LEGACY.
+        // AMD with explicit REVIVE_AMD_FAST_FP=1: full 0x1f + FAST_MUL_LEGACY.
         super::lower::TEST_AMD_FAST_FP.set(Some(true));
         assert!(!super::amd_strict_fp());
         let opts = super::shader_opt();
         assert_ne!(opts & super::bitcode::opt::FAST_FP, 0);
         assert_ne!(opts & super::FAST_MUL_LEGACY, 0);
 
-        // AMD with explicit VICTORYX_AMD_FAST_FP=0: strict IEEE rollback.
+        // AMD with explicit REVIVE_AMD_FAST_FP=0: strict IEEE rollback.
         super::lower::TEST_AMD_FAST_FP.set(Some(false));
         assert!(super::amd_strict_fp());
         let opts = super::shader_opt();
@@ -2601,7 +2601,7 @@ mod exact_opt_tests {
 
     #[test]
     fn exact_opt_is_a_keyed_switch() {
-        assert!(crate::SWITCHES.contains(&"VICTORYX_EXACT_OPT"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_EXACT_OPT"));
     }
 }
 
@@ -2609,7 +2609,7 @@ mod exact_opt_tests {
 mod mesh_outputs_once_tests {
     use super::{mesh_outputs_once, mesh_outputs_once_on, parse_mesh_outputs_once, with_mesh_outputs_once};
 
-    /// `VICTORYX_MESH_OUTPUTS_ONCE`: on unless it says off, on an AMD card only; `here` on any.
+    /// `REVIVE_MESH_OUTPUTS_ONCE`: on unless it says off, on an AMD card only; `here` on any.
     #[test]
     fn mesh_outputs_once_is_on_for_amd_unless_the_switch_says_off() {
         for on in [None, Some("1"), Some(" 1 "), Some("on"), Some("yes"), Some("2")] {
@@ -2631,7 +2631,7 @@ mod mesh_outputs_once_tests {
         ] {
             assert_eq!(mesh_outputs_once_on(asked, amd), on, "{asked:?} on an AMD card: {amd}");
         }
-        assert!(crate::SWITCHES.contains(&"VICTORYX_MESH_OUTPUTS_ONCE"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_MESH_OUTPUTS_ONCE"));
     }
 
     #[test]

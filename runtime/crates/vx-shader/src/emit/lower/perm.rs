@@ -2475,7 +2475,7 @@ mod tests {
             );
         }
 
-        /// Benchmarks selective RDNA 4 fast-FP (`VICTORYX_AMD_FAST_FP`: LLVM `0x1f` +
+        /// Benchmarks selective RDNA 4 fast-FP (`REVIVE_AMD_FAST_FP`: LLVM `0x1f` +
         /// non-strict `FMad` contraction) on a heavy `v_mul_f32 + v_add_f32` loop
         /// across 8×256×1M lanes on RX 9070 XT with D3D12 GPU timestamp queries and
         /// numerical readback verification.

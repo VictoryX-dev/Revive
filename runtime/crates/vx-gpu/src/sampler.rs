@@ -153,16 +153,16 @@ fn border_component(value: f32) -> f32 {
     }
 }
 
-/// `VICTORYX_SECONDARY_BIAS=0` (or `off`) leaves out the title's secondary bias
+/// `REVIVE_SECONDARY_BIAS=0` (or `off`) leaves out the title's secondary bias
 /// (word 12), as before; on unless so set.
 /// Ported from `iceboerg00/larp-amd` (`amd-4.7`) / `SousaTrashBin/larp` (`6827d49`, GPL-3.0-or-later).
 fn secondary_bias_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let off = std::env::var("VICTORYX_SECONDARY_BIAS")
+        let off = std::env::var("REVIVE_SECONDARY_BIAS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         if off {
-            tracing::info!("samplers: the title's secondary level bias is left out (VICTORYX_SECONDARY_BIAS=0)");
+            tracing::info!("samplers: the title's secondary level bias is left out (REVIVE_SECONDARY_BIAS=0)");
         }
         !off
     })
@@ -181,7 +181,7 @@ fn note_bias(first: f32, second: f32, bias: f32) {
 }
 
 /// The title's level bias as the host takes it: words 11 and 12 ([`level_bias`]),
-/// with word 12 omitted under `VICTORYX_SECONDARY_BIAS=0`.
+/// with word 12 omitted under `REVIVE_SECONDARY_BIAS=0`.
 pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
     let second = if secondary_bias_on() { f32::from_bits(words[12]) } else { 0.0 };
     level_bias(f32::from_bits(words[11]), second)
@@ -198,16 +198,16 @@ fn level_bias(first: f32, second: f32) -> f32 {
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
-/// `VICTORYX_ANISOTROPY=<2..16>`: anisotropic samplers filter at this level at
+/// `REVIVE_ANISOTROPY=<2..16>`: anisotropic samplers filter at this level at
 /// least (the console asks for 2x to 8x). Unset / `0` / `off` keeps the title's
 /// levels. Ported from `iceboerg00/larp-amd` (`amd-4.7`) / `SousaTrashBin/larp` (`a46b0a1`, GPL-3.0-or-later).
 pub(crate) fn anisotropy_floor() -> Option<u32> {
     static FLOOR: OnceLock<Option<u32>> = OnceLock::new();
     *FLOOR.get_or_init(|| {
-        let text = std::env::var("VICTORYX_ANISOTROPY").ok();
+        let text = std::env::var("REVIVE_ANISOTROPY").ok();
         let floor = parse_floor(text.as_deref());
         if let Some(n) = floor {
-            tracing::info!("samplers: anisotropic ones filter at {n}x at least (VICTORYX_ANISOTROPY)");
+            tracing::info!("samplers: anisotropic ones filter at {n}x at least (REVIVE_ANISOTROPY)");
         }
         floor
     })

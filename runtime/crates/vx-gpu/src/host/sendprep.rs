@@ -11,15 +11,15 @@
 //! reads nor consume writes produced by an earlier group's flight. Duplicate
 //! title lists use the original batch so they share their detached recording.
 //!
-//! `VICTORYX_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to
+//! `REVIVE_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to
 //! disable splitting, or `report` to time proposed cuts in a single
-//! submission. `VICTORYX_SEND_AS_PREPARED_PARTS` allows two or three groups.
+//! submission. `REVIVE_SEND_AS_PREPARED_PARTS` allows two or three groups.
 //! The default three target a quarter, a quarter and a half of the batch's
 //! preparation weight (two groups on <=12T frame CPUs).
 //! With work still on the same queue, automatic scheduling uses at most
 //! two groups. An explicit parts setting overrides this soft limit.
 //!
-//! `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT` (default 2) sends a call whole,
+//! `REVIVE_SEND_AS_PREPARED_MAX_INFLIGHT` (default 2) sends a call whole,
 //! exactly as with splitting off, while that many fence values or more are
 //! still outstanding on its host queue: the card has work queued, so an early
 //! group gains nothing and its extra `ExecuteCommandLists` boundary costs card
@@ -27,7 +27,7 @@
 //! weight default up to 16 frame threads are ported from `skuza-oss/vodka`
 //! (`crates/larp-gpu/src/host/sendprep.rs`, GPL-3.0-or-later).
 //!
-//! `VICTORYX_SEND_AS_PREPARED_REFILL` (default off; `1` is 24 lists,
+//! `REVIVE_SEND_AS_PREPARED_REFILL` (default off; `1` is 24 lists,
 //! another number that many) opens that gate again for a queue about to run
 //! dry. The gate counts fence values, and a value may stand for one list of
 //! ours or none. For [`REFILL_FRAMES`] frames after a call found its queue
@@ -54,12 +54,12 @@ fn default_min_weight_for(frame_threads: usize) -> u64 {
     if frame_threads <= 16 { 512 } else { 256 }
 }
 
-/// `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT`: at this many outstanding
+/// `REVIVE_SEND_AS_PREPARED_MAX_INFLIGHT`: at this many outstanding
 /// fence values on the host queue, or more, a call is sent whole (default 2;
 /// `0` turns the gate off).
 fn split_max_inflight() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
-    *MAX.get_or_init(|| parse_max_inflight(std::env::var("VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT").ok().as_deref()))
+    *MAX.get_or_init(|| parse_max_inflight(std::env::var("REVIVE_SEND_AS_PREPARED_MAX_INFLIGHT").ok().as_deref()))
 }
 
 /// The gate's value from the switch's text: a whole number (`off` is 0),
@@ -83,7 +83,7 @@ fn split_depth(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) ->
     (max_inflight == 0 || depth < max_inflight).then_some(depth)
 }
 
-/// `VICTORYX_SEND_AS_PREPARED_REFILL`'s lists when it is only turned on.
+/// `REVIVE_SEND_AS_PREPARED_REFILL`'s lists when it is only turned on.
 const REFILL_LISTS: u64 = 24;
 
 /// How long a dry queue keeps the refill gate open. Card idle time comes in
@@ -95,7 +95,7 @@ const REFILL_FRAMES: u64 = 8;
 /// dry; 0 with the switch off.
 fn refill_lists() -> u64 {
     static LISTS: OnceLock<u64> = OnceLock::new();
-    *LISTS.get_or_init(|| parse_refill(std::env::var("VICTORYX_SEND_AS_PREPARED_REFILL").ok().as_deref()))
+    *LISTS.get_or_init(|| parse_refill(std::env::var("REVIVE_SEND_AS_PREPARED_REFILL").ok().as_deref()))
 }
 
 /// Unset, `0`, `off` and anything unknown are off.
@@ -191,11 +191,11 @@ fn default_parts_for(frame_threads: usize) -> usize {
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 /// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame,
-/// and 256 on larger CPUs (`VICTORYX_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// and 256 on larger CPUs (`REVIVE_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("VICTORYX_SEND_AS_PREPARED_MIN_WEIGHT")
+        std::env::var("REVIVE_SEND_AS_PREPARED_MIN_WEIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| default_min_weight_for(super::effective_frame_threads()))
@@ -209,7 +209,7 @@ const MAX_TRIES: usize = 4;
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let m = match std::env::var("VICTORYX_SEND_AS_PREPARED")
+        let m = match std::env::var("REVIVE_SEND_AS_PREPARED")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -247,7 +247,7 @@ fn name(m: u8) -> &'static str {
     }
 }
 
-/// `VICTORYX_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
+/// `REVIVE_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
 /// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
 /// still overlapping GPU work) and 3 on >12T CPUs.
 struct Parts {
@@ -264,7 +264,7 @@ impl Parts {
 fn parts() -> &'static Parts {
     static PARTS: OnceLock<Parts> = OnceLock::new();
     PARTS.get_or_init(|| {
-        let configured = std::env::var("VICTORYX_SEND_AS_PREPARED_PARTS")
+        let configured = std::env::var("REVIVE_SEND_AS_PREPARED_PARTS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
         let limit = configured.unwrap_or_else(|| default_parts_for(super::effective_frame_threads())).clamp(2, 3);
@@ -321,7 +321,7 @@ fn said(counter: &str, what: std::fmt::Arguments) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     if SAID.fetch_add(1, Relaxed) < 40 {
         tracing::warn!(
-            "send as prepared (VICTORYX_SEND_AS_PREPARED={}): {counter}: {what}",
+            "send as prepared (REVIVE_SEND_AS_PREPARED={}): {counter}: {what}",
             name(mode())
         );
     }
@@ -947,7 +947,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64
     };
     tracing::info!(
-        "send as prepared (VICTORYX_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
+        "send as prepared (REVIVE_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
          busy_calls={} limited_to_two={} groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={} refill_lists={} refilled_calls={} whole_calls_drained={} \

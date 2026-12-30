@@ -290,7 +290,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     (!heaps.is_empty()).then_some(heaps)
 }
 
-/// `VICTORYX_POOL_GO_FIRST` (default ON via `on_unless_off`): before the title
+/// `REVIVE_POOL_GO_FIRST` (default ON via `on_unless_off`): before the title
 /// allocates replacement alias-pool heaps at a frame reset / resolution change,
 /// settle in-flight GPU work, remake stale descriptor slots, drain landed lists
 /// and the background reaper, and drop the retiring pool's heaps first so old
@@ -299,16 +299,16 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
 pub(crate) fn go_first_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_POOL_GO_FIRST");
+        let on = vx_core::switch::on_unless_off("REVIVE_POOL_GO_FIRST");
         tracing::info!(
             on,
-            "alias pool: a replaced one leaves the card before the next is made (VICTORYX_POOL_GO_FIRST)"
+            "alias pool: a replaced one leaves the card before the next is made (REVIVE_POOL_GO_FIRST)"
         );
         on
     })
 }
 
-/// Whether `VICTORYX_POOL_GO_FIRST` should drain retiring pool resources before
+/// Whether `REVIVE_POOL_GO_FIRST` should drain retiring pool resources before
 /// the next alias pool is allocated: always when a shared alias-pool layout is
 /// retiring, or when unshared render targets are retiring under VRAM pressure.
 #[inline]
@@ -637,21 +637,21 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
-/// `VICTORYX_POOL_OVERLAP_LIMIT=0` (or `off`/`false`/`no`) lets alias-pool
+/// `REVIVE_POOL_OVERLAP_LIMIT=0` (or `off`/`false`/`no`) lets alias-pool
 /// members sharing any physical page overlap without bound, as before; on by
 /// default (ported from `iamsandakelum/ravana` `354cb4b2`, GPL-3.0-or-later).
 fn overlap_limit_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("VICTORYX_POOL_OVERLAP_LIMIT").ok().as_deref()))
+    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("REVIVE_POOL_OVERLAP_LIMIT").ok().as_deref()))
 }
 
-/// `VICTORYX_POOL_PACKED_APART=0` (or `off`/`false`/`no`) allows packed float
+/// `REVIVE_POOL_PACKED_APART=0` (or `off`/`false`/`no`) allows packed float
 /// (`R11G11B10_FLOAT`) alias-pool textures to share heap memory with other
 /// members; on by default when VRAM budget has room (ported from
 /// `iamsandakelum/ravana` `74e3ae83`, GPL-3.0-or-later).
 fn packed_apart_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("VICTORYX_POOL_PACKED_APART").ok().as_deref()))
+    *ON.get_or_init(|| parse_on_unless_zero(std::env::var("REVIVE_POOL_PACKED_APART").ok().as_deref()))
 }
 
 fn parse_on_unless_zero(value: Option<&str>) -> bool {
@@ -679,7 +679,7 @@ fn scaled(common: u64, bytes: u64, size: u64) -> u64 {
 }
 
 /// Whether `desc` is a packed float texture (`DXGI_FORMAT_R11G11B10_FLOAT`),
-/// which shares no heap memory with other members under `VICTORYX_POOL_PACKED_APART`
+/// which shares no heap memory with other members under `REVIVE_POOL_PACKED_APART`
 /// while VRAM budget has room.
 fn is_packed_float(desc: &D3D12_RESOURCE_DESC) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
@@ -712,7 +712,7 @@ fn allowed_overlap(
 /// Default cap on a single placed alias-pool `ID3D12Heap` (512 MiB). On
 /// Windows WDDM, a monolithic ~3 GiB `CreateHeap` succeeds with `S_OK` even
 /// when contiguous GDDR6 is fragmented, silently spilling to system RAM and
-/// collapsing frame rate. `VICTORYX_ALIAS_HEAP_MAX_MB` overrides; `0` disables
+/// collapsing frame rate. `REVIVE_ALIAS_HEAP_MAX_MB` overrides; `0` disables
 /// splitting.
 const DEFAULT_PLACED_HEAP_MAX_BYTES: u64 = 512 << 20;
 
@@ -732,10 +732,10 @@ fn parse_heap_max_bytes(raw: Option<&str>) -> u64 {
 fn alias_heap_max_bytes() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
     *MAX.get_or_init(|| {
-        let max = parse_heap_max_bytes(std::env::var("VICTORYX_ALIAS_HEAP_MAX_MB").ok().as_deref());
+        let max = parse_heap_max_bytes(std::env::var("REVIVE_ALIAS_HEAP_MAX_MB").ok().as_deref());
         tracing::info!(
             max_mb = max >> 20,
-            "alias pool: placed heap split limit (VICTORYX_ALIAS_HEAP_MAX_MB=0 disables splitting)"
+            "alias pool: placed heap split limit (REVIVE_ALIAS_HEAP_MAX_MB=0 disables splitting)"
         );
         max
     })
@@ -901,13 +901,13 @@ fn parse_old_heaps_low(raw: Option<&str>) -> bool {
 
 /// Demotes unfreed heaps from replaced alias-pool placements to WDDM
 /// `Priority::Low` so live render targets stay in VRAM.
-/// `VICTORYX_ALIAS_OLD_HEAPS_LOW=0` disables; always skipped under Wine.
+/// `REVIVE_ALIAS_OLD_HEAPS_LOW=0` disables; always skipped under Wine.
 fn old_heaps_low() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_old_heaps_low(std::env::var("VICTORYX_ALIAS_OLD_HEAPS_LOW").ok().as_deref());
+        let on = parse_old_heaps_low(std::env::var("REVIVE_ALIAS_OLD_HEAPS_LOW").ok().as_deref());
         if !on {
-            tracing::info!("alias pool: old replaced heaps keep their residency priority (VICTORYX_ALIAS_OLD_HEAPS_LOW=0)");
+            tracing::info!("alias pool: old replaced heaps keep their residency priority (REVIVE_ALIAS_OLD_HEAPS_LOW=0)");
         }
         on
     })

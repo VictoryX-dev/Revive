@@ -28,7 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
-/// The automated benchmark harness (`VICTORYX_BENCH`, `VICTORYX_BENCH_COORDS`).
+/// The automated benchmark harness (`REVIVE_BENCH`, `REVIVE_BENCH_COORDS`).
 pub mod bench;
 pub mod crashguard;
 pub mod firstperson;

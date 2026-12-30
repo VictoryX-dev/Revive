@@ -1,7 +1,7 @@
 //! The runtime's mouse & keyboard file, `controls.ini`, read and written the way the runtime
 //! (vx-hle `modules/gameinput/mouse.rs`) and its F10 Controls tab do:
 //!
-//! - which file: the first that can be read of the runtime's own places (`VICTORYX_CONTROLS_INI`,
+//! - which file: the first that can be read of the runtime's own places (`REVIVE_CONTROLS_INI`,
 //!   the ReVIve folder, its `data\<title>\`, the runtime's folder, its working folder, the title's
 //!   data folder); a new file goes where the runtime saves one;
 //! - the key names: the runtime's `parse_vk` and `vk_name` (every name it reads, written as it
@@ -569,7 +569,7 @@ pub fn write(text: &str, profile: Profile, binds: &Binds, options: &[(&str, Stri
 // Where the file is.
 
 /// The places the runtime reads a `controls.ini` from, in its order: `explicit` (the run's
-/// `VICTORYX_CONTROLS_INI`), the ReVIve folder and its `data\<title>\`, the runtime's folder,
+/// `REVIVE_CONTROLS_INI`), the ReVIve folder and its `data\<title>\`, the runtime's folder,
 /// its working folder, and the title's data folder; each place once.
 pub fn candidates(explicit: Option<&str>, runtime_exe: Option<&Path>, workdir: Option<&Path>, title_dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();

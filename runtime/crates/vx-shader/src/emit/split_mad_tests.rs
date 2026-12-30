@@ -1,4 +1,4 @@
-//! `VICTORYX_SPLIT_MAD` (`lower.rs` `split_mad`): the console's multiply-adds that round the
+//! `REVIVE_SPLIT_MAD` (`lower.rs` `split_mad`): the console's multiply-adds that round the
 //! product stay a multiplication and an addition, the fused ones stay one `FMad`.
 
 use super::container::SigElement;

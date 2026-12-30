@@ -4,7 +4,7 @@ HLSL of our own for title programs whose translation is the wrong shape: written
 the translation (below, "From a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
 container in place of the translator's code for that program. The layer finds that folder from its executable's
-place (or `shader-replace` beside it, a distribution's), and `VICTORYX_SHADER_REPLACE=<folder, as a Windows path>`
+place (or `shader-replace` beside it, a distribution's), and `REVIVE_SHADER_REPLACE=<folder, as a Windows path>`
 names another. The mechanism, the folder's lookup and what it checks: `crates/vx-gpu/src/shader_replace.rs`.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
@@ -50,9 +50,9 @@ s0..s-1 space0
 ```
 
 To see it before writing anything, put the translator's own output for the program in a folder of its own under the
-replacement's name (it is saved by `VICTORYX_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
+replacement's name (it is saved by `REVIVE_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
 program's console container offline
-with that folder named: `VICTORYX_SHADER_REPLACE=<folder> revive-runtime translate <hash>.<stage>.cdxil
+with that folder named: `REVIVE_SHADER_REPLACE=<folder> revive-runtime translate <hash>.<stage>.cdxil
 --pipelines --list`. The translated program's DXIL, disassembled, shows how it
 reads each binding.
 
@@ -255,8 +255,8 @@ A view declared with `positions` adds to the interface:
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
   diagnostics report prints them per frame. Only the diagnostics build adds to them: its build defines
-  `VICTORYX_RT_COUNTS` (`apps/victory/build.rs`), and a replacement puts its counting under `#ifdef
-  VICTORYX_RT_COUNTS`, so other builds spend nothing on it (and bind no `u252`).
+  `REVIVE_RT_COUNTS` (`apps/victory/build.rs`), and a replacement puts its counting under `#ifdef
+  REVIVE_RT_COUNTS`, so other builds spend nothing on it (and bind no `u252`).
 
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an

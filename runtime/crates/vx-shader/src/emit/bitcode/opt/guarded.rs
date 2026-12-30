@@ -7,13 +7,13 @@
 //! Supports:
 //! - Statically wave-uniform predicates (`CondBr(cond, ...)`), merging via
 //!   direct `Phi([(taken, arm), (bypass, pre)])`.
-//! - Spatially coherent per-lane predicates (`VICTORYX_WAVE_FAST_SKIP`, default on
-//!   for compute; `VICTORYX_PIXEL_WAVE_SKIP=1` opt-in for derivative-free pixel
+//! - Spatially coherent per-lane predicates (`REVIVE_WAVE_FAST_SKIP`, default on
+//!   for compute; `REVIVE_PIXEL_WAVE_SKIP=1` opt-in for derivative-free pixel
 //!   regions): emits `dx.op.waveAnyTrue(113, pred)` so an entire Wave32/Wave64 skips
 //!   heavy texture/buffer/ALU evaluation when no active lane needs it, while
 //!   preserving exact per-lane `Select(cond, t, f)` inside `arm` when mixed
 //!   lanes are active.
-//! - Natural-loop interior blocks (`VICTORYX_LOOP_LIGHTING_GATES`, default on),
+//! - Natural-loop interior blocks (`REVIVE_LOOP_LIGHTING_GATES`, default on),
 //!   preserving loop headers, backedges, and self-loop PHIs cleanly.
 //!
 //! Safety invariants:
@@ -58,10 +58,10 @@ struct ConeStats {
 pub(crate) fn lighting_gates_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Explicit `VICTORYX_LIGHTING_GATES=0`/`off`/`false` disables all gating.
-        // Default on when `VICTORYX_LIGHTING_GATES` is unset or `1`/`on`, or when
-        // `VICTORYX_WAVE_FAST_SKIP` is enabled.
-        match std::env::var("VICTORYX_LIGHTING_GATES")
+        // Explicit `REVIVE_LIGHTING_GATES=0`/`off`/`false` disables all gating.
+        // Default on when `REVIVE_LIGHTING_GATES` is unset or `1`/`on`, or when
+        // `REVIVE_WAVE_FAST_SKIP` is enabled.
+        match std::env::var("REVIVE_LIGHTING_GATES")
             .ok()
             .as_deref()
             .map(str::trim)
@@ -79,17 +79,17 @@ pub(crate) fn lighting_gates_enabled() -> bool {
 
 pub(crate) fn wave_fast_skip_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_WAVE_FAST_SKIP"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_WAVE_FAST_SKIP"))
 }
 
 pub(crate) fn loop_lighting_gates_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_LOOP_LIGHTING_GATES"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_LOOP_LIGHTING_GATES"))
 }
 
 pub fn pixel_wave_skip_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_PIXEL_WAVE_SKIP"))
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("REVIVE_PIXEL_WAVE_SKIP"))
 }
 
 impl Module {

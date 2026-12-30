@@ -116,11 +116,11 @@ fn select_queue_policy(
     let async_compute = parse_async_compute_queue(async_compute);
     let separate = if async_compute { QueueMode::SeparateCompute } else { QueueMode::SeparateDirect };
     let (mode, source) = if let Some(single) = single_queue_override(single) {
-        (if single { QueueMode::Single } else { separate }, "VICTORYX_SINGLE_QUEUE")
+        (if single { QueueMode::Single } else { separate }, "REVIVE_SINGLE_QUEUE")
     } else if let Some(single) = single_queue_override(legacy) {
-        (if single { QueueMode::Single } else { separate }, "VICTORYX_ONE_QUEUE")
+        (if single { QueueMode::Single } else { separate }, "REVIVE_ONE_QUEUE")
     } else if async_compute {
-        (separate, "VICTORYX_ASYNC_COMPUTE_QUEUE")
+        (separate, "REVIVE_ASYNC_COMPUTE_QUEUE")
     } else if auto_single_queue(native, adapter) {
         (QueueMode::Single, "adapter auto-policy")
     } else {
@@ -131,9 +131,9 @@ fn select_queue_policy(
 
 fn read_policy(native: bool, adapter: Option<(u32, u32)>) -> QueuePolicy {
     select_queue_policy(
-        std::env::var("VICTORYX_SINGLE_QUEUE").ok().as_deref(),
-        std::env::var("VICTORYX_ONE_QUEUE").ok().as_deref(),
-        std::env::var("VICTORYX_ASYNC_COMPUTE_QUEUE").ok().as_deref(),
+        std::env::var("REVIVE_SINGLE_QUEUE").ok().as_deref(),
+        std::env::var("REVIVE_ONE_QUEUE").ok().as_deref(),
+        std::env::var("REVIVE_ASYNC_COMPUTE_QUEUE").ok().as_deref(),
         native,
         adapter,
     )

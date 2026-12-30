@@ -1,5 +1,5 @@
 //! Native replacement for the title's large-object `CLZERO` clearing routine
-//! (`VICTORYX_NATIVE_CLEARING`, ported from `iamsandakelum/ravana` `cf162094`,
+//! (`REVIVE_NATIVE_CLEARING`, ported from `iamsandakelum/ravana` `cf162094`,
 //! GPL-3.0-or-later).
 //!
 //! The title zeroes a large object using five `CLZERO` loops over its 64-byte
@@ -128,11 +128,11 @@ unsafe fn known(base: usize, site: &Zeroing) -> bool {
 }
 
 /// Whether native clearing is active for this run:
-/// - `VICTORYX_NATIVE_CLEARING=0` forces off, `=1` forces on.
+/// - `REVIVE_NATIVE_CLEARING=0` forces off, `=1` forces on.
 /// - Default: on on CPUs lacking hardware `CLZERO` (Intel), off on CPUs with
 ///   hardware `CLZERO` (AMD) unless benchmarks show native beats hardware.
 fn enabled() -> bool {
-    match std::env::var("VICTORYX_NATIVE_CLEARING").ok().as_deref() {
+    match std::env::var("REVIVE_NATIVE_CLEARING").ok().as_deref() {
         Some("0" | "false" | "off") => false,
         Some("1" | "true" | "on") => true,
         _ => !host_has_clzero(),
@@ -144,7 +144,7 @@ fn enabled() -> bool {
 pub fn install(blake3_hex: &str, base: usize) {
     let has_clzero = host_has_clzero();
     if !enabled() {
-        tracing::debug!(has_clzero, "zeroing: native clearing inactive (VICTORYX_NATIVE_CLEARING=1 overrides)");
+        tracing::debug!(has_clzero, "zeroing: native clearing inactive (REVIVE_NATIVE_CLEARING=1 overrides)");
         return;
     }
     let Some(site) = vx_game::hooks::hooks(blake3_hex).and_then(|h| h.zeroing) else {
@@ -162,7 +162,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         Ok(()) => {
             tracing::info!(
                 has_clzero,
-                "zeroing: large-object clearing runs natively (VICTORYX_NATIVE_CLEARING=0 disables)"
+                "zeroing: large-object clearing runs natively (REVIVE_NATIVE_CLEARING=0 disables)"
             );
         }
         Err(error) => {

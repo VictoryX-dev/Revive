@@ -155,18 +155,18 @@ fn file_key_fingerprint(generation: u64, offset: u64, bytes: u32, size: u32) -> 
     }
 }
 
-/// `VICTORYX_INFLATE_ADMISSION` (default on; `=0` admits on first miss):
+/// `REVIVE_INFLATE_ADMISSION` (default on; `=0` admits on first miss):
 /// 1-shot cold file-backed `ZLIB` blocks return `None` on first sighting so
 /// `dstorage::execute` inflates zero-copy directly into Window A / mip buffers,
 /// promoting only blocks requested a second time into the working-set cache.
 fn admission_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_INFLATE_ADMISSION");
+        let on = vx_core::switch::on_unless_off("REVIVE_INFLATE_ADMISSION");
         if on {
             tracing::debug!(
                 recent_keys = SHARDS * RECENT_RING_LEN,
-                "dstorage: 2-hit zlib cache admission enabled (VICTORYX_INFLATE_ADMISSION)"
+                "dstorage: 2-hit zlib cache admission enabled (REVIVE_INFLATE_ADMISSION)"
             );
         }
         on
@@ -305,7 +305,7 @@ fn budget_mb(ram: Option<u64>) -> usize {
 fn budget() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        let mb = std::env::var("VICTORYX_INFLATE_CACHE_MB")
+        let mb = std::env::var("REVIVE_INFLATE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
@@ -335,7 +335,7 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
 
 fn count(hit: bool, size: usize, memory: bool) {
     static REPORT: OnceLock<bool> = OnceLock::new();
-    if !*REPORT.get_or_init(|| std::env::var("VICTORYX_INFLATE_STATS").as_deref() == Ok("1")) {
+    if !*REPORT.get_or_init(|| std::env::var("REVIVE_INFLATE_STATS").as_deref() == Ok("1")) {
         return;
     }
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -863,7 +863,7 @@ mod tests {
         assert!(!ring.see(target_fp), "evicted from FIFO ring after 512 newer keys");
         assert!(ring.see(target_fp), "re-recorded and matched on next sighting");
 
-        // 3. Admission OFF (`admission = false`, matching `VICTORYX_INFLATE_ADMISSION=0`):
+        // 3. Admission OFF (`admission = false`, matching `REVIVE_INFLATE_ADMISSION=0`):
         // file-backed miss caches immediately on the 1st call.
         let off_shards: [Mutex<Shard>; SHARDS] = std::array::from_fn(|_| Mutex::default());
         let first_off = serve_in(&off_shards, &make_req(1), BLOCK_LEN, false)

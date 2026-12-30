@@ -1,6 +1,6 @@
 // What AMD's frame generation is given of a frame's depth and motion, so that
 // it does not draw a car's back, or its shadow, a second time on the road
-// behind it (`earlier.rs`, `VICTORYX_FSR_FG_CAR_GHOSTS`). Ported from Xiaohu
+// behind it (`earlier.rs`, `REVIVE_FSR_FG_CAR_GHOSTS`). Ported from Xiaohu
 // (GPL-3.0-or-later); the approach is Darner's, see CREDITS.md.
 //
 // Depth: the library takes a place to have been as far away in the frame before

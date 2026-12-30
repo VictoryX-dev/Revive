@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
 /// `dstorage::SCRATCH_RETAIN_MAX`).
 pub(super) const REGISTERED_BUF_BYTES: usize = 8 * 1024 * 1024;
 
-/// `VICTORYX_DSTORAGE_IORING_REG` (default on; `=0` disables): registers one
+/// `REVIVE_DSTORAGE_IORING_REG` (default on; `=0` disables): registers one
 /// page-aligned 8 MiB `VirtualAlloc` buffer per worker `HIORING` via
 /// `BuildIoRingRegisterBuffers` so reads `<= 8 MiB` use `IORING_REF_REGISTERED`
 /// without per-read kernel `MmProbeAndLockPages` MDL setup/teardown or
@@ -44,11 +44,11 @@ pub(super) const REGISTERED_BUF_BYTES: usize = 8 * 1024 * 1024;
 fn ioring_registered_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_DSTORAGE_IORING_REG");
+        let on = vx_core::switch::on_unless_off("REVIVE_DSTORAGE_IORING_REG");
         if on {
             tracing::debug!(
                 bytes = REGISTERED_BUF_BYTES,
-                "dstorage: per-worker registered IoRing buffer enabled (VICTORYX_DSTORAGE_IORING_REG)"
+                "dstorage: per-worker registered IoRing buffer enabled (REVIVE_DSTORAGE_IORING_REG)"
             );
         }
         on
@@ -62,14 +62,14 @@ pub(super) const ASYNC_FILE_FLAGS: u32 = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM
 /// Flags passed to `CreateFileW` for DirectStorage archive handles: omits
 /// `FILE_FLAG_RANDOM_ACCESS` by default so Windows OS sequential read-ahead
 /// prefetches adjacent pages during area loads (set
-/// `VICTORYX_DSTORAGE_RANDOM_ACCESS=1` to restore `FILE_FLAG_RANDOM_ACCESS`).
+/// `REVIVE_DSTORAGE_RANDOM_ACCESS=1` to restore `FILE_FLAG_RANDOM_ACCESS`).
 pub(super) fn archive_file_flags() -> u32 {
     static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *FLAGS.get_or_init(|| {
-        let random = std::env::var("VICTORYX_DSTORAGE_RANDOM_ACCESS")
+        let random = std::env::var("REVIVE_DSTORAGE_RANDOM_ACCESS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
         if random {
-            tracing::info!("dstorage: archive handles use FILE_FLAG_RANDOM_ACCESS (VICTORYX_DSTORAGE_RANDOM_ACCESS=1)");
+            tracing::info!("dstorage: archive handles use FILE_FLAG_RANDOM_ACCESS (REVIVE_DSTORAGE_RANDOM_ACCESS=1)");
             FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS
         } else {
             FILE_FLAG_OVERLAPPED

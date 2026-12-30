@@ -40,7 +40,7 @@ body:
     id: settings
     attributes:
       label: Settings
-      description: Output and internal resolution, upscaler and quality mode, frame generation, VICTORYX_* switches changed.
+      description: Output and internal resolution, upscaler and quality mode, frame generation, REVIVE_* switches changed.
     validations:
       required: true
   - type: textarea

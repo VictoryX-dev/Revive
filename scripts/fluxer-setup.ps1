@@ -125,7 +125,7 @@ $CategoryBlueprint = @(
         Channels = @(
             @{ Name = 'general';    Type = 0; FallbackType = 0; Topic = 'General discussion about Project ReVIve (formerly VictoryX) and Windows runtime compatibility.' }
             @{ Name = 'showcase';   Type = 0; FallbackType = 0; Topic = 'Gameplay screenshots, F9 performance HUD captures, and frame-pacing clips. No proprietary files.' }
-            @{ Name = 'benchmarks'; Type = 0; FallbackType = 0; Topic = 'Structured VICTORYX_BENCH 7-scene results, 1% lows, FSR/DLSS comparisons, and hardware specs.' }
+            @{ Name = 'benchmarks'; Type = 0; FallbackType = 0; Topic = 'Structured REVIVE_BENCH 7-scene results, 1% lows, FSR/DLSS comparisons, and hardware specs.' }
         )
     }
     @{
@@ -212,7 +212,7 @@ $WelcomeEmbeds = @(
             }
             @{
                 name = '3. Honest, Evidence-Based Technical Claims'
-                value = 'Distinguish confirmed gameplay measurements from synthetic fixtures, experimental `VICTORYX_*` switches, and engineering targets. Always include your CPU, GPU, driver version, RAM, and ReVIve build tag when reporting benchmarks or issues.'
+                value = 'Distinguish confirmed gameplay measurements from synthetic fixtures, experimental `REVIVE_*` switches, and engineering targets. Always include your CPU, GPU, driver version, RAM, and ReVIve build tag when reporting benchmarks or issues.'
                 inline = $false
             }
             @{

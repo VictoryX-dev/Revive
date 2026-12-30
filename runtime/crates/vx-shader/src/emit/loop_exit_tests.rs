@@ -1,4 +1,4 @@
-//! `VICTORYX_LOOP_EXIT`'s stuck flag (`lower.rs` `stuck_flag`, an internal i32 global in DXIL
+//! `REVIVE_LOOP_EXIT`'s stuck flag (`lower.rs` `stuck_flag`, an internal i32 global in DXIL
 //! address space 0, HLSL's `static`) is each invocation's own: a synthetic console compute
 //! program in which only some lanes meet the iteration limit is translated, validated and run
 //! on the host GPU and on WARP, and every lane reports what its loops did.
@@ -333,16 +333,16 @@ fn dispatch(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
     }
 }
 
-/// `VICTORYX_LIMIT_EXIT=0 cargo test -p vx-shader --lib loop_exit_flag -- --ignored --nocapture`;
-/// with `VICTORYX_LOOP_EXIT_DXIL=<file>` the translated container is also written there (for
+/// `REVIVE_LIMIT_EXIT=0 cargo test -p vx-shader --lib loop_exit_flag -- --ignored --nocapture`;
+/// with `REVIVE_LOOP_EXIT_DXIL=<file>` the translated container is also written there (for
 /// `dxc -dumpbin`).
 #[test]
 #[ignore = "runs on the host GPU and WARP"]
 fn loop_exit_flag_is_each_invocations_own() {
-    assert!(super::loop_exit(), "VICTORYX_LOOP_EXIT is off");
+    assert!(super::loop_exit(), "REVIVE_LOOP_EXIT is off");
     assert_eq!(super::loop_limit(), lower::LOOP_LIMIT, "a compute loop's limit is then 4,096");
     let shader = translate();
-    if let Ok(path) = std::env::var("VICTORYX_LOOP_EXIT_DXIL") {
+    if let Ok(path) = std::env::var("REVIVE_LOOP_EXIT_DXIL") {
         std::fs::write(path, &shader.dxil).expect("write the container");
     }
     let mut copy = shader.dxil.clone();
@@ -396,12 +396,12 @@ fn loop_exit_flag_is_each_invocations_own() {
 
 /// A lane stopped by the limit in an inner loop leaves the loop around it at that loop's next
 /// latch, and so runs the inner loop's limit once, not once a pass of the outer loop (limit x
-/// passes). `VICTORYX_LIMIT_EXIT=0 cargo test -p vx-shader --lib a_stuck_inner_loop -- --ignored`,
-/// with `VICTORYX_LOOP_EXIT=1` where it is not the default (under Wine).
+/// passes). `REVIVE_LIMIT_EXIT=0 cargo test -p vx-shader --lib a_stuck_inner_loop -- --ignored`,
+/// with `REVIVE_LOOP_EXIT=1` where it is not the default (under Wine).
 #[test]
 #[ignore = "runs on the host GPU and WARP"]
 fn a_stuck_inner_loop_leaves_the_loop_around_it() {
-    assert!(super::loop_exit(), "VICTORYX_LOOP_EXIT is off");
+    assert!(super::loop_exit(), "REVIVE_LOOP_EXIT is off");
     let shader = translate_words(nested_program());
     // Validated where dxil.dll is, as the other GPU tests are.
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

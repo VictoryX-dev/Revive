@@ -1,7 +1,7 @@
 //! Updates from GitHub: the newest release of VictoryX-dev/Revive (the project's repository;
 //! GitHub redirects its earlier name) that carries a Windows Installer (`ReVIve-AMD-...-<commit>.msi`, or
 //! `VictoryX-AMD-...-<commit>.msi` from before the rename), compared by commit with this build's
-//! (`VICTORYX_COMMIT`, set by package.ps1). The MSI is downloaded into the temp folder and
+//! (`REVIVE_COMMIT`, set by package.ps1). The MSI is downloaded into the temp folder and
 //! handed to a detached helper that waits for this launcher to close, runs `msiexec /i <msi>
 //! /qb INSTALLFOLDER=<this launcher's folder>`, and starts the updated launcher on success.
 //!
@@ -48,7 +48,7 @@ pub enum State {
 
 /// This build's commit, as package.ps1 gave it.
 pub fn own_commit() -> Option<&'static str> {
-    option_env!("VICTORYX_COMMIT").filter(|c| !c.is_empty())
+    option_env!("REVIVE_COMMIT").filter(|c| !c.is_empty())
 }
 
 /// The installers' names, preferred first: ReVIve's, then VictoryX's (the releases before the
@@ -294,9 +294,9 @@ fn check_install_folder(dir: &Path) -> Result<()> {
 /// relaunches the launcher on success (0, or 3010: a restart finishes it) and when another
 /// installation was running, so that this one never began (1618).
 const UPDATE_HELPER_SCRIPT: &str = concat!(
-    "$pid_ = [int]$env:VICTORYX_UPDATE_PID; ",
-    "$msi = $env:VICTORYX_UPDATE_MSI; ",
-    "$dir = $env:VICTORYX_UPDATE_DIR.TrimEnd('\\'); ",
+    "$pid_ = [int]$env:REVIVE_UPDATE_PID; ",
+    "$msi = $env:REVIVE_UPDATE_MSI; ",
+    "$dir = $env:REVIVE_UPDATE_DIR.TrimEnd('\\'); ",
     "try { Wait-Process -Id $pid_ -Timeout 60 -ErrorAction SilentlyContinue } catch {}; ",
     "$logDir = Split-Path -Parent $msi; ",
     "$log = Join-Path $logDir 'msi-install.log'; ",
@@ -332,9 +332,9 @@ fn start_setup(msi: &Path, dir: &Path) -> Result<()> {
         "-Command",
         UPDATE_HELPER_SCRIPT,
     ])
-    .env("VICTORYX_UPDATE_PID", std::process::id().to_string())
-    .env("VICTORYX_UPDATE_MSI", msi)
-    .env("VICTORYX_UPDATE_DIR", dir)
+    .env("REVIVE_UPDATE_PID", std::process::id().to_string())
+    .env("REVIVE_UPDATE_MSI", msi)
+    .env("REVIVE_UPDATE_DIR", dir)
     // No standard handles passed on: after FreeConsole() on a double-click start, inherited
     // console handles make Windows refuse spawning the updater (os error 50).
     .stdin(std::process::Stdio::null())

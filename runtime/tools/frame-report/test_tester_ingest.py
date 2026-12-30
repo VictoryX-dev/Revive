@@ -488,7 +488,7 @@ class TesterIngestTests(unittest.TestCase):
                     "2026-12-29T13:25:11Z WARN settings: settings.ini line 3: unknown key `larp_legacy_flag`",
                     "2026-12-29T13:25:11Z INFO vx_gpu: poolheap: alias pool: 644 members, 3643 MB with memory of their own each (48% of the card's budget of 7500 MB): not shared",
                     '2026-12-29T13:25:11Z INFO vx_gpu::dlss: layer: dlss upscaling, mode="quality" preset="K" directory="C:\\Users\\<user>\\Downloads\\LarpMoreBetter-0.8.1\\dlss"',
-                    "2026-12-29T13:25:11Z INFO vx_gpu::pipeline::make: pipelines (VICTORYX_HOLD_ALL_PIPELINES): (Ported from skuza-oss/vodka)",
+                    "2026-12-29T13:25:11Z INFO vx_gpu::pipeline::make: pipelines (REVIVE_HOLD_ALL_PIPELINES): (Ported from skuza-oss/vodka)",
                     "2026-12-29T13:25:12Z INFO dstorage: using cache C:\\VictoryX\\game\\cache\\dstorage.bin",
                     "2026-12-29T13:25:12Z INFO vx_gpu: pipeline wait: pso=f18a14fc5d5e5cb343c35e429d63064b waited 42.5 ms",
                     "2026-12-29T13:25:12Z INFO vx_gpu: vram 2908/11316 MB wddm moved_mask=0xFF moved_out=128.5 MiB",
@@ -505,7 +505,7 @@ class TesterIngestTests(unittest.TestCase):
                         [
                             "* GPU 0: NVIDIA GeForce RTX 4060 Ti [10de:2803] driver 32.0.16.2147",
                             "  nv-profile shader heap: 512 MiB",
-                            "VICTORYX_DLSS_DIR=C:\\Users\\<user>\\Downloads\\LarpMoreBetter-0.8.1\\dlss",
+                            "REVIVE_DLSS_DIR=C:\\Users\\<user>\\Downloads\\LarpMoreBetter-0.8.1\\dlss",
                             "commandline=--console series-s",
                         ]
                     ),
@@ -546,7 +546,7 @@ class TesterIngestTests(unittest.TestCase):
             # Cross-fork path warnings must catch LarpMoreBetter-0.8.1 + foreign keys + shared cache, NOT vodka prose.
             joined_cf = "\n".join(rec.cross_fork_warnings)
             self.assertIn("LarpMoreBetter-0.8.1", joined_cf)
-            self.assertIn("VICTORYX_DLSS_DIR", joined_cf)
+            self.assertIn("REVIVE_DLSS_DIR", joined_cf)
             self.assertIn("launcher.toml:dlss_dir", joined_cf)
             self.assertNotIn("vodka", joined_cf.lower())
             self.assertIn("larp_legacy_flag", joined_cf)

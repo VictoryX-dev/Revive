@@ -34,7 +34,7 @@ pub(crate) unsafe fn install(hash: &str, base: usize, size: usize) {
     // Unknown values must never opt in to an image patch.
     let words = ["1", "on", "yes", "true", "0", "off", "no", "false"];
     if !matches!(
-        vx_core::switch::word("VICTORYX_TEXTURES_FOR_SCREEN", &words),
+        vx_core::switch::word("REVIVE_TEXTURES_FOR_SCREEN", &words),
         Some("1" | "on" | "yes" | "true")
     ) {
         return;

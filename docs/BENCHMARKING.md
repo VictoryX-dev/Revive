@@ -24,7 +24,7 @@ Check the build with `revive-runtime.exe build-info` (`version`, `commit`, `prof
 
 Use the launcher or match its [runtime settings](RUNTIME_SWITCHES.md). For a
 warm comparison, run **Prepare now** first. Offline preparation forces
-`VICTORYX_WARM_FROM_BLOBS=1`. Normal play can skip unused pipelines that are
+`REVIVE_WARM_FROM_BLOBS=1`. Normal play can skip unused pipelines that are
 already on disk. Keep the same cache, driver and launch options across repeats
 and report any pipeline stalls in the measured sections. New areas may still
 need pipelines that were absent from the recording.
@@ -35,13 +35,13 @@ need pipelines that were absent from the recording.
 2. **Build:** commit and `build-info` output.
 3. **Settings:** console profile (Series X or S), output resolution, upscaler and quality, ray tracing on or off, frame generation on or off, frame cap.
 4. **Workload:** the harness config or scene list, and the number of runs.
-5. **Variables:** every `VICTORYX_*` set beyond the launcher's defaults.
+5. **Variables:** every `REVIVE_*` set beyond the launcher's defaults.
 
 ---
 
-## 2. The benchmark harness (`VICTORYX_BENCH`)
+## 2. The benchmark harness (`REVIVE_BENCH`)
 
-The harness is described in full in [runtime/docs/benchmark-harness.md](../runtime/docs/benchmark-harness.md). With `VICTORYX_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`) the runtime:
+The harness is described in full in [runtime/docs/benchmark-harness.md](../runtime/docs/benchmark-harness.md). With `REVIVE_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`) the runtime:
 
 1. waits for the player to be in the world (pressing through the menus; time while pipelines are still being made is not counted), then lets the camera settle;
 2. locks time of day and weather;
@@ -56,9 +56,9 @@ BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_m
 
 `frames` counts the title's own frames (with frame generation, generated frames are not counted). `avg_fps` is 1000 / mean frame time; `low1_fps` and `low01_fps` are 1000 / mean of the slowest 1% and 0.1%; percentiles are nearest-rank.
 
-- **Bookmarks:** `VICTORYX_BENCH_COORDS=1` logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on **Ctrl+F11**.
-- **Ray tracing on and off:** `VICTORYX_RT=0` turns host ray tracing off for comparison.
-- **No cap:** the launcher sets `VICTORYX_FRAME_RATE=60` by default; add `VICTORYX_FRAME_RATE=1000` as a test switch for uncapped numbers.
+- **Bookmarks:** `REVIVE_BENCH_COORDS=1` logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on **Ctrl+F11**.
+- **Ray tracing on and off:** `REVIVE_RT=0` turns host ray tracing off for comparison.
+- **No cap:** the launcher sets `REVIVE_FRAME_RATE=60` by default; add `REVIVE_FRAME_RATE=1000` as a test switch for uncapped numbers.
 - With both harness variables unset, nothing of the harness runs and the title is not patched for it.
 
 ### Recognizing incomplete recordings
@@ -66,7 +66,7 @@ BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_m
 For a continuous test using controller input, see the
 [58-second walking route](../runtime/tools/frame-report/README.md#check-a-controller-walk).
 
-When using `VICTORYX_BENCH_CSV`, give each run a fresh destination. Check
+When using `REVIVE_BENCH_CSV`, give each run a fresh destination. Check
 for a successful exit, `BENCH_COMPLETE:` and `BENCH_RECORD_WRITTEN` with
 `overflowed=0`. Match the recorded frame count to the number of CSV data rows
 before comparing runs.
@@ -83,7 +83,7 @@ alone.
 
 ## 3. The reference result
 
-🟢 **Confirmed in gameplay**, build `2026.12.08-r6` (mean of two runs): Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on, no frame generation, uncapped. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **38.4 FPS average** (`2026.12.07-r5`: 36.1; `2026.12.06-r4`: 35.2). On post-r8 builds with FSR frame generation 2× and the dedicated swap-chain present queue (`VICTORYX_PRESENT_QUEUE`), 1% lows across the seven scenes improved from ~20 FPS to 28–43 FPS. The full tables are in [README.md](../README.md#performance).
+🟢 **Confirmed in gameplay**, build `2026.12.08-r6` (mean of two runs): Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on, no frame generation, uncapped. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **38.4 FPS average** (`2026.12.07-r5`: 36.1; `2026.12.06-r4`: 35.2). On post-r8 builds with FSR frame generation 2× and the dedicated swap-chain present queue (`REVIVE_PRESENT_QUEUE`), 1% lows across the seven scenes improved from ~20 FPS to 28–43 FPS. The full tables are in [README.md](../README.md#performance).
 
 The pre-r4 legacy core ran the same scenes at 7–19 FPS with ray tracing and 13–22 FPS without.
 
@@ -108,9 +108,9 @@ use [frame_report.py](../runtime/tools/frame-report/README.md). Neither tool mea
 generated frames or replaces the harness's per-scene lows.
 
 The card's busy share ("the card about N% busy") is only in the frame line while the
-card's clock runs. With `VICTORYX_CARD_CLOCK=auto` (the default) that is while the HUD
-shows, with `VICTORYX_CARD_TIMES` or `VICTORYX_BENCH_CSV`, or in a diagnostics build;
-otherwise the line says the busy share is unknown. Set `VICTORYX_CARD_CLOCK=1` on
+card's clock runs. With `REVIVE_CARD_CLOCK=auto` (the default) that is while the HUD
+shows, with `REVIVE_CARD_TIMES` or `REVIVE_BENCH_CSV`, or in a diagnostics build;
+otherwise the line says the busy share is unknown. Set `REVIVE_CARD_CLOCK=1` on
 both builds for logs you mean to compare by the busy share.
 
 **Synthetic fixture.** All values below are invented. Each event occupies one line.
@@ -119,13 +119,13 @@ contribute to the table.
 
 ```log
 2026-01-01T00:00:01.000000Z  INFO vx_gpu::cardmem: card memory: budget 8192 MB (--card-budget); the lower of it and the system's holds
-2026-01-01T00:00:02.000000Z  INFO vx_gpu::mips: kept mip levels: no more than this kept (VICTORYX_KEPT_MIPS_MB) mb=256
-2026-01-01T00:00:03.000000Z  INFO vx_gpu::heapfeed: the fed graphics heap: VICTORYX_FEED_DIRECT=0; fed through staged copies
-2026-01-01T00:00:05.000000Z  INFO vx_gpu::framerec: BENCH_RECORD_START: recording every frame (VICTORYX_BENCH_CSV) first_segment="wait"
+2026-01-01T00:00:02.000000Z  INFO vx_gpu::mips: kept mip levels: no more than this kept (REVIVE_KEPT_MIPS_MB) mb=256
+2026-01-01T00:00:03.000000Z  INFO vx_gpu::heapfeed: the fed graphics heap: REVIVE_FEED_DIRECT=0; fed through staged copies
+2026-01-01T00:00:05.000000Z  INFO vx_gpu::framerec: BENCH_RECORD_START: recording every frame (REVIVE_BENCH_CSV) first_segment="wait"
 2026-01-01T00:00:10.000000Z  INFO vx_gpu::host: times between presents over 200 frames: shortest 19.0 ms, median 24.5, 95th percentile 32.0, 99th 36.0, longest 41.0; change from one to the next: median 1.5 ms, 95th percentile 4.5, largest 14.0
 2026-01-01T00:00:10.000010Z  INFO vx_gpu::host: 40.0 fps, 25.0 ms/frame (5.0 ms preparing: copies 0.4 ms 2.0 MB; 6.0 ms on the GPU; 0.2 ms copying back 1.0 MB), 8200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 75% busy
 2026-01-01T00:00:10.000020Z  INFO vx_gpu::host:   card memory, the system's count: the card's own in use 6144 MB of a budget of 10240 MB, the PC's shared with the card in use 256 MB of 16384 MB
-2026-01-01T00:00:10.000030Z  INFO vx_gpu::cardzones: the card's time by what ran (VICTORYX_CARD_TIMES), per frame over 200 frames: graphics queue 18.25 ms in 1 kinds, compute queue 0.00 ms in 0 kinds, 0.0 marks not taken (list full); the heaviest as ms a frame (stretches a frame, the longest stretch in ms): draws: vertex 0000000000000001 + pixel 0000000000000002 18.250 (8200.0, 0.030); the draws of all pipelines by their last stage's program (the pixel program where there is one), the heaviest thirty of 1 as ms a frame: pixel 0000000000000002 18.250
+2026-01-01T00:00:10.000030Z  INFO vx_gpu::cardzones: the card's time by what ran (REVIVE_CARD_TIMES), per frame over 200 frames: graphics queue 18.25 ms in 1 kinds, compute queue 0.00 ms in 0 kinds, 0.0 marks not taken (list full); the heaviest as ms a frame (stretches a frame, the longest stretch in ms): draws: vertex 0000000000000001 + pixel 0000000000000002 18.250 (8200.0, 0.030); the draws of all pipelines by their last stage's program (the pixel program where there is one), the heaviest thirty of 1 as ms a frame: pixel 0000000000000002 18.250
 ```
 
 - `cardmem` requests an 8192 MiB limit, `mips` caps kept mip textures at 256 MiB,
@@ -139,7 +139,7 @@ contribute to the table.
   window average. Draw count alone does not tell you whether the camera moved.
 - CPU preparation is 5 ms/frame. The 6 ms labelled `on the GPU` measures a host wait.
   GPU time here is the graphics queue's 18.25 ms/frame from `cardzones`, available
-  with `VICTORYX_CARD_TIMES=1` when the frame counts match. Do not add these timings.
+  with `REVIVE_CARD_TIMES=1` when the frame counts match. Do not add these timings.
 - Peak local memory uses the largest reported local usage (6144 MiB here), excluding
   shared memory. Peaks between reports can be missed. Partial coverage and the heavy
   subset show (matching windows/total windows). No samples means `n/a`.
@@ -148,5 +148,5 @@ contribute to the table.
 
 ## 5. In-game observation
 
-- **F9 performance HUD** (`VICTORYX_PERF_OVERLAY=1` from the start, `VICTORYX_PERF_OVERLAY=benchmark` for the benchmark preset; Shift+F9 goes through the presets): frame rate and time over the last second, 1% and 0.1% lows and min/avg/max of the last minute, a frame-time graph with the target line, card load, CPU load, memory (per pool in the detailed preset), upscaler, frame generation, resolution and pipelines made. Presets, position, size and look: `runtime/docs/environment-variables.md`, Performance HUD. Useful for spotting problems; use the harness for numbers.
-- **Tracy:** a `tracy` build is a Tracy client on 127.0.0.1 (port 8086, `TRACY_PORT`); `VICTORYX_TRACY_FINE=1` adds zones on very hot paths. See `runtime/crates/vx-tracy/src/lib.rs`.
+- **F9 performance HUD** (`REVIVE_PERF_OVERLAY=1` from the start, `REVIVE_PERF_OVERLAY=benchmark` for the benchmark preset; Shift+F9 goes through the presets): frame rate and time over the last second, 1% and 0.1% lows and min/avg/max of the last minute, a frame-time graph with the target line, card load, CPU load, memory (per pool in the detailed preset), upscaler, frame generation, resolution and pipelines made. Presets, position, size and look: `runtime/docs/environment-variables.md`, Performance HUD. Useful for spotting problems; use the harness for numbers.
+- **Tracy:** a `tracy` build is a Tracy client on 127.0.0.1 (port 8086, `TRACY_PORT`); `REVIVE_TRACY_FINE=1` adds zones on very hot paths. See `runtime/crates/vx-tracy/src/lib.rs`.

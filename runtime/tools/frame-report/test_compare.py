@@ -27,10 +27,10 @@ class CompareTest(unittest.TestCase):
         lines = sample(100, 20, 8000)[:1] + [
             "50.0 fps, 20.0 ms/frame (CPU and GPU work unavailable for the first window), "
             "8000 draws/frame; dropped per frame: 0 without a host pipeline",
-            "the card's time by what ran (VICTORYX_CARD_TIMES), partial, "
+            "the card's time by what ran (REVIVE_CARD_TIMES), partial, "
             "may include earlier work across 100 frames: graphics queue 78.00 ms",
         ] + sample(100, 25, 8000) + [
-            "the card's time by what ran (VICTORYX_CARD_TIMES), per frame over 100 frames: graphics queue 8.00 ms",
+            "the card's time by what ran (REVIVE_CARD_TIMES), per frame over 100 frames: graphics queue 8.00 ms",
         ]
         rows = list(windows(lines, details=True))
         self.assertEqual(rows[0]["headline_fps"], 50.0)
@@ -43,7 +43,7 @@ class CompareTest(unittest.TestCase):
         lines = sample(100, 20, 7999) + [
             "  card memory, the system's count: the card's own in use 900 MB of a budget of 2000 MB, "
             "the PC's shared with the card in use 123 MB of 32768 MB",
-            "the card's time by what ran (VICTORYX_CARD_TIMES), per frame over 99 frames: graphics queue 8.00 ms",
+            "the card's time by what ran (REVIVE_CARD_TIMES), per frame over 99 frames: graphics queue 8.00 ms",
         ] + sample(50, 40, 8000) + sample(1000, 10, 8001)[:1]
         totals = compare.column(lines)
         self.assertEqual(totals["FPS"], "37.50")
@@ -58,7 +58,7 @@ class CompareTest(unittest.TestCase):
 
     def test_missing_is_not_zero(self):
         complete = sample(200, 25, 8100) + [
-            "the card's time by what ran (VICTORYX_CARD_TIMES), per frame over 200 frames: graphics queue 0.00 ms",
+            "the card's time by what ran (REVIVE_CARD_TIMES), per frame over 200 frames: graphics queue 0.00 ms",
         ]
         older = sample(100, 50, 8200)
         older[0] = older[0].split(";")[0]

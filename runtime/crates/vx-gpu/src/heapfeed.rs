@@ -24,7 +24,7 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
-//! Diagnostics builds, `VICTORYX_HEAP_CHECK=1`: the feed keeps a model in
+//! Diagnostics builds, `REVIVE_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
 //! at each flip ([`flipped`]) compares title memory with it over the heap's
 //! range but the transient pool ([`transient_pool`]), whose pages of
@@ -216,7 +216,7 @@ struct Heap {
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
 /// Maximum single announcement size buffered in `PendingBatch` when unlocked
-/// direct copying (`VICTORYX_FEED_COPY`) is enabled: small writes (`<= 4 KiB`)
+/// direct copying (`REVIVE_FEED_COPY`) is enabled: small writes (`<= 4 KiB`)
 /// still coalesce in cached RAM, while larger writes copy straight from title
 /// memory into write-combined upload memory with the `FEED` lock released.
 const UNLOCKED_DIRECT_THRESHOLD: usize = 4096;
@@ -239,7 +239,7 @@ thread_local! {
     static DEFERRED: std::cell::RefCell<Option<Vec<(usize, usize, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `VICTORYX_FEED_COPY=unlocked`: large fed-heap announcements (`> 4 KiB`)
+/// `REVIVE_FEED_COPY=unlocked`: large fed-heap announcements (`> 4 KiB`)
 /// reserve upload memory and their queue position under `FEED`, then copy from
 /// title memory with `FEED` released (opt-in, off by default so `PendingBatch`
 /// keeps full 512 KiB coalescing without extra lock flushes).
@@ -247,12 +247,12 @@ thread_local! {
 fn copy_unlocked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_FEED_COPY")
+        let on = std::env::var("REVIVE_FEED_COPY")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "unlocked" | "1" | "on" | "true"));
         tracing::info!(
             on,
-            "the fed graphics heap: large announcements copy their bytes with the feed's lock let go (VICTORYX_FEED_COPY=unlocked)"
+            "the fed graphics heap: large announcements copy their bytes with the feed's lock let go (REVIVE_FEED_COPY=unlocked)"
         );
         on
     })
@@ -584,12 +584,12 @@ pub fn transient_pool(range: (usize, usize)) {
     TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
 }
 
-/// `VICTORYX_HEAP_CHECK=1` (diagnostics builds): the check of what went up
+/// `REVIVE_HEAP_CHECK=1` (diagnostics builds): the check of what went up
 /// against title memory, at each flip and at each list's submission.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORYX_HEAP_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("REVIVE_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -776,7 +776,7 @@ impl Feed {
         // Large announcement or pending batch cap reached: only flush earlier
         // small announcements when `flushing` is non-empty, the batch is full,
         // or the direct write actually overlaps a buffered span (avoiding
-        // needless `flush_pending` lock storms under `VICTORYX_FEED_COPY=unlocked`).
+        // needless `flush_pending` lock storms under `REVIVE_FEED_COPY=unlocked`).
         let len = len_usize as u64;
         if !self.flushing.is_empty()
             || (!self.pending.is_empty()
@@ -866,7 +866,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
         #[cfg(feature = "diagnostics")]
         if check_on() {
             tracing::debug!(
-                "the fed graphics heap's check (VICTORYX_HEAP_CHECK=1): title memory against what went up, at each flip and at \
+                "the fed graphics heap's check (REVIVE_HEAP_CHECK=1): title memory against what went up, at each flip and at \
                  each list's submission over the ranges its binds read"
             );
         }
@@ -2117,7 +2117,7 @@ pub(crate) fn line(frames: f64) {
         let copies: f64 = (0..EVENTS).map(|k| n(c[2 * k])).sum();
         let bytes: f64 = (0..EVENTS).map(|k| mb(c[2 * k + 1])).sum();
         tracing::info!(
-            "the fed graphics heap per frame (VICTORYX_CARD_TIMES): copies queued {copies:.0} ({bytes:.2} MB), at cache \
+            "the fed graphics heap per frame (REVIVE_CARD_TIMES): copies queued {copies:.0} ({bytes:.2} MB), at cache \
              write-backs {:.0} ({:.2} MB); the feed's lock held by announcements {:.0} us, waited for by announcements \
              {:.0} us in {:.1} waits (the longest {} us since the last line); sends that waited for copies still \
              taken with the lock let go {:.2}, {:.0} us",
@@ -2220,7 +2220,7 @@ fn lie_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "the fed graphics heap's copies by where they lie (VICTORYX_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
+        "the fed graphics heap's copies by where they lie (REVIVE_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
         c[0],
         c[1],
         c[2],
@@ -2997,7 +2997,7 @@ mod tests {
     }
 }
 
-/// Parses `VICTORYX_FEED_DIRECT`: auto-on when `gpu_upload_supported` is true
+/// Parses `REVIVE_FEED_DIRECT`: auto-on when `gpu_upload_supported` is true
 /// (Resizable BAR / Smart Access Memory), off when unsupported; explicit `0`/`1`
 /// overrides. Ported from MrEikka/jaxe (GPL-3.0-or-later).
 fn direct_switch(value: Option<&str>, gpu_upload_supported: bool) -> bool {
@@ -3008,15 +3008,15 @@ fn direct_switch(value: Option<&str>, gpu_upload_supported: bool) -> bool {
     }
 }
 
-/// Explicit `VICTORYX_FEED_DIRECT` value from the environment, read once.
+/// Explicit `REVIVE_FEED_DIRECT` value from the environment, read once.
 fn direct_env() -> Option<&'static str> {
     static RAW: OnceLock<Option<String>> = OnceLock::new();
-    RAW.get_or_init(|| std::env::var("VICTORYX_FEED_DIRECT").ok()).as_deref()
+    RAW.get_or_init(|| std::env::var("REVIVE_FEED_DIRECT").ok()).as_deref()
 }
 
 /// Whether the fed heap should be placed in a `GPU_UPLOAD` heap and mapped
 /// directly (`crate::shadow::Shadow::fed_copy`). Auto-enabled on devices that
-/// advertise `D3D12_HEAP_TYPE_GPU_UPLOAD`; `VICTORYX_FEED_DIRECT=0` disables.
+/// advertise `D3D12_HEAP_TYPE_GPU_UPLOAD`; `REVIVE_FEED_DIRECT=0` disables.
 /// Ported from MrEikka/jaxe (GPL-3.0-or-later).
 pub(crate) fn direct_wanted(gpu_upload_supported: bool) -> bool {
     let raw = direct_env();
@@ -3030,10 +3030,10 @@ pub(crate) fn direct_wanted(gpu_upload_supported: bool) -> bool {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         if explicitly_off {
-            tracing::info!("the fed graphics heap: VICTORYX_FEED_DIRECT=0; fed through staged copies");
+            tracing::info!("the fed graphics heap: REVIVE_FEED_DIRECT=0; fed through staged copies");
         } else if explicitly_on && !chosen {
             tracing::info!(
-                "the fed graphics heap: VICTORYX_FEED_DIRECT asked for, but the host has no D3D12 GPU upload heaps; fed through copies"
+                "the fed graphics heap: REVIVE_FEED_DIRECT asked for, but the host has no D3D12 GPU upload heaps; fed through copies"
             );
         }
     });
@@ -3177,7 +3177,7 @@ fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -
     drop(feed);
     tracing::info!(
         "the title's graphics heap {start:#x}+{:#x}: one buffer in a GPU upload heap, {} MB, written straight from title \
-         memory at the title's announcements (VICTORYX_FEED_DIRECT; 0 disables); nothing queued, nothing copied at submissions",
+         memory at the title's announcements (REVIVE_FEED_DIRECT; 0 disables); nothing queued, nothing copied at submissions",
         end - start,
         megabytes
     );

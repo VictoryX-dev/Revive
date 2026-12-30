@@ -3,9 +3,9 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
-//! The `VICTORYX_WAIT_SPIN_US` setting lets title-imported non-alertable single-object waits poll briefly
+//! The `REVIVE_WAIT_SPIN_US` setting lets title-imported non-alertable single-object waits poll briefly
 //! before blocking; it auto-enables at 50 µs on CPUs with 12+ logical threads (0 below), and `0` disables it.
-//! `VICTORYX_WAIT_POLL_MAX_US` caps the pause between those polls (16 µs unless set).
+//! `REVIVE_WAIT_POLL_MAX_US` caps the pause between those polls (16 µs unless set).
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -54,7 +54,7 @@ const AUTO_WAIT_SPIN_US: u32 = 50;
 const WAIT_POLL_INITIAL_US: u64 = 1;
 const WAIT_POLL_MAX_US: u64 = 16;
 /// The name of the setting that caps the backoff lower ([`wait_poll_max_us`]).
-const WAIT_POLL_MAX_VAR: &str = "VICTORYX_WAIT_POLL_MAX_US";
+const WAIT_POLL_MAX_VAR: &str = "REVIVE_WAIT_POLL_MAX_US";
 /// `PAUSE` iterations between `Instant::now()` timestamp reads during spin waits.
 const WAIT_SPIN_BATCH: u32 = 16;
 
@@ -86,7 +86,7 @@ fn wait_spin_us() -> u32 {
     *SPIN_US.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
         let default_us = default_wait_spin_us(logical);
-        let raw = std::env::var("VICTORYX_WAIT_SPIN_US").ok();
+        let raw = std::env::var("REVIVE_WAIT_SPIN_US").ok();
         let requested = raw
             .as_deref()
             .and_then(|value| value.trim().parse::<u32>().ok());
@@ -97,11 +97,11 @@ fn wait_spin_us() -> u32 {
                 tracing::warn!(
                     requested_us = requested,
                     max_us = MAX_WAIT_SPIN_US,
-                    "VICTORYX_WAIT_SPIN_US was clamped"
+                    "REVIVE_WAIT_SPIN_US was clamped"
                 );
             }
         } else if raw.as_deref().is_some_and(|v| !v.trim().is_empty()) {
-            tracing::warn!("invalid VICTORYX_WAIT_SPIN_US; wait polling remains disabled");
+            tracing::warn!("invalid REVIVE_WAIT_SPIN_US; wait polling remains disabled");
         }
 
         if spin_us != 0 {
@@ -109,14 +109,14 @@ fn wait_spin_us() -> u32 {
                 spin_us,
                 logical,
                 auto = raw.is_none(),
-                "title wait polling enabled (non-alertable single-object waits; VICTORYX_WAIT_SPIN_US=0 disables)"
+                "title wait polling enabled (non-alertable single-object waits; REVIVE_WAIT_SPIN_US=0 disables)"
             );
         }
         spin_us
     })
 }
 
-/// `VICTORYX_WAIT_POLL_MAX_US`: the longest pause between two polls in the
+/// `REVIVE_WAIT_POLL_MAX_US`: the longest pause between two polls in the
 /// spin window, 1 to [`WAIT_POLL_MAX_US`] µs; unset, the backoff as it is
 /// (1, 2, 4, 8, 16). `1` polls about every microsecond for the whole window,
 /// as jaxe does (its 48.5 to 52.3 fps on an RX 9070 XT was measured with that

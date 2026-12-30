@@ -667,7 +667,7 @@ fn baseline_dxil_path(hash: &str) -> Option<PathBuf> {
 }
 
 fn find_dxc() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("VICTORYX_DXC") {
+    if let Some(p) = std::env::var_os("REVIVE_DXC") {
         let pb = PathBuf::from(p);
         if pb.exists() {
             return Some(pb);
@@ -2166,7 +2166,7 @@ fn compile_replace_hlsl(hash: &str, heap_size: u32) -> Vec<u8> {
     let tmp_dir = std::env::temp_dir().join("vx_shader_p4_bench");
     let _ = std::fs::create_dir_all(&tmp_dir);
     let out_dxil = tmp_dir.join(format!("{hash}_{heap_size}.dxil"));
-    let def_arg = format!("-DVICTORYX_VIEW_HEAP_SIZE={heap_size}u");
+    let def_arg = format!("-DREVIVE_VIEW_HEAP_SIZE={heap_size}u");
     let out = std::process::Command::new(dxc)
         .args([
             "-nologo",
@@ -2298,7 +2298,7 @@ fn load_corpus_containers(path: &Path) -> Vec<Vec<u8>> {
 /// Phase 4 full corpus validation across all shaders in `VX_BENCH_CORPUS_BIN`.
 /// Configure target via env:
 ///   - `VX_BENCH_WAVE=64` (default: AMD RDNA 4 Wave64) or `32` (NVIDIA Wave32)
-///   - `VICTORYX_PROMOTE_BINDINGS=1` (default) or `0`
+///   - `REVIVE_PROMOTE_BINDINGS=1` (default) or `0`
 #[test]
 #[ignore]
 fn validate_p4_corpus_rpf() {
@@ -2449,7 +2449,7 @@ fn validate_p4_corpus_rpf() {
     });
 
     let elapsed = t0.elapsed().as_secs_f64();
-    let promote_env = std::env::var("VICTORYX_PROMOTE_BINDINGS").unwrap_or_else(|_| "1".into());
+    let promote_env = std::env::var("REVIVE_PROMOTE_BINDINGS").unwrap_or_else(|_| "1".into());
     println!(
         "=== CORPUS VALIDATION (wave={wave}, PROMOTE={promote_env}, dxc_opt={}, {:.2}s, {threads}T) ===",
         vx_shader::emit::dxc_opt_enabled(),
@@ -2501,7 +2501,7 @@ fn validate_p4_corpus_rpf() {
     assert_eq!(merged.overshoots, 0, "Root signature >64 DWORD overshoots detected!");
 }
 
-/// Phase 4 A/B benchmark of `VICTORYX_DXC_OPT` (`0` vs `1`) on RX 9070 XT:
+/// Phase 4 A/B benchmark of `REVIVE_DXC_OPT` (`0` vs `1`) on RX 9070 XT:
 /// measures translation/optimization latency, DXIL byte size, `dxil.dll` validation,
 /// real D3D12 PSO compilation time, and real GPU dispatch timing + bit-exact output parity.
 #[cfg(feature = "host")]
@@ -2551,7 +2551,7 @@ fn bench_p4_dxc_opt_ab_gpu() {
                 picked.push((idx, key));
             }
         }
-        println!("\n--- Real Corpus Top-16 Heavy Shaders: VICTORYX_DXC_OPT=0 vs =1 ---");
+        println!("\n--- Real Corpus Top-16 Heavy Shaders: REVIVE_DXC_OPT=0 vs =1 ---");
         let mut total_tr_ms = 0.0f64;
         let mut total_opt_ms = 0.0f64;
         let mut total_off_bytes = 0usize;

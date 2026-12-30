@@ -1,4 +1,4 @@
-//! VICTORYX_DESCRIPTOR_STRIPES selects the mapping once per heap. Mode 1 (the default when
+//! REVIVE_DESCRIPTOR_STRIPES selects the mapping once per heap. Mode 1 (the default when
 //! unset) and mode 2 hash the slot into at most 1024 and 16384 cache-line-sized locks respectively
 //! (64 KiB and 1 MiB per large heap). Mode 0 keeps the original 64 low-bit locks.
 

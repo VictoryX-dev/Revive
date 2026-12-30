@@ -1,4 +1,4 @@
-//! `VICTORYX_DEFER_LISTS=auto`: whether threads of ours translate the lists
+//! `REVIVE_DEFER_LISTS=auto`: whether threads of ours translate the lists
 //! written down, chosen by trying both while the title runs.
 //!
 //! Ported from `iceboerg00/larp-amd` (`crates/larp-gpu/src/list/thin/adapt.rs`,

@@ -330,7 +330,7 @@ def _parse_about_txt(text: str) -> dict[str, object]:
             )
             continue
 
-        if "=" in line and line.split("=", 1)[0].strip().upper().startswith("VICTORYX_"):
+        if "=" in line and line.split("=", 1)[0].strip().upper().startswith("REVIVE_"):
             k, v = line.split("=", 1)
             k_up = k.strip().upper()
             v_str = v.strip()
@@ -738,7 +738,7 @@ def _scan_log_metadata_and_events(
 
         # Cross-fork path & unknown settings.ini key warnings (require filesystem path context)
         if any(tok in low for tok in ("victoryx_", "dlss", "xess", "fsr", "shader replacements", "dstorage", "settings")):
-            env_m = re.search(r"\b(VICTORYX_[A-Z0-9_]+)\s*=", line)
+            env_m = re.search(r"\b(REVIVE_[A-Z0-9_]+)\s*=", line)
             source = env_m.group(1) if env_m else "runtime log"
             _record_cross_fork(
                 state["cross_fork_hits"],  # type: ignore[arg-type]
@@ -1284,7 +1284,7 @@ def _opt_float(row: dict[str, str], *keys: str) -> float | None:
 
 
 def summarize_gate_csv(path: Path) -> dict[str, float | int | None]:
-    """Summarize a `frame_report.py` CSV, a `tester_ingest.py` / `spots.py` CSV, or a raw `VICTORYX_BENCH_CSV`."""
+    """Summarize a `frame_report.py` CSV, a `tester_ingest.py` / `spots.py` CSV, or a raw `REVIVE_BENCH_CSV`."""
     with path.open(encoding="utf-8-sig", newline="") as src:
         rows = list(csv.DictReader(src))
     if not rows:
@@ -1513,7 +1513,7 @@ def _parse_card_time_blocks(path: Path) -> list[tuple[float, dict[str, float]]]:
 
 
 def parse_card_times_tsv(path: Path, gameplay_only: bool = True) -> dict[str, float]:
-    """Parse `VICTORYX_CARD_TIMES_FILE` (`card-times.tsv`) into frame-weighted ms per zone/shader.
+    """Parse `REVIVE_CARD_TIMES_FILE` (`card-times.tsv`) into frame-weighted ms per zone/shader.
 
     When `gameplay_only` is True, menu/loading report blocks whose active GPU work is
     below the gameplay threshold are filtered out (falling back to all blocks only on

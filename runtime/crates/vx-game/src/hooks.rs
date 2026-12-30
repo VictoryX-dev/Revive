@@ -338,7 +338,7 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
-/// The title's pick of its upscaler (`VICTORYX_UPSCALER`, `vx_gpu::dlss`).
+/// The title's pick of its upscaler (`REVIVE_UPSCALER`, `vx_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
     /// `frame_upscaler_pick_mode() -> u32`: 7 (FidelityFX) when the device
@@ -1181,7 +1181,7 @@ impl AudioMixUnlock {
 }
 
 /// The title's parallel render-phase job ring (`apps/victory` `hooks.rs`
-/// `phase_queue_room`, `VICTORYX_PHASE_QUEUE_WAIT`, `VICTORYX_LIGHTING_FIRST`).
+/// `phase_queue_room`, `REVIVE_PHASE_QUEUE_WAIT`, `REVIVE_LIGHTING_FIRST`).
 /// Ported from `Edynu/larp-amd-rdna` (`03205382`, `790d789b`, `a16e4b3b`).
 #[derive(Debug, Clone, Copy)]
 pub struct PhaseJobs {
@@ -1214,7 +1214,7 @@ pub struct QueueFullCheck {
 }
 
 /// Command-buffer chunk token counter for parallel recording contexts
-/// (`VICTORYX_LIGHTING_FIRST` spare-token guard).
+/// (`REVIVE_LIGHTING_FIRST` spare-token guard).
 #[derive(Debug, Clone, Copy)]
 pub struct CommandChunks {
     /// Offset in the image of the spare command-buffer chunk token count (`i32`).
@@ -1306,7 +1306,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
-    /// The title's large-object `CLZERO` clearing routine (`VICTORYX_NATIVE_CLEARING`;
+    /// The title's large-object `CLZERO` clearing routine (`REVIVE_NATIVE_CLEARING`;
     /// ported from `iamsandakelum/ravana` `cf162094`, GPL-3.0-or-later).
     pub zeroing: Option<Zeroing>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the

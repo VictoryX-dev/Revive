@@ -457,10 +457,10 @@ class AnalyzeTests(unittest.TestCase):
         summary = support.make_summary(
             ReVIve=r"C:\Users\Alice\builds\revive-runtime.exe",
             env={
-                "VICTORYX_DATA_DIR": r"D:\vx-measure\data",
-                "VICTORYX_CONTACT": "alice@example.com",
-                "VICTORYX_SHARE": r"\\fileserver\share\data",
-                "VICTORYX_UPSCALER": "dlss",
+                "REVIVE_DATA_DIR": r"D:\vx-measure\data",
+                "REVIVE_CONTACT": "alice@example.com",
+                "REVIVE_SHARE": r"\\fileserver\share\data",
+                "REVIVE_UPSCALER": "dlss",
             },
             extra_args=r"--note 192.168.1.50 TESTHOST C:\Users\Alice\secret",
         )
@@ -475,10 +475,10 @@ class AnalyzeTests(unittest.TestCase):
         self.assertNotIn("vx-measure\\\\data", text)
         self.assertNotIn("C:\\\\", text)  # no absolute drive paths, even JSON-escaped
         self.assertNotIn("\\\\\\\\", text)  # no UNC paths
-        self.assertEqual(report["env"]["VICTORYX_DATA_DIR"], "<PATH>")
-        self.assertEqual(report["env"]["VICTORYX_CONTACT"], "<EMAIL>")
-        self.assertEqual(report["env"]["VICTORYX_SHARE"], "<UNC>")
-        self.assertEqual(report["env"]["VICTORYX_UPSCALER"], "dlss")
+        self.assertEqual(report["env"]["REVIVE_DATA_DIR"], "<PATH>")
+        self.assertEqual(report["env"]["REVIVE_CONTACT"], "<EMAIL>")
+        self.assertEqual(report["env"]["REVIVE_SHARE"], "<UNC>")
+        self.assertEqual(report["env"]["REVIVE_UPSCALER"], "dlss")
         self.assertEqual(report["identity"]["vx_name"], "revive-runtime.exe")
         self.assertIn("<IP>", report["extra_args"])
         self.assertIn("<HOST>", report["extra_args"])
@@ -502,7 +502,7 @@ class AnalyzeTests(unittest.TestCase):
             "/opt/ReVIve/bin/ReVIve": "<PATH>",
             "file:///home/alice/run.log": "<PATH>",
             "--cache /home/alice/cache --x": "--cache <USER> --x",
-            "VICTORYX_DATA_DIR=/srv/ReVIve/data": "VICTORYX_DATA_DIR=<PATH>",
+            "REVIVE_DATA_DIR=/srv/ReVIve/data": "REVIVE_DATA_DIR=<PATH>",
             "/home/alice/a -b/c --flag": "<USER> --flag",
             "--out=/home/alice/x --log /tmp/y": "--out=<USER> --log <PATH>",
         }
@@ -532,10 +532,10 @@ class AnalyzeTests(unittest.TestCase):
     def test_no_suffix_of_a_path_survives_punctuation_or_spaces(self):
         summary = support.make_summary(
             env={
-                "VICTORYX_DATA_DIR": r"D:\private\project,secret\capture.csv",
-                "VICTORYX_CACHE_DIR": r"C:\Users\alice\Work;confidential\capture.csv",
-                "VICTORYX_SHADER_REPLACE": "/home/alice/My Documents/ReVIve/cache",
-                "VICTORYX_DLSS_PATH": r"E:\tools (x86)\dlss [old]\nvngx",
+                "REVIVE_DATA_DIR": r"D:\private\project,secret\capture.csv",
+                "REVIVE_CACHE_DIR": r"C:\Users\alice\Work;confidential\capture.csv",
+                "REVIVE_SHADER_REPLACE": "/home/alice/My Documents/ReVIve/cache",
+                "REVIVE_DLSS_PATH": r"E:\tools (x86)\dlss [old]\nvngx",
             },
             extra_args=r"--out D:\private\project,secret\capture.csv --log /home/alice/My Documents/run.log",
         )
@@ -544,10 +544,10 @@ class AnalyzeTests(unittest.TestCase):
         for leak in ("alice", "private", "secret", "confidential", "capture.csv", "Documents", "cache", "tools (x86)",
                      "dlss [old]", "run.log"):
             self.assertNotIn(leak, text)
-        self.assertEqual(report["env"]["VICTORYX_DATA_DIR"], "<PATH>")
-        self.assertEqual(report["env"]["VICTORYX_CACHE_DIR"], "<USER>")
-        self.assertEqual(report["env"]["VICTORYX_SHADER_REPLACE"], "<USER>")
-        self.assertEqual(report["env"]["VICTORYX_DLSS_PATH"], "<PATH>")
+        self.assertEqual(report["env"]["REVIVE_DATA_DIR"], "<PATH>")
+        self.assertEqual(report["env"]["REVIVE_CACHE_DIR"], "<USER>")
+        self.assertEqual(report["env"]["REVIVE_SHADER_REPLACE"], "<USER>")
+        self.assertEqual(report["env"]["REVIVE_DLSS_PATH"], "<PATH>")
 
     def test_relative_paths_urls_and_ratios_are_kept(self):
         for text in ("tools/measure/out", "https://github.com/gamingwithhomie/VictoryX/issues/663",
@@ -558,10 +558,10 @@ class AnalyzeTests(unittest.TestCase):
         summary = support.make_summary(
             ReVIve="/home/alice/ReVIve/target/release/ReVIve",
             env={
-                "VICTORYX_DATA_DIR": "/home/alice/.local/share/ReVIve",
-                "VICTORYX_CACHE_DIR": "/Users/alice/Library/Caches/ReVIve",
-                "VICTORYX_SHADER_REPLACE": "/mnt/c/Users/alice/ReVIve/shader-replace",
-                "VICTORYX_UPSCALER": "dlss",
+                "REVIVE_DATA_DIR": "/home/alice/.local/share/ReVIve",
+                "REVIVE_CACHE_DIR": "/Users/alice/Library/Caches/ReVIve",
+                "REVIVE_SHADER_REPLACE": "/mnt/c/Users/alice/ReVIve/shader-replace",
+                "REVIVE_UPSCALER": "dlss",
             },
             extra_args="--save /home/alice/saves/slot1 --see https://github.com/gamingwithhomie/VictoryX",
         )
@@ -569,13 +569,13 @@ class AnalyzeTests(unittest.TestCase):
         text = paths["report"].read_text(encoding="utf-8") + "\n" + (md or "")
         for leak in ("alice", "/home/", "/Users/", "/mnt/c"):
             self.assertNotIn(leak, text)
-        self.assertEqual(report["env"]["VICTORYX_UPSCALER"], "dlss")
+        self.assertEqual(report["env"]["REVIVE_UPSCALER"], "dlss")
         self.assertIn("https://github.com/gamingwithhomie/VictoryX", text)
 
     def test_forward_slash_paths_are_redacted(self):
         summary = support.make_summary(
             ReVIve="C:/Users/bob/builds/revive-runtime.exe",
-            env={"VICTORYX_DATA_DIR": "C:/Users/bob/data", "VICTORYX_GAME_DIR": "D:/game"},
+            env={"REVIVE_DATA_DIR": "C:/Users/bob/data", "REVIVE_GAME_DIR": "D:/game"},
             extra_args="--cache C:/Users/bob/cache",
         )
         code, report, md, paths = self.run_case(summary=summary)
@@ -583,8 +583,8 @@ class AnalyzeTests(unittest.TestCase):
         text = paths["report"].read_text(encoding="utf-8") + "\n" + (md or "")
         for leak in ("bob", "C:/Users", "D:/game", "C:/Users/bob/cache"):
             self.assertNotIn(leak, text)
-        self.assertEqual(report["env"]["VICTORYX_DATA_DIR"], "<USER>")
-        self.assertEqual(report["env"]["VICTORYX_GAME_DIR"], "<PATH>")
+        self.assertEqual(report["env"]["REVIVE_DATA_DIR"], "<USER>")
+        self.assertEqual(report["env"]["REVIVE_GAME_DIR"], "<PATH>")
 
     def test_runtime_identity_prefers_valid_revive_then_victory_path(self):
         primary, legacy = self.dir / "new.exe", self.dir / "legacy.exe"

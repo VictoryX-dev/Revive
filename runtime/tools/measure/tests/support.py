@@ -167,7 +167,7 @@ def make_summary(tag: str = "run", **overrides) -> dict:
         "tag": tag,
         "victory": r"C:\Users\Alice\builds\revive-runtime.exe",
         "console": "series-s",
-        "env": {"VICTORYX_DATA_DIR": r"D:\vx-measure\data", "VICTORYX_UPSCALER": "dlss"},
+        "env": {"REVIVE_DATA_DIR": r"D:\vx-measure\data", "REVIVE_UPSCALER": "dlss"},
         "extra_args": "",
         "measure_sec": 300,
         "presentmon_version": None,

@@ -29,7 +29,7 @@ mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
 /// The title's task-queue function calls ours first, for the benchmark
-/// harness (`VICTORYX_BENCH`); applied only with it.
+/// harness (`REVIVE_BENCH`); applied only with it.
 pub mod queue_hook;
 mod after;
 pub mod callhook;

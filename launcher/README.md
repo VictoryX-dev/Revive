@@ -34,8 +34,8 @@ Built with Rust 2024 edition, `eframe`/`egui` 0.37 (glow renderer), `windows` 0.
 | `launcher.toml` | Saved launcher preferences (auto-saved on change; missing paths are auto-discovered). |
 | `state.json` | Launch count and cached runtime `--version` checks. |
 | `logs\run-*.log` | Per-run command line, environment, live output, and exit code. |
-| `game\data\` | `VICTORYX_DATA_DIR`: saves, storage, `settings.ini`, and `menu_style.ini`. |
-| `game\cache\` | `VICTORYX_CACHE_DIR`: compiled shaders and packed LZ4 pipeline blobs. |
+| `game\data\` | `REVIVE_DATA_DIR`: saves, storage, `settings.ini`, and `menu_style.ini`. |
+| `game\cache\` | `REVIVE_CACHE_DIR`: compiled shaders and packed LZ4 pipeline blobs. |
 
 ## Pages
 
@@ -50,7 +50,7 @@ Around every page: the sidebar (the six pages with their number keys 1-6, a noti
 
 ## Self-updates (`src/update.rs`)
 
-On startup, the launcher queries the GitHub Releases API for `VictoryX-dev/Revive` over Windows WinHTTP (honouring system proxy and certificates). It finds the newest published release containing a non-diagnostic **`ReVIve-AMD-…-<commit>.msi`** asset (or, from releases before the rename, **`VictoryX-AMD-…-<commit>.msi`**; ReVIve's is preferred when a release has both) and compares `<commit>` against its embedded `VICTORYX_COMMIT`:
+On startup, the launcher queries the GitHub Releases API for `VictoryX-dev/Revive` over Windows WinHTTP (honouring system proxy and certificates). It finds the newest published release containing a non-diagnostic **`ReVIve-AMD-…-<commit>.msi`** asset (or, from releases before the rename, **`VictoryX-AMD-…-<commit>.msi`**; ReVIve's is preferred when a release has both) and compares `<commit>` against its embedded `REVIVE_COMMIT`:
 
 1. When a newer build exists, **UPDATE TO …** appears at the bottom of the sidebar.
 2. Clicking it downloads the `.msi` into `%TEMP%\ReVIve-update\`, verifies the downloaded size, spawns a hidden detached helper (`Wait-Process` → `msiexec.exe /i "<msi>" /qb INSTALLFOLDER="<launcher_dir>"` → relaunch `revive.exe`, or `victoryx.exe` after an older Setup), and closes the launcher cleanly.
@@ -59,17 +59,17 @@ On startup, the launcher queries the GitHub Releases API for `VictoryX-dev/Reviv
 
 ## What a run gets (`src/profile.rs`)
 
-Every inherited `VICTORYX_*` environment variable is cleared before applying the `SWITCHES` table (unit-tested to verify every switch name exists in `runtime/`), active Fix Problems toggles, and user extra variables (which take precedence):
+Every inherited `REVIVE_*` environment variable is cleared before applying the `SWITCHES` table (unit-tested to verify every switch name exists in `runtime/`), active Fix Problems toggles, and user extra variables (which take precedence):
 
 | Variable | Default / behaviour |
 | :--- | :--- |
-| `VICTORYX_CACHE_DIR`, `VICTORYX_DATA_DIR` | `%LOCALAPPDATA%\VictoryX\game\{cache,data}` (or custom folder) |
-| `VICTORYX_FRAME_RATE` | `60` by default (`30`, `40`, `120`, `240`, or unset to leave to F10) |
-| `VICTORYX_FSR_PATH` / `VICTORYX_DLSS_PATH` | `fidelityfx\` / `dlss\` beside `revive-runtime.exe` when present |
-| `VICTORYX_DS_TRIGGERS` | `1` by default (`0` or left to F10) |
-| `VICTORYX_PROMPTS` | `auto` (`xbox`, `playstation`, `keys`, or left to F10) |
-| `VICTORYX_TRAINER` | `1` by default |
-| `VICTORYX_PERF_OVERLAY`, `VICTORYX_DISPLAY_MODE`, `VICTORYX_LOG` | Applied when chosen |
+| `REVIVE_CACHE_DIR`, `REVIVE_DATA_DIR` | `%LOCALAPPDATA%\VictoryX\game\{cache,data}` (or custom folder) |
+| `REVIVE_FRAME_RATE` | `60` by default (`30`, `40`, `120`, `240`, or unset to leave to F10) |
+| `REVIVE_FSR_PATH` / `REVIVE_DLSS_PATH` | `fidelityfx\` / `dlss\` beside `revive-runtime.exe` when present |
+| `REVIVE_DS_TRIGGERS` | `1` by default (`0` or left to F10) |
+| `REVIVE_PROMPTS` | `auto` (`xbox`, `playstation`, `keys`, or left to F10) |
+| `REVIVE_TRAINER` | `1` by default |
+| `REVIVE_PERF_OVERLAY`, `REVIVE_DISPLAY_MODE`, `REVIVE_LOG` | Applied when chosen |
 
 Command line (run with working directory set to `revive-runtime.exe`'s folder):
 
@@ -77,7 +77,7 @@ Command line (run with working directory set to `revive-runtime.exe`'s folder):
 revive-runtime.exe run <game exe> --execute [--console series-x|series-s] [--stream-budget MB] -- [-skipToIIS]
 ```
 
-`VICTORYX_SKIP_INTRO` and `VICTORYX_NO_MODS` are intentionally never set by the launcher.
+`REVIVE_SKIP_INTRO` and `REVIVE_NO_MODS` are intentionally never set by the launcher.
 
 ## Visual design (`src/theme.rs`)
 

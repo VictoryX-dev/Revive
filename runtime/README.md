@@ -19,7 +19,7 @@ the compiled replacement shaders, FidelityFX, the D3D12 Agility SDK).
 - `locales/` – the in-game menu's languages.
 - `docs/` – environment variables, controls, the benchmark harness.
 
-The environment variables keep their `VICTORYX_*` names and the data and cache folder
+The environment variables keep their `REVIVE_*` names and the data and cache folder
 stays `%LOCALAPPDATA%\VictoryX`, so existing setups keep working.
 
 Licence: GPL-3.0-or-later (`LICENSE`). Credits and the origin of this code: `../NOTICE`

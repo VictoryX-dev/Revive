@@ -1,4 +1,4 @@
-//! Per-frame present times for the benchmark harness (`VICTORYX_BENCH`,
+//! Per-frame present times for the benchmark harness (`REVIVE_BENCH`,
 //! `vx_hle::bench`): average FPS, 1 % / 0.1 % lows and frame-time
 //! percentiles per measured spot.
 //!

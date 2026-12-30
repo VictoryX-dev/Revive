@@ -11,7 +11,7 @@
 //!   that is there gives its own bounds, as before.
 //!
 //! The reference has three more here. `child` is in this runtime already
-//! (`VICTORYX_CHILD_GUARD`); `page` and `settings` are not ported.
+//! (`REVIVE_CHILD_GUARD`); `page` and `settings` are not ported.
 //!
 //! Ported from Xiaohu 4.1.0 3e0a7d7
 //! (`apps/xiaohu/src/title_ends/missing_parts.rs`, GPL-3.0-or-later). The

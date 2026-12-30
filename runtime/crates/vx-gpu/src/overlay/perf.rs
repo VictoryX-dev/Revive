@@ -1,7 +1,7 @@
 //! The performance HUD's key and the counts it is made from: F9 shows and hides the HUD
 //! (`super::hud`), Shift+F9 goes to its next preset; the presents made, the frame line's
 //! per-second figures ([`second`], [`submit_ms`]) and frame generation's state. Shown from the
-//! start with `VICTORYX_PERF_OVERLAY` (`1`, `mini` for the compact preset, or a preset's name).
+//! start with `REVIVE_PERF_OVERLAY` (`1`, `mini` for the compact preset, or a preset's name).
 //! The settings menu, in the middle, shows beside it.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown,

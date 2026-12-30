@@ -1,5 +1,5 @@
 //! More room in the title's 48-byte draw-record pool, and a soft end when
-//! even that is spent (`VICTORYX_RECORD_POOL`).
+//! even that is spent (`REVIVE_RECORD_POOL`).
 //!
 //! The title keeps a 48-byte record for each set of resources a draw names
 //! (`gpupool_record48_rebuild_q`), from a pool of 20,000 made once at boot.
@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use vx_game::hooks::RecordRoom;
 
-/// The records asked for when `VICTORYX_RECORD_POOL` is unset: twice the
+/// The records asked for when `REVIVE_RECORD_POOL` is unset: twice the
 /// title's, the most ([`RecordRoom::most`]).
 const RECORDS: usize = 40_000;
 
@@ -113,7 +113,7 @@ fn taken_stub(spent: usize, none: usize) -> Vec<u8> {
     stub
 }
 
-/// `VICTORYX_RECORD_POOL`: the records to make room for (more than
+/// `REVIVE_RECORD_POOL`: the records to make room for (more than
 /// [`RECORDS`] is taken as it), or `None` (`0`) to leave the title's pool as
 /// it is.
 fn asked(value: Option<&str>) -> Option<usize> {
@@ -124,7 +124,7 @@ fn asked(value: Option<&str>) -> Option<usize> {
         Ok(0) => None,
         Ok(records) => Some(records.min(RECORDS)),
         Err(_) => {
-            tracing::warn!("record pool: VICTORYX_RECORD_POOL={text} is not a number; {RECORDS} records");
+            tracing::warn!("record pool: REVIVE_RECORD_POOL={text} is not a number; {RECORDS} records");
             Some(RECORDS)
         }
     }
@@ -215,8 +215,8 @@ fn watch(global: usize) {
 /// Raises the record pool of the image at `base` and catches its end, if it
 /// is a build there is a table for. Call before the title runs.
 pub fn install(hash: &str, base: usize) {
-    let Some(records) = asked(std::env::var("VICTORYX_RECORD_POOL").ok().as_deref()) else {
-        tracing::info!("record pool: the title's (VICTORYX_RECORD_POOL=0)");
+    let Some(records) = asked(std::env::var("REVIVE_RECORD_POOL").ok().as_deref()) else {
+        tracing::info!("record pool: the title's (REVIVE_RECORD_POOL=0)");
         return;
     };
     let Some(room) = vx_game::hooks::hooks(hash).and_then(|h| h.record_room) else {

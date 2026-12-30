@@ -80,7 +80,7 @@ never an in-game run.
   the effective GPU memory (dedicated carveout + shared/2, at least the
   budget) is under `SHARE_UNDER` (10 GiB). A 32 GB Strix Halo therefore does
   not share (TEQUILA reports blue edge halos on RDNA 3.5 when it does).
-  `VICTORYX_ALIAS_SHARE=1/0` still overrides. This replaces ReVIve's current
+  `REVIVE_ALIAS_SHARE=1/0` still overrides. This replaces ReVIve's current
   "UMA ⇒ share" rule in `cardmem::share_decision`.
 
 ## Design
@@ -92,10 +92,10 @@ never an in-game run.
   `Host::adapter_shared_memory()` (DXGI `SharedSystemMemory`) and
   `effective_gpu_memory()` = dedicated + shared/2 on UMA, dedicated otherwise.
 - `uma_opt()` — `is_uma()` && the machine is in the UMA scope (see "UMA
-  scope and merge bar") && not `VICTORYX_UMA=0`. The single new env var; documented
+  scope and merge bar") && not `REVIVE_UMA=0`. The single new env var; documented
   in RUNTIME_SWITCHES.md as a triage switch to be removed once APU testers
   have soaked it. Every UMA path below checks `uma_opt()`.
-- `VICTORYX_UMA=0` restores exactly today's ReVIve behaviour on a UMA machine,
+- `REVIVE_UMA=0` restores exactly today's ReVIve behaviour on a UMA machine,
   including the old "UMA ⇒ share" alias rule, so testers can A/B. There is no
   force-on value (builder's call: forcing UMA paths on a discrete card would
   be a non-UMA behaviour change; logic is covered by unit tests that take
@@ -118,7 +118,7 @@ never an in-game run.
 - `pieces` UPLOAD and `texevents` ARENA 16 MiB, `ownedslab` 4/16 MiB on UMA.
 - Upload burst spares capped at 1 on UMA; scratch `SPARE_MOST` 64 MiB on UMA.
 - `hostmem::place_of`: CUSTOM WB L0 counts as card memory on UMA.
-- Kept-mips default 512 MiB on UMA when `VICTORYX_KEPT_MIPS_MB` is unset.
+- Kept-mips default 512 MiB on UMA when `REVIVE_KEPT_MIPS_MB` is unset.
 
 ### Launcher (PR 2)
 
@@ -169,7 +169,7 @@ never an in-game run.
    TEQUILA's `benchmark_finals_refresh_scoped_vs_retain` + equivalence tests.
 6. Exact finiteness folds (`legacy_mul`, `fcmp oeq x, 0`) — bit-exact
    branches only. Benchmark: `translate --jobs 8` wall time + summed
-   `VICTORYX_EMIT_DUMP` DXIL bytes, wave32 and wave64, plus
+   `REVIVE_EMIT_DUMP` DXIL bytes, wave32 and wave64, plus
    `benchmark_bitcode_opt_and_write`.
 7. `coalesce_raw_loads` (dwordx4) + `retype_float_phis`. Same benchmark,
    plus count of raw buffer loads in the dump.
@@ -198,12 +198,12 @@ UMA slab sizes + `CardTiles` (needs a `heaps.rs` refactor: per-heap size).
 ## UMA scope and merge bar (user decisions)
 
 1. **Scope: Windows AMD APUs only.** `uma_opt()` = `is_uma()` && `is_amd()`
-   && `!on_wine()` && not `VICTORYX_UMA=0`. Intel iGPUs and Proton/Steam Deck
+   && `!on_wine()` && not `REVIVE_UMA=0`. Intel iGPUs and Proton/Steam Deck
    keep today's behaviour (including today's alias-share rule). The launcher
    applies the same filter.
 2. **Merge bar: land on tests + script benchmarks.** Each UMA PR carries unit
    tests and micro-benchmark numbers, and its body states plainly that it is
-   untested on real APU hardware and that `VICTORYX_UMA=0` switches it off.
+   untested on real APU hardware and that `REVIVE_UMA=0` switches it off.
 
 ## Left to the builder
 

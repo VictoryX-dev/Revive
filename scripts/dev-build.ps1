@@ -34,8 +34,8 @@ param(
     [string]$Out,
     # AMD's FidelityFX DLLs and the unpacked Agility SDK; only needed while the
     # folder does not have them yet.
-    [string]$FidelityFxDir = $env:VICTORYX_FIDELITYFX_DIR,
-    [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
+    [string]$FidelityFxDir = $env:REVIVE_FIDELITYFX_DIR,
+    [string]$AgilitySdkDir = $env:REVIVE_AGILITY_SDK,
     # The compiled replacement shaders to copy: by default the build's own
     # (runtime\target\shader-replace, written by apps\victory\build.rs); a
     # release package's shader-replace folder takes their place when given.
@@ -60,8 +60,8 @@ $dirty = [bool](git status --porcelain --untracked-files=normal -- runtime launc
 $label = "$hash$(if ($dirty) { '-dirty' })$(if ($Diag) { '-diag' })"
 # The overlay's build line: only apps\victory reads these (runinfo is told at
 # start), so a new label relinks the executable and recompiles nothing else.
-$env:VICTORYX_VERSION = 'dev'
-$env:VICTORYX_COMMIT = $label
+$env:REVIVE_VERSION = 'dev'
+$env:REVIVE_COMMIT = $label
 
 function Fail([string]$why) {
     $exe = Join-Path $Out 'revive-runtime.exe'

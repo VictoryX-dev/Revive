@@ -86,7 +86,7 @@ At runtime, `vx-core/src/policy.rs` refuses to write game-derived data inside th
 
 ## 4. Runtime switches
 
-1. Runtime variables are named `VICTORYX_*` and documented in [runtime/docs/environment-variables.md](../runtime/docs/environment-variables.md). [RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md) summarizes launcher-managed and commonly used switches.
+1. Runtime variables are named `REVIVE_*` and documented in [runtime/docs/environment-variables.md](../runtime/docs/environment-variables.md). [RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md) summarizes launcher-managed and commonly used switches.
 2. New experimental behaviour defaults to **off**.
 3. Any variable set by the launcher gets a row in `SWITCHES` (`launcher/src/profile.rs`); a launcher unit test fails if the variable name does not appear in `runtime/`.
 4. Keep names title-neutral.

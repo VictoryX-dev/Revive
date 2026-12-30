@@ -43,7 +43,7 @@ fn patch_pair<E: std::fmt::Display>(
 /// The original hash and extent describe the mapped image at `base`.
 /// The builder hooks are final and no title thread has started.
 pub(crate) unsafe fn install(hash: &str, base: usize, size: usize) -> anyhow::Result<()> {
-    if !vx_gpu::ray_scene_unused() || !vx_core::switch::on_unless_off("VICTORYX_RAY_SCENE_REST") {
+    if !vx_gpu::ray_scene_unused() || !vx_core::switch::on_unless_off("REVIVE_RAY_SCENE_REST") {
         return Ok(());
     }
     // SAFETY: all sites are readable in the identified retail image.

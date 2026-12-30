@@ -394,7 +394,7 @@ pub(super) mod gpu {
 
     /// `Lower::shifted`'s guard: a raw read through a view picked from a table, at an offset
     /// from the program's data (`v1`), is guarded by a compare and a select, and bound by
-    /// 2 GiB; with `VICTORYX_EXACT_OPT` `share_view_shift_bounds` turns the two into
+    /// 2 GiB; with `REVIVE_EXACT_OPT` `share_view_shift_bounds` turns the two into
     /// `UMin(off, bound - shift) + shift`: no compare, no select, a `sub` of the bound. The
     /// rest of the program is the same (the same `dx.op` calls but the integer ones), and
     /// without the exact range rewrites (`TEST_NO_EXACT_RANGES`) the translations are the same.
@@ -1301,7 +1301,7 @@ pub(super) mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
-    /// `f` (translations) with `VICTORYX_EXACT_OPT` off: the fallback tests above load the same
+    /// `f` (translations) with `REVIVE_EXACT_OPT` off: the fallback tests above load the same
     /// table entry again in the skipped region, which the exact rewrite of such joins
     /// (`Lower::one_entry_index`) makes uniform. Off, they show the fallback itself, as before it.
     fn baseline<T>(f: impl FnOnce() -> T) -> T {
@@ -1327,7 +1327,7 @@ pub(super) mod gpu {
         (handles, super::super::WIDENED.get())
     }
 
-    /// With `VICTORYX_EXACT_OPT` on, each join the fallback tests above leave per lane (a
+    /// With `REVIVE_EXACT_OPT` on, each join the fallback tests above leave per lane (a
     /// region that loads the same table entry again: in a group of several waves, around a
     /// group barrier, a wave64 program split into wave32 halves, a mesh program, a retry that
     /// failed) gives a uniform handle and asks nothing of the retry: every lane's index is
@@ -1453,17 +1453,17 @@ pub(super) mod gpu {
     }
 
     /// A device as [`device`] makes it, with the debug layer and GPU-based validation on when
-    /// `VICTORYX_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
+    /// `REVIVE_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
     /// info queue (no debug layer on it), rather than a device without them.
     fn checked_device(warp: bool) -> Result<Host, String> {
-        let gbv = std::env::var_os("VICTORYX_TEST_GBV").is_some();
+        let gbv = std::env::var_os("REVIVE_TEST_GBV").is_some();
         if gbv {
             // SAFETY: a plain D3D12 call with a valid out pointer, before any device is made.
             unsafe {
                 let mut debug: Option<ID3D12Debug1> = None;
                 D3D12GetDebugInterface(&mut debug)
-                    .map_err(|e| format!("VICTORYX_TEST_GBV: no debug interface: {}", e.message()))?;
-                let d = debug.ok_or("VICTORYX_TEST_GBV: no ID3D12Debug1 for GPU-based validation")?;
+                    .map_err(|e| format!("REVIVE_TEST_GBV: no debug interface: {}", e.message()))?;
+                let d = debug.ok_or("REVIVE_TEST_GBV: no ID3D12Debug1 for GPU-based validation")?;
                 d.EnableDebugLayer();
                 d.SetEnableGPUBasedValidation(true);
             }
@@ -1472,7 +1472,7 @@ pub(super) mod gpu {
         if gbv {
             host.device
                 .cast::<ID3D12InfoQueue>()
-                .map_err(|e| format!("VICTORYX_TEST_GBV: the device has no info queue: {}", e.message()))?;
+                .map_err(|e| format!("REVIVE_TEST_GBV: the device has no info queue: {}", e.message()))?;
         }
         Ok(host)
     }
@@ -1677,12 +1677,12 @@ pub(super) mod gpu {
     /// every lane stores 1 at byte `4 * (lane + 1)` through `s[8:11]`. On the console the
     /// region's scalar load runs once for the wave, so every lane stores through the second
     /// view. Per backend (hardware, WARP): the view each lane stored through. With
-    /// `VICTORYX_TEST_GBV` (the debug layer and GPU-based validation) the hardware backend must run
+    /// `REVIVE_TEST_GBV` (the debug layer and GPU-based validation) the hardware backend must run
     /// and the debug layer must report no corruption, error or warning; WARP may refuse the
     /// console's wave size.
     #[test]
     fn lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded() {
-        let gbv = std::env::var_os("VICTORYX_TEST_GBV").is_some();
+        let gbv = std::env::var_os("REVIVE_TEST_GBV").is_some();
         const VCC_LO: u32 = 106;
         const EXEC_LO: u32 = 126;
         let body = [
@@ -1734,7 +1734,7 @@ pub(super) mod gpu {
             let got = run_two_views(&host, &shader);
             let messages = match debug_messages(&host) {
                 Ok(messages) => messages,
-                Err(e) if gbv => panic!("{backend}: VICTORYX_TEST_GBV: {e}"),
+                Err(e) if gbv => panic!("{backend}: REVIVE_TEST_GBV: {e}"),
                 Err(_) => Vec::new(),
             };
             for (severity, m) in messages {
@@ -1763,7 +1763,7 @@ pub(super) mod gpu {
             }
         }
         if gbv {
-            assert!(ran.contains(&"hardware"), "VICTORYX_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
+            assert!(ran.contains(&"hardware"), "REVIVE_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
@@ -1771,7 +1771,7 @@ pub(super) mod gpu {
     /// On WARP only (a made-up program on the card is what the differential test avoids):
     /// lanes 0..7 load the table's first entry again in a region the others skip, the skip
     /// left per lane as on an AMD host ([`lower::with_split_joins`]), then every lane stores 1
-    /// at byte `4 * (lane + 1)` through `s[8:11]`. The translation with `VICTORYX_EXACT_OPT`
+    /// at byte `4 * (lane + 1)` through `s[8:11]`. The translation with `REVIVE_EXACT_OPT`
     /// (a uniform handle, `Lower::one_entry_index`) writes the same 128 dwords as the one
     /// without it (each lane's own index, non-uniform): every lane through the first view.
     #[test]
@@ -1822,7 +1822,7 @@ pub(super) mod gpu {
         assert_eq!(a, want, "every lane stores through the first view");
     }
 
-    // ---- Clamps to literal bounds (`Lower::literal_clamp`, `VICTORYX_EXACT_OPT`) ----
+    // ---- Clamps to literal bounds (`Lower::literal_clamp`, `REVIVE_EXACT_OPT`) ----
 
     /// VOP3 `v_med3_f32 v0, src0, src1, src2`, with the literal a source 255 reads.
     fn med3_body(src: [u16; 3], literal: Option<u32>) -> Vec<u32> {
@@ -1886,7 +1886,7 @@ pub(super) mod gpu {
         ]
     }
 
-    /// `body` translated with `VICTORYX_EXACT_OPT` `on`, for an AMD host or not, and the
+    /// `body` translated with `REVIVE_EXACT_OPT` `on`, for an AMD host or not, and the
     /// `dx.op` calls the lowering made.
     /// Without the exact integer range rewrites on both sides (`TEST_NO_EXACT_RANGES`): the
     /// whole DXIL then differs by the float rewrites alone.
@@ -1904,7 +1904,7 @@ pub(super) mod gpu {
         ops.iter().filter(|o| *o == "binary.f32").count()
     }
 
-    /// With `VICTORYX_EXACT_OPT`, a console clamp to literal bounds is `FMin(hi, FMax(lo, x))`,
+    /// With `REVIVE_EXACT_OPT`, a console clamp to literal bounds is `FMin(hi, FMax(lo, x))`,
     /// 2 operations on any host (no bound is ±0, so `max_min` adds no zero fixup); without
     /// it, the general form's 5 FMin/FMax.
     #[test]
@@ -2657,7 +2657,7 @@ pub(super) mod gpu {
         assert!(promoted.root_cbvs.contains(&PROMOTED_CBV_BASE), "{:?}", promoted.root_cbvs);
         assert_eq!(promoted.promoted_table_uavs.len(), 1);
         assert_eq!(promoted_handles, 0, "both CBV and output UAV promoted out of heap");
-        // With promoted bindings disabled (`VICTORYX_PROMOTE_BINDINGS=0`), legacy `direct_constants` apply.
+        // With promoted bindings disabled (`REVIVE_PROMOTE_BINDINGS=0`), legacy `direct_constants` apply.
         lower::with_promote_cbvs_disabled(|| {
             let (shader, handles) = constants_cs(&body);
             assert_eq!(

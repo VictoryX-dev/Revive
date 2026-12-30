@@ -1,4 +1,4 @@
-//! List calls that only write down their arguments (`VICTORYX_DEFER_LISTS=1`);
+//! List calls that only write down their arguments (`REVIVE_DEFER_LISTS=1`);
 //! what they mean is worked out by threads of ours, beside the title's.
 //!
 //! Ported from `iceboerg00/larp-amd` (`crates/larp-gpu/src/list/thin.rs`,
@@ -32,12 +32,12 @@
 //! list through `with_state` / `host_list`, which wait until the stream so
 //! far is translated and give it the list of ours ([`for_external`]).
 //!
-//! `VICTORYX_DEFER_LISTS=auto`: lists are written down, and whether threads of
+//! `REVIVE_DEFER_LISTS=auto`: lists are written down, and whether threads of
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
 //! Translating threads: half the logical processors clamped to `2..=8`
-//! (`VICTORYX_THIN_THREADS` overrides, up to 32).
+//! (`REVIVE_THIN_THREADS` overrides, up to 32).
 
 use super::*;
 use std::collections::VecDeque;
@@ -60,12 +60,12 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (`VICTORYX_DEFER_LISTS=1` or
+/// Whether list calls are only written down (`REVIVE_DEFER_LISTS=1` or
 /// `auto`, opt-in, default off, with a host device).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("VICTORYX_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
+        let asked = std::env::var("REVIVE_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
         if !(auto || matches!(asked.as_deref(), Some("1" | "on" | "true" | "yes"))) {
             return false;
@@ -73,7 +73,7 @@ pub(crate) fn on() -> bool {
         if crate::host::host().is_none() {
             tracing::warn!(
                 asked = asked.as_deref(),
-                "VICTORYX_DEFER_LISTS asked for before the host device was made: off for this run"
+                "REVIVE_DEFER_LISTS asked for before the host device was made: off for this run"
             );
             return false;
         }
@@ -86,10 +86,10 @@ pub(crate) fn on() -> bool {
 mod adapt;
 mod waits;
 
-/// `VICTORYX_DEFER_LISTS=auto` ([`adapt`]).
+/// `REVIVE_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
 /// Whether threads of ours translate what is handed over now (always with
-/// `VICTORYX_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
+/// `REVIVE_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
 static DEFERRING: AtomicBool = AtomicBool::new(true);
 static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
 
@@ -98,7 +98,7 @@ fn deferring() -> bool {
 }
 
 /// A frame the title presented (`crate::host`'s meter): with
-/// `VICTORYX_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
+/// `REVIVE_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
     if !AUTO.get().copied().unwrap_or(false) {
         return;
@@ -381,7 +381,7 @@ impl Front {
             && let Some(recording) = &self.recording
         {
             crate::submitcpu::pure_state_closed();
-            // With `VICTORYX_THIN_EMPTY_ELIDE=1`: such a recording leaves
+            // With `REVIVE_THIN_EMPTY_ELIDE=1`: such a recording leaves
             // nothing on the card (state does not pass from one list to the
             // next), so it is done here, with no list of ours and no turn on
             // a translating thread; a submission of it names no list. Not with
@@ -543,12 +543,12 @@ fn default_on_flag(asked: Option<&str>) -> bool {
 
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_EARLY_PRIORITY").ok().as_deref()))
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("REVIVE_THIN_EARLY_PRIORITY").ok().as_deref()))
 }
 
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_LARGEST_FIRST").ok().as_deref()))
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("REVIVE_THIN_LARGEST_FIRST").ok().as_deref()))
 }
 
 fn default_off_flag(asked: Option<&str>) -> bool {
@@ -557,7 +557,7 @@ fn default_off_flag(asked: Option<&str>) -> bool {
     })
 }
 
-/// `VICTORYX_THIN_STEAL_SMALLEST` (on by default): a submission waiting for
+/// `REVIVE_THIN_STEAL_SMALLEST` (on by default): a submission waiting for
 /// its lists' translation leaves the queued ones to idle translating threads
 /// and, when none is idle, takes the smallest left itself instead of the
 /// largest, so the submitting thread is not held by one long list while the
@@ -566,13 +566,13 @@ fn default_off_flag(asked: Option<&str>) -> bool {
 /// (`list/thin.rs` `claim_pending`, GPL-3.0-or-later).
 fn steal_smallest() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| default_on_flag(std::env::var("VICTORYX_THIN_STEAL_SMALLEST").ok().as_deref()))
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("REVIVE_THIN_STEAL_SMALLEST").ok().as_deref()))
 }
 
-/// `VICTORYX_THIN_PREFIX_SEND` (off by default, `1` on): the lists of a
+/// `REVIVE_THIN_PREFIX_SEND` (off by default, `1` on): the lists of a
 /// submission ahead of its first cut at a memory wait go to the card as soon
 /// as they are translated, while the lists at and behind the cut still are
-/// (with `VICTORYX_READBACKS_WHOLE`, only once the cut list is translated and
+/// (with `REVIVE_READBACKS_WHOLE`, only once the cut list is translated and
 /// has host lists). The order of sends and signals is that of the whole
 /// submission: the title queue's guest order is held from that send until the
 /// rest is on the queue's line.
@@ -599,7 +599,7 @@ fn steal_smallest() -> bool {
 /// is ours.
 pub(crate) fn prefix_send() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| default_off_flag(std::env::var("VICTORYX_THIN_PREFIX_SEND").ok().as_deref()))
+    *ENABLED.get_or_init(|| default_off_flag(std::env::var("REVIVE_THIN_PREFIX_SEND").ok().as_deref()))
 }
 
 /// Between submissions whose prefix went to the card ahead of their rest
@@ -744,7 +744,7 @@ fn handoff(ready: &mut VecDeque<Arc<Recording>>, current: &Arc<Recording>, by_si
     Some(next)
 }
 
-/// Translator priority policy (`VICTORYX_THIN_PRIORITY`):
+/// Translator priority policy (`REVIVE_THIN_PRIORITY`):
 /// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
 ///   CPUs, with instant priority inheritance to `ABOVE_NORMAL` (+1) only while
@@ -802,7 +802,7 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("VICTORYX_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("REVIVE_THIN_PRIORITY").ok().as_deref()))
 }
 
 #[inline]
@@ -850,7 +850,7 @@ fn duplicate_current_thread_handle() -> usize {
 const ABOVE_NORMAL: i32 = 1;
 const HIGHEST: i32 = 2;
 
-/// The level of [`PriorityMode::Demand`]'s boost, from `VICTORYX_THIN_BOOST`.
+/// The level of [`PriorityMode::Demand`]'s boost, from `REVIVE_THIN_BOOST`.
 fn boost_level_for(asked: Option<&str>) -> i32 {
     match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("2" | "highest") => HIGHEST,
@@ -859,12 +859,12 @@ fn boost_level_for(asked: Option<&str>) -> i32 {
 }
 
 /// The priority a translator has while a submission waits for what it
-/// translates (`VICTORYX_THIN_BOOST`): above normal, which the title's own
+/// translates (`REVIVE_THIN_BOOST`): above normal, which the title's own
 /// threads can have too, or with `highest` ahead of them. After
 /// `ByBogdy/victory-bogdy` V2.4 (`BOGDY_THIN_BOOST`, GPL-3.0-or-later).
 fn boost_level() -> i32 {
     static LEVEL: OnceLock<i32> = OnceLock::new();
-    *LEVEL.get_or_init(|| boost_level_for(std::env::var("VICTORYX_THIN_BOOST").ok().as_deref()))
+    *LEVEL.get_or_init(|| boost_level_for(std::env::var("REVIVE_THIN_BOOST").ok().as_deref()))
 }
 
 /// The demand boost ([`boost_level`]) of a translator, or normal again.
@@ -1056,7 +1056,7 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
-    /// A memory wait was translated (`VICTORYX_THIN_PREFIX_SEND`): the list
+    /// A memory wait was translated (`REVIVE_THIN_PREFIX_SEND`): the list
     /// will be cut there, so the lists ahead of it may go without it.
     cut: AtomicBool,
     /// Part of a blocking submission currently waiting for translation.
@@ -1173,7 +1173,7 @@ impl Recording {
     }
 
     /// Done with nothing handed over and no list of ours
-    /// (`VICTORYX_THIN_EMPTY_ELIDE`): closed, and whoever waits for it is
+    /// (`REVIVE_THIN_EMPTY_ELIDE`): closed, and whoever waits for it is
     /// told. Its back stays null, which a submission passes over
     /// ([`submitted`]).
     fn mark_empty_done(&self) {
@@ -1457,14 +1457,14 @@ fn fast_cores_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         matches!(
-            std::env::var("VICTORYX_THIN_CORES").ok().as_deref().map(str::trim),
+            std::env::var("REVIVE_THIN_CORES").ok().as_deref().map(str::trim),
             Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
         )
     })
 }
 
 fn threads() -> usize {
-    if let Ok(raw) = std::env::var("VICTORYX_THIN_THREADS")
+    if let Ok(raw) = std::env::var("REVIVE_THIN_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
         && n >= 1
     {
@@ -1591,7 +1591,7 @@ fn start() {
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours \
-         (VICTORYX_DEFER_LISTS=1, or auto: as tried; their priority: VICTORYX_THIN_PRIORITY)"
+         (REVIVE_DEFER_LISTS=1, or auto: as tried; their priority: REVIVE_THIN_PRIORITY)"
     );
 }
 
@@ -1636,7 +1636,7 @@ pub(crate) fn for_external(this: This) -> This {
     let Some(recording) = recording else {
         return std::ptr::null();
     };
-    // Timed for the deferred lists' line (`VICTORYX_THIN_EXTERNAL_METER`);
+    // Timed for the deferred lists' line (`REVIVE_THIN_EXTERNAL_METER`);
     // the wait is the same either way.
     if waits::external_metered() {
         let at = std::time::Instant::now();
@@ -1779,10 +1779,10 @@ enum Stop {
 
 /// The lists of a submission ahead of its first cut at a memory wait, in
 /// order: exactly the lists `submit_cut` would send at once (`first`), for
-/// the prefix send (`VICTORYX_THIN_PREFIX_SEND`). Walks on from `next`,
+/// the prefix send (`REVIVE_THIN_PREFIX_SEND`). Walks on from `next`,
 /// appending to `out`; never looks past a list still being translated.
 /// `tail_lists`: the cut list must be translated and have host lists
-/// (`VICTORYX_READBACKS_WHOLE` holds the prefix's readbacks for a part
+/// (`REVIVE_READBACKS_WHOLE` holds the prefix's readbacks for a part
 /// behind it, which must exist).
 #[derive(Default)]
 struct Prefix {
@@ -1869,7 +1869,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
 
 /// [`submitted`], and `send` is given the lists ahead of the submission's
 /// first cut at a memory wait once they are translated while lists at or
-/// behind the cut still are (`VICTORYX_THIN_PREFIX_SEND`, [`Prefix`]); at
+/// behind the cut still are (`REVIVE_THIN_PREFIX_SEND`, [`Prefix`]); at
 /// most once, and not at all if they never are. What is returned is the
 /// same either way, the prefix given to `send` first.
 pub(crate) fn submitted_prefix(lists: &[This], send: impl FnOnce(&[This])) -> Vec<This> {
@@ -2144,7 +2144,7 @@ pub(crate) struct Rewriting {
 }
 
 /// This thread of the title's at the highest normal priority
-/// (`VICTORYX_THIN_REWRITE_BOOST=1`), at its own again when dropped: while it
+/// (`REVIVE_THIN_REWRITE_BOOST=1`), at its own again when dropped: while it
 /// holds a global table's locks, every draw being translated that reads the
 /// table waits for it. After `ByBogdy/victory-bogdy` V2.4
 /// (`BOGDY_THIN_REWRITE_BOOST`, GPL-3.0-or-later).
@@ -2156,7 +2156,7 @@ impl Raised {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         static ON: OnceLock<bool> = OnceLock::new();
         if !*ON.get_or_init(|| {
-            std::env::var("VICTORYX_THIN_REWRITE_BOOST")
+            std::env::var("REVIVE_THIN_REWRITE_BOOST")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
         }) {
             return None;
@@ -4441,7 +4441,7 @@ mod upload_tests {
 
         // Closed front frees chunk buffer instead of hoarding it (handed
         // over at its close: not the elision of a state-only recording,
-        // `VICTORYX_THIN_EMPTY_ELIDE`, which its own tests cover).
+        // `REVIVE_THIN_EMPTY_ELIDE`, which its own tests cover).
         crate::submitcpu::tests::with_empty_elide(false, || {
             let mut front = super::Front::default();
             front.begin(0, std::ptr::null());
@@ -4745,7 +4745,7 @@ mod pure_state_tests {
     }
 }
 
-/// `VICTORYX_THIN_EMPTY_ELIDE`: which recordings are done at their close
+/// `REVIVE_THIN_EMPTY_ELIDE`: which recordings are done at their close
 /// with no list of ours, and what a submission of them names. After
 /// skuza-oss/vodka b96831a's tests (GPL-3.0-or-later), for our fronts.
 #[cfg(test)]

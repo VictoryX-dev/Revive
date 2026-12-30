@@ -895,7 +895,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(
-                    "Fixed by VICTORYX_CONTROLS=pad in the environment: not changed here.".to_owned(),
+                    "Fixed by REVIVE_CONTROLS=pad in the environment: not changed here.".to_owned(),
                 );
             }
             ControlRow::Bind(control_idx) => {
@@ -1104,7 +1104,7 @@ fn control_row_info(s: &State, item: ControlRow) -> (&'static str, String, &'sta
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; VICTORYX_CONTROLS=pad locks off).",
+            "Enable PC mouse & keyboard input (controllers still work; REVIVE_CONTROLS=pad locks off).",
         ),
         ControlRow::Sensitivity => (
             "Mouse sensitivity",

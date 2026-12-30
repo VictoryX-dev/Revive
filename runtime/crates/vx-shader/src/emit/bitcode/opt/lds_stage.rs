@@ -1,4 +1,4 @@
-//! [`Module::spill_loop_invariants_to_lds`] (`VICTORYX_LDS_HOIST`; off unless asked for): the
+//! [`Module::spill_loop_invariants_to_lds`] (`REVIVE_LDS_HOIST`; off unless asked for): the
 //! values a loop computes again on every trip though they are one value for the whole
 //! dispatch (a constant of a buffer the program cannot change, a view's slot from the host's
 //! tables, and what is computed from those alone) are computed once, stored in thread-group
@@ -94,11 +94,11 @@ impl LdsStage {
     }
 }
 
-/// `VICTORYX_LDS_HOIST` (off unless asked for): `1`, `on`, `true` or `preheader` stages at
+/// `REVIVE_LDS_HOIST` (off unless asked for): `1`, `on`, `true` or `preheader` stages at
 /// each loop's preheader, `2` or `entry` at the end of the entry block.
 pub(crate) fn lds_hoist() -> Option<LdsFill> {
     static MODE: std::sync::OnceLock<Option<LdsFill>> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| parse_lds_hoist(std::env::var("VICTORYX_LDS_HOIST").ok().as_deref()))
+    *MODE.get_or_init(|| parse_lds_hoist(std::env::var("REVIVE_LDS_HOIST").ok().as_deref()))
 }
 
 /// [`lds_hoist`] of the variable's value (`None`: not set).
@@ -1238,7 +1238,7 @@ mod tests {
     /// translator's sources (`vx-gpu` `shader_cache`).
     #[test]
     fn the_switch_and_the_source_are_registered() {
-        assert!(crate::SWITCHES.contains(&"VICTORYX_LDS_HOIST"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_LDS_HOIST"));
         assert!(crate::sources().contains(&include_str!("lds_stage.rs")));
     }
 

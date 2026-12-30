@@ -106,7 +106,7 @@ fn record_reservation(base: usize, size: usize) {
 }
 
 /// Whether reservations are recorded and their releases watched: only when
-/// the title is told its own memory (`VICTORYX_TITLE_MEMORY=title`), so the
+/// the title is told its own memory (`REVIVE_TITLE_MEMORY=title`), so the
 /// default path takes no lock and no hook. Always in this crate's tests.
 fn tracking() -> bool {
     cfg!(test) || report_title_memory()
@@ -264,23 +264,23 @@ fn title_used() -> Option<usize> {
     Some(used)
 }
 
-/// `VICTORYX_TITLE_MEMORY=title`: tell the title its own memory as what it uses
+/// `REVIVE_TITLE_MEMORY=title`: tell the title its own memory as what it uses
 /// ([`title_used`]). Otherwise (`process`, the default) all the process has
 /// committed, as before.
 pub(crate) fn report_title_memory() -> bool {
     static TITLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TITLE.get_or_init(|| {
-        let value = std::env::var("VICTORYX_TITLE_MEMORY").ok();
+        let value = std::env::var("REVIVE_TITLE_MEMORY").ok();
         let title = title_mode(value.as_deref()).unwrap_or_else(|| {
-            tracing::warn!(value = ?value, "VICTORYX_TITLE_MEMORY is neither `title` nor `process`: taken as `process`");
+            tracing::warn!(value = ?value, "REVIVE_TITLE_MEMORY is neither `title` nor `process`: taken as `process`");
             false
         });
-        tracing::info!(title, "title memory: what the title is told it uses (VICTORYX_TITLE_MEMORY=title|process)");
+        tracing::info!(title, "title memory: what the title is told it uses (REVIVE_TITLE_MEMORY=title|process)");
         title
     })
 }
 
-/// What a value of `VICTORYX_TITLE_MEMORY` asks: `Some(true)` for `title`,
+/// What a value of `REVIVE_TITLE_MEMORY` asks: `Some(true)` for `title`,
 /// `Some(false)` for `process` or none, `None` for anything else.
 fn title_mode(value: Option<&str>) -> Option<bool> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -1074,7 +1074,7 @@ fn reserve_large_section(size: usize, requested: bool, wine: bool) -> bool {
 
 fn lazy_physical_commit(size: usize) -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| std::env::var("VICTORYX_PHYSICAL_SEC_RESERVE").as_deref() == Ok("1"));
+    let enabled = *ENABLED.get_or_init(|| std::env::var("REVIVE_PHYSICAL_SEC_RESERVE").as_deref() == Ok("1"));
     enabled && reserve_large_section(size, enabled, super::placement::on_wine())
 }
 
@@ -1926,7 +1926,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // the card's included (27 GB in one run's gameplay against a limit of
     // 13.5 GB): a title that budgets its streaming from these two figures
     // believes it is far over its limit. The title's own memory
-    // ([`title_used`]) is told with `VICTORYX_TITLE_MEMORY=title`, and then
+    // ([`title_used`]) is told with `REVIVE_TITLE_MEMORY=title`, and then
     // both are logged, to compare.
     // What the title is told, logged at the first asking and at every 1,024th.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2217,7 +2217,7 @@ mod tests {
         assert!(!reservations().contains_key(&(block as usize)), "forgotten at its free");
     }
 
-    /// `VICTORYX_TITLE_MEMORY` and what the title is told.
+    /// `REVIVE_TITLE_MEMORY` and what the title is told.
     #[test]
     fn the_title_is_told_its_own_memory_only_when_asked_and_known() {
         assert_eq!(title_mode(None), Some(false));
@@ -2233,7 +2233,7 @@ mod tests {
 
     /// `vmem` always hooks the title's `VirtualFree` from kernel32, kernelbase
     /// and the memory API set so stale title frees cannot release the layer's
-    /// allocator pages regardless of `VICTORYX_TITLE_MEMORY`.
+    /// allocator pages regardless of `REVIVE_TITLE_MEMORY`.
     #[test]
     fn virtual_free_hook_is_always_listed_for_host_heap_guard() {
         let hook = super::super::vmem::module();

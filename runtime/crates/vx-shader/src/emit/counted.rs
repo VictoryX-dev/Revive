@@ -21,7 +21,7 @@
 //! passes.
 //!
 //! Loops that walk the bits of a scalar mask are left without the limit
-//! too ([`Counted::walk_passes`]; `VICTORYX_BOUNDED_LOOPS=0` keeps it on
+//! too ([`Counted::walk_passes`]; `REVIVE_BOUNDED_LOOPS=0` keeps it on
 //! them): they end within one pass more than the mask has bits, whatever
 //! the mask.
 
@@ -246,7 +246,7 @@ impl<'a> Counted<'a> {
     }
 
     /// The most passes the loop at `header` makes each time it is entered,
-    /// if it walks the bits of a scalar mask (`VICTORYX_BOUNDED_LOOPS`,
+    /// if it walks the bits of a scalar mask (`REVIVE_BOUNDED_LOOPS`,
     /// [`bounded_loops`]): 33 for a 32-bit mask, 65 for a 64-bit one.
     ///
     /// The shape: the mask is a join of the header (one per dword), what
@@ -379,14 +379,14 @@ impl<'a> Counted<'a> {
 }
 
 /// Whether loops that walk the bits of a scalar mask get no iteration limit
-/// ([`Counted::walk_passes`], `VICTORYX_BOUNDED_LOOPS`): on unless the
+/// ([`Counted::walk_passes`], `REVIVE_BOUNDED_LOOPS`): on unless the
 /// variable says `0`, `off`, `false` or `no`, which keeps the limit on such
 /// a loop as before. Exact: such a loop ends within 65 passes, far below
 /// the limit (`super::lower::LOOP_LIMIT`), so the limit never stops it and
 /// only its counter goes. Part of the shader cache's key (`crate::SWITCHES`).
 pub(super) fn bounded_loops() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| bounded_loops_value(std::env::var_os("VICTORYX_BOUNDED_LOOPS").as_deref()))
+    *ASKED.get_or_init(|| bounded_loops_value(std::env::var_os("REVIVE_BOUNDED_LOOPS").as_deref()))
 }
 
 /// [`bounded_loops`] of the variable's value (`None`: not set, which is on).
@@ -687,7 +687,7 @@ mod walk_tests {
         for on in ["1", " On ", "true", "yes", "", "2"] {
             assert!(super::bounded_loops_value(Some(OsStr::new(on))), "{on:?} leaves it on");
         }
-        assert!(crate::SWITCHES.contains(&"VICTORYX_BOUNDED_LOOPS"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_BOUNDED_LOOPS"));
     }
 
     /// The bound a walk gets lies far below the iteration limit, so a loop

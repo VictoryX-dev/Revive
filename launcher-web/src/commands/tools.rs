@@ -197,26 +197,26 @@ fn paths(c: &Core) -> Vec<Value> {
             "check": check(&check_runtime_exe(p.runtime_exe.as_deref(), c.d.runtime_version.as_deref())),
             "found": c.runtimes.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
             "hash": c.d.runtime_hash.as_deref().map(|h| format!("blake3 {}", &h[..16.min(h.len())]))}),
-        json!({"id": "fidelityfx_dir", "label": "FidelityFX folder (VICTORYX_FSR_PATH)",
+        json!({"id": "fidelityfx_dir", "label": "FidelityFX folder (REVIVE_FSR_PATH)",
             "value": show(u.fidelityfx_dir.as_ref()),
             "auto": show(settings::discover_fidelityfx(beside.as_deref()).as_ref()), "folder": true,
             "check": check(&check_fidelityfx(p.fidelityfx_dir.as_deref()).check)}),
     ];
     if c.hw.gpu().is_some_and(|g| g.vendor_id == hw::VENDOR_NVIDIA) {
-        out.push(json!({"id": "dlss_dir", "label": "DLSS folder (VICTORYX_DLSS_PATH)",
+        out.push(json!({"id": "dlss_dir", "label": "DLSS folder (REVIVE_DLSS_PATH)",
             "value": show(u.dlss_dir.as_ref()),
             "auto": show(settings::discover_dlss(beside.as_deref()).as_ref()), "folder": true,
             "check": check(&check_dlss(p.dlss_dir.as_deref()).0),
             "note": "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for \
                      Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's."}));
     }
-    out.push(json!({"id": "xess_dir", "label": "XeSS folder (VICTORYX_XESS_PATH)",
+    out.push(json!({"id": "xess_dir", "label": "XeSS folder (REVIVE_XESS_PATH)",
         "value": show(u.xess_dir.as_ref()),
         "auto": show(settings::discover_xess(beside.as_deref()).as_ref()), "folder": true,
         "check": check(&check_xess(p.xess_dir.as_deref()).check),
         "note": "Intel's libxess.dll (and libxess_fg.dll + libxell.dll for XeFG frame generation) in an xess folder \
                  beside revive-runtime.exe. ReVIve ships nothing of Intel's."}));
-    out.push(json!({"id": "game_data_dir", "label": "Data folder: saves and settings (VICTORYX_DATA_DIR)",
+    out.push(json!({"id": "game_data_dir", "label": "Data folder: saves and settings (REVIVE_DATA_DIR)",
         "value": show(u.game_data_dir.as_ref()), "auto": show(Some(&settings::default_data_dir())), "folder": true,
         "check": check(&check_dir(&p.data_dir))}));
     let legacy_shared_cache = settings::default_cache_dir();
@@ -226,7 +226,7 @@ fn paths(c: &Core) -> Vec<Value> {
     } else {
         check_dir(&p.cache_dir)
     };
-    out.push(json!({"id": "game_cache_dir", "label": "Cache folder (VICTORYX_CACHE_DIR)",
+    out.push(json!({"id": "game_cache_dir", "label": "Cache folder (REVIVE_CACHE_DIR)",
         "value": show(u.game_cache_dir.as_ref()), "auto": show(Some(&crate::core::default_cache_dir())), "folder": true,
         "check": check(&cache_check),
         "note": "Isolated to %LOCALAPPDATA%\\VictoryX\\game\\revive-cache by default so other forks never contaminate ReVIve's pipeline or shader caches, while saves remain shared in VictoryX\\game\\data."}));
@@ -760,7 +760,7 @@ pub fn tools_extra(
     })
 }
 
-/// Diagnostics: VICTORYX_LOG (empty: the runtime's default).
+/// Diagnostics: REVIVE_LOG (empty: the runtime's default).
 #[tauri::command(async)]
 pub fn tools_set_log_level(app: State<App>, h: AppHandle, value: String) {
     with(&app, &h, |c| {

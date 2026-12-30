@@ -65,8 +65,8 @@ For fast local gameplay testing: `scripts\dev-build.ps1` builds with `--profile 
 The runtime requires its compiled replacement shaders (`runtime/shaders/replace/*.hlsl`; see that folder's `README.md` for the binding contract):
 
 - **In a build tree:** `cargo build` invokes `apps/victory/build.rs`, compiling each shader into `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection and debug info stripped), plus `heap-2097152\` variants for shaders including `view_heap_layout.hlsli` and `nvidia-od\` variants where required, and copies `.views`/`.interface` files beside them. `revive-runtime.exe` automatically checks `shader-replace\` beside itself and up to two parent folders (finding `target\shader-replace`).
-- **In a package:** `shader-replace\` sits beside `revive-runtime.exe` (or override with `VICTORYX_SHADER_REPLACE=<folder>`).
-- **Build kind (`rt-counts.txt`):** a few replacements count their ray-tracing position reads only in the diagnostics build (`VICTORYX_RT_COUNTS`), so `build.rs` writes `diagnostics` or `release` into `shader-replace\rt-counts.txt`. `package.ps1` warns when it does not match the package; a diagnostics runtime given a `release` folder says in its report that those reads are not counted. `build-release.ps1 -DiagnosticShaderReplaceDir` (or `VICTORYX_SHADER_REPLACE_DIAGNOSTIC`) gives the Diagnostic package a folder of its own kind.
+- **In a package:** `shader-replace\` sits beside `revive-runtime.exe` (or override with `REVIVE_SHADER_REPLACE=<folder>`).
+- **Build kind (`rt-counts.txt`):** a few replacements count their ray-tracing position reads only in the diagnostics build (`REVIVE_RT_COUNTS`), so `build.rs` writes `diagnostics` or `release` into `shader-replace\rt-counts.txt`. `package.ps1` warns when it does not match the package; a diagnostics runtime given a `release` folder says in its report that those reads are not counted. `build-release.ps1 -DiagnosticShaderReplaceDir` (or `REVIVE_SHADER_REPLACE_DIAGNOSTIC`) gives the Diagnostic package a folder of its own kind.
 - **Pinned release DXC:** Official packages compile replacement shaders with pinned **DXC 1.8.2502** (fetched and SHA-256-verified by `scripts/fetch-third-party.ps1`), because other DXC versions previously emitted containers that caused GPU hangs.
 - The build records the DXC path, compiler and validator version, component timestamps and build recipe in `runtime/target/shader-replace-dxc.txt`. A toolchain or recipe change rebuilds the shader variants. Keep this local stamp outside packaged files. Build one profile at a time because diagnostics and release builds share the replacement folder.
 
@@ -91,7 +91,7 @@ The runtime requires its compiled replacement shaders (`runtime/shaders/replace/
 
 | Parameter | What it adds |
 | :--- | :--- |
-| `-ShaderReplaceDir` (or `VICTORYX_SHADER_REPLACE`) | `shader-replace\` (verified: one `.dxil` per source in both heap layouts) |
+| `-ShaderReplaceDir` (or `REVIVE_SHADER_REPLACE`) | `shader-replace\` (verified: one `.dxil` per source in both heap layouts) |
 | `-WithFidelityFx -FidelityFxDir` | `fidelityfx\`: AMD's four signed DX12 DLLs and `LICENSE-AMD-FidelityFX.md` |
 | `-WithAgilitySdk -AgilitySdkDir` | `D3D12\D3D12Core.dll` and Microsoft's licence; exported `D3D12SDKVersion` must match `apps/victory/src/agility.rs` |
 | `-WithSdl -SdlDir` | `SDL3.dll` and `LICENSE-SDL3.txt` (zlib licence) |

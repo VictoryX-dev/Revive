@@ -129,7 +129,7 @@ impl Module {
         depth
     }
 
-    /// Whether pixel register-pressure relief (`VICTORYX_GFX_REG_OPT`) applies.
+    /// Whether pixel register-pressure relief (`REVIVE_GFX_REG_OPT`) applies.
     pub(super) fn gfx_reg(&self) -> bool {
         self.pixel_stage && gfx_reg_opt()
     }
@@ -2343,7 +2343,7 @@ const OWN_LANE_OPS: &[&str] = &[
 /// block's fullest point and the fullest of the program.
 type Liveness = (Vec<u32>, usize, Vec<u64>, Vec<u64>, Vec<usize>, usize);
 
-/// `VICTORYX_CROSS_BLOCK_REMAT` (on unless set to `0`, `off`, `false` or `no`):
+/// `REVIVE_CROSS_BLOCK_REMAT` (on unless set to `0`, `off`, `false` or `no`):
 /// [`Module::remat_across_bottlenecks`].
 fn cross_block_remat_opt() -> bool {
     #[cfg(test)]
@@ -2351,7 +2351,7 @@ fn cross_block_remat_opt() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| vx_core::switch::on_unless_off("VICTORYX_CROSS_BLOCK_REMAT"))
+    *ON.get_or_init(|| vx_core::switch::on_unless_off("REVIVE_CROSS_BLOCK_REMAT"))
 }
 
 #[cfg(test)]
@@ -2598,7 +2598,7 @@ struct RematScope<'a> {
 }
 
 /// Cross-block rematerialization below register bottlenecks
-/// (`VICTORYX_CROSS_BLOCK_REMAT`).
+/// (`REVIVE_CROSS_BLOCK_REMAT`).
 impl Module {
     /// Whether the program holds enough values at once for
     /// [`Self::remat_across_bottlenecks`]. Never a program the console ran in fewer

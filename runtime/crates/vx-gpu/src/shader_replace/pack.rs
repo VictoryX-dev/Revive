@@ -12,12 +12,12 @@
 //! interface.
 //!
 //! # Which file
-//! `VICTORYX_SHADER_PACK` says ([`choice`]): `0`, `off`, `false` or `no` for none;
+//! `REVIVE_SHADER_PACK` says ([`choice`]): `0`, `off`, `false` or `no` for none;
 //! a path for that file; unset, `1`, `on` or `auto` for the first that exists of
-//! `shader-pack.bin` in the cache folder (`VICTORYX_CACHE_DIR`, or the default
-//! one), beside the pipelines' folder when `VICTORYX_PIPELINE_CACHE_DIR` names
+//! `shader-pack.bin` in the cache folder (`REVIVE_CACHE_DIR`, or the default
+//! one), beside the pipelines' folder when `REVIVE_PIPELINE_CACHE_DIR` names
 //! one, and in the replacements' folder ([`candidates`]). With the replacements
-//! off (`VICTORYX_SHADER_REPLACE=0`) there is no pack either: every shader is
+//! off (`REVIVE_SHADER_REPLACE=0`) there is no pack either: every shader is
 //! then the translation's.
 //!
 //! # What is served from it
@@ -30,8 +30,8 @@
 //! with one line and the translation is used.
 //!
 //! Left to the translation whatever the pack holds: the hashes of
-//! `VICTORYX_NATIVE_SHADERS`, and every vertex program while
-//! `VICTORYX_ZERO_GS_RECT` is on (a replaced rectangle vertex program is then
+//! `REVIVE_NATIVE_SHADERS`, and every vertex program while
+//! `REVIVE_ZERO_GS_RECT` is on (a replaced rectangle vertex program is then
 //! taken for one that expands its rectangles itself, which a compiled
 //! translation does not).
 //!
@@ -98,7 +98,7 @@ pub const VERSION: u32 = 1;
 /// The pack's name where it is looked for.
 pub const FILE_NAME: &str = "shader-pack.bin";
 /// The variable that names the pack or turns it off.
-pub const SWITCH: &str = "VICTORYX_SHADER_PACK";
+pub const SWITCH: &str = "REVIVE_SHADER_PACK";
 /// The view heap's slots a program's wide build is compiled for
 /// (`-DHEAP_SLOTS=2097152`); the portable build takes the source's default.
 pub const WIDE_HEAP_SLOTS: u32 = 2_097_152;
@@ -700,7 +700,7 @@ fn file_of(entry: &Entry, pack: &Path) -> Result<File, String> {
     Ok(base)
 }
 
-/// What `VICTORYX_SHADER_PACK` asks for.
+/// What `REVIVE_SHADER_PACK` asks for.
 #[derive(Debug, PartialEq, Eq)]
 enum Choice {
     Off,
@@ -711,7 +711,7 @@ enum Choice {
 
 /// `0`, `off`, `false` or `no` for no pack; unset, empty, `1`, `on`, `true`,
 /// `yes` or `auto` for the usual places; anything else names the file (the
-/// spaces around it left out, as for `VICTORYX_SHADER_REPLACE`).
+/// spaces around it left out, as for `REVIVE_SHADER_REPLACE`).
 fn choice(value: Option<&OsStr>) -> Choice {
     let Some(value) = value else {
         return Choice::Auto;
@@ -781,7 +781,7 @@ static STATE: OnceLock<State> = OnceLock::new();
 pub(super) fn open(folder: Option<&Path>) {
     STATE.get_or_init(|| {
         let Some(folder) = folder else {
-            tracing::info!("shader pack: off with the replacements (VICTORYX_SHADER_REPLACE=0)");
+            tracing::info!("shader pack: off with the replacements (REVIVE_SHADER_REPLACE=0)");
             return State::None;
         };
         let path = match choice(std::env::var_os(SWITCH).as_deref()) {
@@ -793,7 +793,7 @@ pub(super) fn open(folder: Option<&Path>) {
             Choice::Auto => {
                 let cache = vx_core::Config::load().ok().map(|cfg| cfg.cache_dir);
                 // The pipelines' folder the variable names, read as the app reads it.
-                let named = std::env::var_os("VICTORYX_PIPELINE_CACHE_DIR");
+                let named = std::env::var_os("REVIVE_PIPELINE_CACHE_DIR");
                 let pipelines = vx_core::config::pipelines_override(named.as_deref(), None).map(|(dir, _)| dir);
                 let looked = candidates(cache.as_deref(), pipelines.as_deref(), Some(folder));
                 match looked.iter().find(|path| path.is_file()) {
@@ -862,12 +862,12 @@ fn active() -> Option<&'static Pack> {
         .then_some(pack)
 }
 
-/// The hashes `VICTORYX_NATIVE_SHADERS` leaves to the translation, as numbers.
+/// The hashes `REVIVE_NATIVE_SHADERS` leaves to the translation, as numbers.
 fn native(hash: u64) -> bool {
     static NATIVE: OnceLock<HashSet<u64>> = OnceLock::new();
     NATIVE
         .get_or_init(|| {
-            std::env::var("VICTORYX_NATIVE_SHADERS")
+            std::env::var("REVIVE_NATIVE_SHADERS")
                 .unwrap_or_default()
                 .split_ascii_whitespace()
                 .filter_map(|hash| ReplacementHash::parse(hash).map(|h| h.0))

@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(parsed(format!("{log}{on}").as_bytes()).ray_tracing, Some(true));
         for off in [
             "host ray tracing: off, the title's build calls make no structures",
-            "host ray tracing: turned off by VICTORYX_RT",
+            "host ray tracing: turned off by REVIVE_RT",
         ] {
             for states in [format!("{on}{off}\n"), format!("{off}\n{on}")] {
                 assert_eq!(parsed(format!("{log}{states}").as_bytes()).ray_tracing, Some(false));

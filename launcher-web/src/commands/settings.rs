@@ -611,13 +611,13 @@ fn native_provider_ready(c: &Core) -> bool {
         return false;
     }
     match up.as_str() {
-        "fsr" => path("VICTORYX_FSR_PATH").map_or(facts.fsr_loader && facts.fsr_upscaler, |p| {
+        "fsr" => path("REVIVE_FSR_PATH").map_or(facts.fsr_loader && facts.fsr_upscaler, |p| {
             p.join(crate::settings::FSR_LOADER_DLL).is_file() && p.join(crate::settings::FSR_UPSCALER_DLL).is_file()
         }),
         "dlss" => c.game_page.vendor == crate::hw::VENDOR_NVIDIA
-            && path("VICTORYX_DLSS_PATH").map_or(facts.dlss, |p| p.join(crate::settings::DLSS_DLL).is_file()),
-        "xess" => path("VICTORYX_XESS_PATH").map_or(facts.xess, |p| p.join(crate::settings::XESS_DLL).is_file()),
-        "dittosr" => path("VICTORYX_DITTOSR_PATH")
+            && path("REVIVE_DLSS_PATH").map_or(facts.dlss, |p| p.join(crate::settings::DLSS_DLL).is_file()),
+        "xess" => path("REVIVE_XESS_PATH").map_or(facts.xess, |p| p.join(crate::settings::XESS_DLL).is_file()),
+        "dittosr" => path("REVIVE_DITTOSR_PATH")
             .map(std::path::Path::to_path_buf)
             .or_else(|| Some(facts.paths.runtime_exe.as_ref()?.parent()?.join("dittosr")))
             .is_some_and(|p| p.join("amd_fidelityfx_dx12.dll").is_file()),
@@ -673,7 +673,7 @@ fn tune(c: &Core) -> Tune {
             c.user
                 .extra_env
                 .keys()
-                .any(|k| k.eq_ignore_ascii_case("VICTORYX_FRAME_RATE"))
+                .any(|k| k.eq_ignore_ascii_case("REVIVE_FRAME_RATE"))
                 .then(|| Own::FrameRate.title().to_owned()),
         )
         .collect();

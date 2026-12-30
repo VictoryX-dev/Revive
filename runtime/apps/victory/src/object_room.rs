@@ -1,5 +1,5 @@
 //! Room for the things of the world that are there in full
-//! (`VICTORYX_OBJECT_ROOM`, on unless `0`; build 1.0.2.1 only).
+//! (`REVIVE_OBJECT_ROOM`, on unless `0`; build 1.0.2.1 only).
 //!
 //! Far away a thing of the world is a short entry of its map; coming nearer
 //! it is made in full, in a pool the title makes once at its start for
@@ -34,7 +34,7 @@
 use vx_loader::callhook::Regs;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-const SWITCH: &str = "VICTORYX_OBJECT_ROOM";
+const SWITCH: &str = "REVIVE_OBJECT_ROOM";
 
 /// The call that makes the pool, `maker(pool, count: u32, size: u32)`, with
 /// the size of a record just before it.
@@ -165,13 +165,13 @@ mod tests {
     }
 
     /// The retail build's executable itself, which is only read
-    /// (`VICTORYX_TEST_TITLE_EXE=<file>`, outside the repository): the
+    /// (`REVIVE_TEST_TITLE_EXE=<file>`, outside the repository): the
     /// three places hold the bytes written down here, and the pool's count
     /// is named nowhere else near them.
     #[test]
     #[ignore = "needs the title's executable, outside the repository"]
     fn the_places_are_those_of_the_retail_image() {
-        let path = std::env::var_os("VICTORYX_TEST_TITLE_EXE").expect("VICTORYX_TEST_TITLE_EXE names the executable");
+        let path = std::env::var_os("REVIVE_TEST_TITLE_EXE").expect("REVIVE_TEST_TITLE_EXE names the executable");
         let file = std::fs::read(&path).expect("the title's executable is read");
         assert_eq!(blake3::hash(&file).to_hex().as_str(), RETAIL_BUILD, "another build");
         let image = vx_pe::ImageInfo::parse(&file).expect("a PE image");

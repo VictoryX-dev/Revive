@@ -5,7 +5,7 @@
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect. `VICTORYX_INPUT_SCRIPT`
+//! and runs device callbacks on connect and disconnect. `REVIVE_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
@@ -48,7 +48,7 @@ pub(crate) fn playstation_connected() -> bool {
 }
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
-/// the `mapmouse` camera hooks installed even under `VICTORYX_CONTROLS=pad`.
+/// the `mapmouse` camera hooks installed even under `REVIVE_CONTROLS=pad`.
 pub(crate) fn playstation_touchpad_map_enabled() -> bool {
     playstation::touchpad_map_enabled()
 }
@@ -1076,7 +1076,7 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            // `VICTORYX_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+            // `REVIVE_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
             if held_by_trainer != 0 {
@@ -1154,7 +1154,7 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
-        // The benchmark harness's presses (`VICTORYX_BENCH`): one relaxed load
+        // The benchmark harness's presses (`REVIVE_BENCH`): one relaxed load
         // without it. On the first connected pad, else on the keyboard's
         // stand-in (always there without a pad), so no pad comes or goes;
         // held back like the host's input while `blocked` (the settings
@@ -2118,7 +2118,7 @@ mod host {
 
 }
 
-/// `VICTORYX_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
+/// `REVIVE_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
 /// (the Z-ROX trainer). We publish the host pads' buttons there, and while the menu says it is
 /// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
 /// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
@@ -2162,7 +2162,7 @@ mod menu_share {
         let page = unsafe { &*(at as *const Page) };
         page.version.store(1, Ordering::Relaxed);
         page.magic.store(MAGIC, Ordering::Release);
-        tracing::info!("trainer menu page mapped (VICTORYX_TRAINER=1)");
+        tracing::info!("trainer menu page mapped (REVIVE_TRAINER=1)");
         Some(page)
     }
 

@@ -1,5 +1,5 @@
 //! Keeps D3D12's own `"D3D Background Thread N"` workers out of the title's
-//! way while it plays (`VICTORYX_D3D_BG_WATCH`, off by default).
+//! way while it plays (`REVIVE_D3D_BG_WATCH`, off by default).
 //!
 //! On them the D3D12 runtime has the driver compile shaders again for minutes
 //! after pipelines were made. `host::disable_background_processing` ends that
@@ -19,7 +19,7 @@
 //! - None is raised either. D3D12 runtimes seen here start these workers at
 //!   `THREAD_PRIORITY_IDLE` already (224 of 224 in the thread lists of this
 //!   project's logs): below normal is *above* that, so there only EcoQoS is
-//!   added. `VICTORYX_D3D_BG_WATCH=below` sets below normal in any case, as
+//!   added. `REVIVE_D3D_BG_WATCH=below` sets below normal in any case, as
 //!   Xiaohu does: more processor time for the workers, and less time for
 //!   which a lock one holds can stay taken.
 //!
@@ -68,7 +68,7 @@ enum Mode {
     Below,
 }
 
-/// `VICTORYX_D3D_BG_WATCH`: `None`, the default, is off.
+/// `REVIVE_D3D_BG_WATCH`: `None`, the default, is off.
 fn parse(word: Option<&str>) -> Option<Mode> {
     match word? {
         "1" | "on" | "true" | "yes" => Some(Mode::Lower),
@@ -83,12 +83,12 @@ pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         const WORDS: &[&str] = &["0", "off", "false", "no", "1", "on", "true", "yes", "below"];
-        let Some(mode) = parse(vx_core::switch::word("VICTORYX_D3D_BG_WATCH", WORDS)) else { return };
+        let Some(mode) = parse(vx_core::switch::word("REVIVE_D3D_BG_WATCH", WORDS)) else { return };
         let Some(next) = next_thread() else {
             tracing::warn!("D3D background threads: no NtGetNextThread, they are left as they are");
             return;
         };
-        tracing::info!(?mode, "D3D background threads: held back while the title plays (VICTORYX_D3D_BG_WATCH)");
+        tracing::info!(?mode, "D3D background threads: held back while the title plays (REVIVE_D3D_BG_WATCH)");
         if let Err(e) = std::thread::Builder::new().name("vx-d3dbg".into()).spawn(move || watch(next, mode)) {
             tracing::warn!(error = %e, "D3D background threads: no thread to watch them, they are left as they are");
         }

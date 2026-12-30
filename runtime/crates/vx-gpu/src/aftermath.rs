@@ -1,4 +1,4 @@
-//! NVIDIA's Aftermath on Windows (`VICTORYX_AFTERMATH=<folder>`): the card
+//! NVIDIA's Aftermath on Windows (`REVIVE_AFTERMATH=<folder>`): the card
 //! driver's own record of a fault, taken by the program itself.
 //!
 //! For a device that asked, the driver keeps what the card was at when it
@@ -21,7 +21,7 @@
 //!   dump, which Nsight Graphics reads beside it.
 //!
 //! Built only with the `aftermath` feature. The library is looked for in
-//! `VICTORYX_AFTERMATH_PATH`, else beside the program. Nothing is loaded
+//! `REVIVE_AFTERMATH_PATH`, else beside the program. Nothing is loaded
 //! without the switch. Not under Wine, where
 //! D3D12 is vkd3d-proton and not NVIDIA's driver: the library loads there
 //! and refuses to enable crash dumps (driver version not supported, in a
@@ -115,9 +115,9 @@ fn folder() -> Option<&'static PathBuf> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOLDER
         .get_or_init(|| {
-            let folder = std::env::var_os("VICTORYX_AFTERMATH").filter(|v| !v.is_empty())?;
+            let folder = std::env::var_os("REVIVE_AFTERMATH").filter(|v| !v.is_empty())?;
             if crate::host::on_wine() {
-                tracing::warn!("Aftermath (VICTORYX_AFTERMATH): not under Wine; off");
+                tracing::warn!("Aftermath (REVIVE_AFTERMATH): not under Wine; off");
                 return None;
             }
             Some(PathBuf::from(folder))
@@ -163,7 +163,7 @@ pub(crate) fn enable() {
         tracing::warn!(folder = %folder.display(), %error, "Aftermath: the dumps' folder cannot be made; off");
         return;
     }
-    let path = match std::env::var_os("VICTORYX_AFTERMATH_PATH").filter(|v| !v.is_empty()) {
+    let path = match std::env::var_os("REVIVE_AFTERMATH_PATH").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join(DLL),
         None => PathBuf::from(DLL),
     };
@@ -175,7 +175,7 @@ pub(crate) fn enable() {
         tracing::warn!(
             path = %path.display(),
             %error,
-            "Aftermath: the library did not load (VICTORYX_AFTERMATH_PATH names its folder, else it lies beside the program); off"
+            "Aftermath: the library did not load (REVIVE_AFTERMATH_PATH names its folder, else it lies beside the program); off"
         );
         return;
     }

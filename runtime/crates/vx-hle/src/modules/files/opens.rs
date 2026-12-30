@@ -11,7 +11,7 @@
 //!
 //! Every open with `NO_BUFFERING` is counted by whether it reads only or
 //! may write ([`count`]), so a log shows whether such opens happen in play
-//! at all. `VICTORYX_FILES_BUFFERED=1` (off by default until measured):
+//! at all. `REVIVE_FILES_BUFFERED=1` (off by default until measured):
 //! opens that only read lose `NO_BUFFERING` and gain
 //! `FILE_FLAG_SEQUENTIAL_SCAN` unless `FILE_FLAG_RANDOM_ACCESS` is set. The
 //! bytes read are the same; buffered reads accept the sector-aligned
@@ -31,21 +31,21 @@ pub(super) const RANDOM_ACCESS: u32 = 0x1000_0000;
 pub(super) const SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 
 /// Whether the title's opens for reading go through the file cache
-/// ([`flags_for`]): `VICTORYX_FILES_BUFFERED`, read once.
+/// ([`flags_for`]): `REVIVE_FILES_BUFFERED`, read once.
 pub(super) fn buffered() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asked(std::env::var("VICTORYX_FILES_BUFFERED").ok().as_deref());
+        let on = asked(std::env::var("REVIVE_FILES_BUFFERED").ok().as_deref());
         if on {
             tracing::info!(
-                "files: the title's opens for reading go through the file cache (VICTORYX_FILES_BUFFERED=1)"
+                "files: the title's opens for reading go through the file cache (REVIVE_FILES_BUFFERED=1)"
             );
         }
         on
     })
 }
 
-/// Whether `VICTORYX_FILES_BUFFERED`'s value turns it on: `1`, `on`,
+/// Whether `REVIVE_FILES_BUFFERED`'s value turns it on: `1`, `on`,
 /// `true` or `yes`, padding and case ignored.
 fn asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -97,7 +97,7 @@ pub(super) fn count(access: u32, flags: u32, given: u32) {
             access = format_args!("{access:#x}"),
             flags = format_args!("{flags:#x}"),
             given = format_args!("{given:#x}"),
-            "files: the title's opens with FILE_FLAG_NO_BUFFERING so far (VICTORYX_FILES_BUFFERED gives the \
+            "files: the title's opens with FILE_FLAG_NO_BUFFERING so far (REVIVE_FILES_BUFFERED gives the \
              read-only ones the file cache)"
         );
     }

@@ -1,7 +1,7 @@
 //! Dedicated Opus/APU worker pool (adapted from `skuza-oss/vodka` `24c529a` and
 //! `3ab56a9`, GPL-3.0-or-later).
 //!
-//! `VICTORYX_AUDIO_LOGICAL_CAP` limits only pool sizing. `VICTORYX_AUDIO_TIMING=1`
+//! `REVIVE_AUDIO_LOGICAL_CAP` limits only pool sizing. `REVIVE_AUDIO_TIMING=1`
 //! instruments queue/work latency without touching clocks on the normal path.
 
 use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
@@ -14,14 +14,14 @@ fn timing_flag(value: Option<&str>) -> bool {
 
 fn timing_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| timing_flag(std::env::var("VICTORYX_AUDIO_TIMING").ok().as_deref()))
+    *ENABLED.get_or_init(|| timing_flag(std::env::var("REVIVE_AUDIO_TIMING").ok().as_deref()))
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Pool {
     Apu,
     /// The DSP's convolution reverb (`super::super::dsp`,
-    /// `VICTORYX_DSP_ASYNC`): threads `vx-dsp-N`.
+    /// `REVIVE_DSP_ASYNC`): threads `vx-dsp-N`.
     Dsp,
 }
 
@@ -58,7 +58,7 @@ impl Config {
         CONFIG.get_or_init(|| {
             // Default to one worker if the OS cannot report a count.
             let available = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let cap = std::env::var("VICTORYX_AUDIO_LOGICAL_CAP").ok();
+            let cap = std::env::var("REVIVE_AUDIO_LOGICAL_CAP").ok();
             let config = Self::parse(available, cap.as_deref(), timing_enabled());
             if config.timing || cap.is_some() {
                 tracing::info!(

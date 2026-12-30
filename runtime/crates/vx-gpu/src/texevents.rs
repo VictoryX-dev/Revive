@@ -125,7 +125,7 @@ fn upload_ring_cap(uma: bool, tight: bool, over_budget: bool) -> usize {
 }
 
 /// [`upload_ring_cap`] with `held`, the most arenas in use at once lately
-/// ([`Peak`]; 0 with `VICTORYX_UPLOAD_HOLD_S=0`): room for that many when
+/// ([`Peak`]; 0 with `REVIVE_UPLOAD_HOLD_S=0`): room for that many when
 /// card memory is neither short nor over budget, so the next burst finds
 /// them parked instead of making them again.
 fn ring_cap_for(uma: bool, tight: bool, over_budget: bool, held: usize) -> usize {
@@ -146,7 +146,7 @@ const MOST_HELD: usize = (BOUND / ARENA) as usize;
 /// before `QUEUE` is taken.
 static HELD_ARENAS: AtomicUsize = AtomicUsize::new(0);
 
-/// `VICTORYX_UPLOAD_HOLD_S`: for how long (s) the most upload arenas in use
+/// `REVIVE_UPLOAD_HOLD_S`: for how long (s) the most upload arenas in use
 /// at once is remembered, so an idle trim keeps that many instead of one.
 /// An area change or an aim burst then cuts from parked arenas instead of
 /// making up to three fresh 32 MiB buffers (a driver call and the OS zeroing
@@ -157,14 +157,14 @@ static HELD_ARENAS: AtomicUsize = AtomicUsize::new(0);
 fn upload_hold_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| {
-        let raw = std::env::var("VICTORYX_UPLOAD_HOLD_S").ok();
+        let raw = std::env::var("REVIVE_UPLOAD_HOLD_S").ok();
         let s = hold_seconds(raw.as_deref());
-        tracing::info!("texture events: upload arenas of a burst held {s} s (VICTORYX_UPLOAD_HOLD_S)");
+        tracing::info!("texture events: upload arenas of a burst held {s} s (REVIVE_UPLOAD_HOLD_S)");
         s * 1000
     })
 }
 
-/// The seconds of `VICTORYX_UPLOAD_HOLD_S`: 300 unset or unreadable.
+/// The seconds of `REVIVE_UPLOAD_HOLD_S`: 300 unset or unreadable.
 fn hold_seconds(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300).min(3600)
 }
@@ -916,7 +916,7 @@ fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
 
 /// A slot is made of a registry texture only with a host view older than
 /// every list on the card: under Wine on NVIDIA (`VendorId == 0x10de`), or
-/// with `VICTORYX_VIEW_AGE=1` ([`view_age_mode`]). Ported from
+/// with `REVIVE_VIEW_AGE=1` ([`view_age_mode`]). Ported from
 /// larpcity/larp#5655 (GPL-3.0-or-later) and scoped to NVIDIA under Wine so
 /// native Windows and AMD/RADV under Proton stay unaffected by default.
 ///
@@ -945,7 +945,7 @@ pub(crate) fn view_age() -> bool {
 /// GPUs under Wine by default).
 const VIEW_AGE_UNWATCHED: u8 = 0;
 /// [`view_age_mode`]: view ages are counted, nothing is held
-/// (`VICTORYX_VIEW_AGE=0`, for an A/B).
+/// (`REVIVE_VIEW_AGE=0`, for an A/B).
 const VIEW_AGE_COUNTED: u8 = 1;
 /// [`view_age_mode`]: views are made ahead and slots wait for them.
 const VIEW_AGE_HELD: u8 = 2;
@@ -956,18 +956,18 @@ pub(crate) fn view_age_mode() -> u8 {
     *MODE.get_or_init(|| {
         let wine = crate::host::on_wine();
         let nvidia = wine && crate::host::host().is_some_and(crate::host::Host::is_nvidia);
-        view_age_mode_of(std::env::var_os("VICTORYX_VIEW_AGE").as_deref(), wine, nvidia)
+        view_age_mode_of(std::env::var_os("REVIVE_VIEW_AGE").as_deref(), wine, nvidia)
     })
 }
 
-/// The mode for `VICTORYX_VIEW_AGE`'s value, whether we run under Wine, and
+/// The mode for `REVIVE_VIEW_AGE`'s value, whether we run under Wine, and
 /// whether the host GPU is NVIDIA: held under Wine on NVIDIA, unwatched on
 /// native Windows and non-NVIDIA GPUs. An off word (`vx_core::switch`:
 /// `0`, `off`, `false`, `no`) counts only, an on word holds; unset, empty
 /// or any other value (warned of) leaves the platform's default.
 fn view_age_mode_of(var: Option<&std::ffi::OsStr>, wine: bool, nvidia: bool) -> u8 {
     const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
-    match vx_core::switch::word_in("VICTORYX_VIEW_AGE", var, &WORDS) {
+    match vx_core::switch::word_in("REVIVE_VIEW_AGE", var, &WORDS) {
         Some("0" | "off" | "false" | "no") => VIEW_AGE_COUNTED,
         Some(_) => VIEW_AGE_HELD,
         None if wine && nvidia => VIEW_AGE_HELD,
@@ -1086,7 +1086,7 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
-    /// With `VICTORYX_TEXEVENTS_SHOWN_BIT=1`: the counts per bucket of the
+    /// With `REVIVE_TEXEVENTS_SHOWN_BIT=1`: the counts per bucket of the
     /// slots it knows ([`shown_slots`]), kept in every step that changes
     /// [`Registry::has_slot`]. A field rather than the global read in each
     /// step, so a test's registry keeps counts of its own and the property
@@ -1602,7 +1602,7 @@ fn texture_shards() -> &'static [Arc<Shard>] {
     static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
     POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let raw = std::env::var("VICTORYX_TEXEVENT_THREADS").ok();
+        let raw = std::env::var("REVIVE_TEXEVENT_THREADS").ok();
         let count = texevent_threads_for(logical, raw.as_deref());
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {
@@ -1623,7 +1623,7 @@ fn texture_shards() -> &'static [Arc<Shard>] {
         } else {
             tracing::info!(
                 workers = shards.len(),
-                "texture events: FIFO address-sharded worker pool started (VICTORYX_TEXEVENT_THREADS)"
+                "texture events: FIFO address-sharded worker pool started (REVIVE_TEXEVENT_THREADS)"
             );
         }
         shards
@@ -1672,7 +1672,7 @@ struct Queue {
     ring: Vec<Arena>,
     /// An arena is being made, by a cut short of room or ahead of need by
     /// the arena thread ([`make_ahead`]); only with
-    /// `VICTORYX_UPLOAD_ARENA_AHEAD` ([`arena_ahead`]).
+    /// `REVIVE_UPLOAD_ARENA_AHEAD` ([`arena_ahead`]).
     making: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
@@ -1744,7 +1744,7 @@ impl Queue {
 
     /// Who may read the upload for a DirectStorage fill of the entry at
     /// `address` showing `hosted`, the bytes in already
-    /// (`VICTORYX_STORAGE_WRITES_AHEAD`); `None`: none is needed.
+    /// (`REVIVE_STORAGE_WRITES_AHEAD`); `None`: none is needed.
     ///
     /// The texture thread may read it, unless the newest upload queued for
     /// the texture is the drain's only: that one is a write of ours told
@@ -1954,7 +1954,7 @@ pub(crate) fn trim_uploads(now_ms: u64) {
 
 /// At most once a second, and only when upload arenas were made or trimmed
 /// since the last one, a line with the ring's counts, so an A/B of
-/// `VICTORYX_UPLOAD_HOLD_S` sees the fresh arenas an area change makes.
+/// `REVIVE_UPLOAD_HOLD_S` sees the fresh arenas an area change makes.
 fn upload_ring_line(now_ms: u64) {
     static LAST: Mutex<(u64, [u64; 3])> = Mutex::new((0, [0; 3]));
     let Some(mut last) = LAST.try_lock() else { return };
@@ -1991,7 +1991,7 @@ fn upload_ring_line(now_ms: u64) {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 ///
-/// With `VICTORYX_UPLOAD_ARENA_AHEAD=1` ([`arena_ahead`]) one thread makes
+/// With `REVIVE_UPLOAD_ARENA_AHEAD=1` ([`arena_ahead`]) one thread makes
 /// an arena while the others short of room wait for it ([`ARENA_MADE`]),
 /// and a cut past a quarter of the arena has the next one made in the
 /// background ([`make_ahead`]).
@@ -2082,7 +2082,7 @@ const ARENA_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(10
 /// Woken when an arena being made ([`Queue::making`]) is there, or failed.
 static ARENA_MADE: Condvar = Condvar::new();
 
-/// `VICTORYX_UPLOAD_ARENA_AHEAD=1`: a new upload arena is made by one
+/// `REVIVE_UPLOAD_ARENA_AHEAD=1`: a new upload arena is made by one
 /// thread while the others short of room wait, and the next one in the
 /// background once a quarter of the current one is cut, so a burst of
 /// texture uploads at an area change does not stop for a 32 MiB creation
@@ -2093,9 +2093,9 @@ static ARENA_MADE: Condvar = Condvar::new();
 fn arena_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_UPLOAD_ARENA_AHEAD");
+        let on = vx_core::switch::on_unless_off("REVIVE_UPLOAD_ARENA_AHEAD");
         if on {
-            tracing::info!("texture events: upload arenas made ahead, one maker at a time (VICTORYX_UPLOAD_ARENA_AHEAD)");
+            tracing::info!("texture events: upload arenas made ahead, one maker at a time (REVIVE_UPLOAD_ARENA_AHEAD)");
         }
         on
     })
@@ -2790,7 +2790,7 @@ pub(crate) fn not_shown(handle: u64) {
     not_held(handle);
 }
 
-/// `VICTORYX_TEXEVENTS_SHOWN_BIT=1`: which title slots the registry may know
+/// `REVIVE_TEXEVENTS_SHOWN_BIT=1`: which title slots the registry may know
 /// ([`Registry::has_slot`]), kept beside it so a slot's overwrite or teardown
 /// that names a slot it cannot know (most of them: buffer views, samplers,
 /// textures of no event) skips the registry's write lock, which every
@@ -2823,9 +2823,9 @@ mod shown_slots {
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = vx_core::switch::on_unless_off("VICTORYX_TEXEVENTS_SHOWN_BIT");
+            let on = vx_core::switch::on_unless_off("REVIVE_TEXEVENTS_SHOWN_BIT");
             if on {
-                tracing::info!("texture events: slots the registry cannot know skip its lock (VICTORYX_TEXEVENTS_SHOWN_BIT)");
+                tracing::info!("texture events: slots the registry cannot know skip its lock (REVIVE_TEXEVENTS_SHOWN_BIT)");
             }
             on
         })
@@ -3886,7 +3886,7 @@ pub(crate) fn ours(at: usize, len: usize) {
 
 /// [`ours`] for a DirectStorage request's fill of title memory, told once
 /// its bytes are in (`crate::watch::storage_wrote`). With
-/// `VICTORYX_STORAGE_WRITES_AHEAD=1` ([`storage_writes_ahead`]) the texture
+/// `REVIVE_STORAGE_WRITES_AHEAD=1` ([`storage_writes_ahead`]) the texture
 /// thread may read, detile and upload what it filled as it lands
 /// ([`Queue::storage_read_by`]), instead of the next drain, on the frame's
 /// path, doing it all: an area change's burst of fills then costs the
@@ -3901,7 +3901,7 @@ pub(crate) fn storage_ours(at: usize, len: usize) {
 
 /// DirectStorage fills given to the texture thread, and those whose
 /// texture's newest upload, not begun, reads them already (none queued),
-/// with `VICTORYX_STORAGE_WRITES_AHEAD`.
+/// with `REVIVE_STORAGE_WRITES_AHEAD`.
 static STORAGE_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// At most once a second, while fills come: [`STORAGE_READS`] since the last.
@@ -3921,14 +3921,14 @@ fn storage_line() {
     }
 }
 
-/// `VICTORYX_STORAGE_WRITES_AHEAD`: read once.
+/// `REVIVE_STORAGE_WRITES_AHEAD`: read once.
 fn storage_writes_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_STORAGE_WRITES_AHEAD")
+        let on = std::env::var("REVIVE_STORAGE_WRITES_AHEAD")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!("texture events: DirectStorage fills read by the texture thread (VICTORYX_STORAGE_WRITES_AHEAD)");
+            tracing::info!("texture events: DirectStorage fills read by the texture thread (REVIVE_STORAGE_WRITES_AHEAD)");
         }
         on
     })
@@ -6545,7 +6545,7 @@ mod release_accounting_tests {
         }
     }
 
-    /// `VICTORYX_TEXEVENTS_SHOWN_BIT`: a slot the registry knows keeps its
+    /// `REVIVE_TEXEVENTS_SHOWN_BIT`: a slot the registry knows keeps its
     /// bucket above 0 from its note until it is forgotten, through a release
     /// that moves it to `lingering`; a neighbour in another bucket skips the
     /// lock; a slot in the same bucket takes it.
@@ -6753,7 +6753,7 @@ mod release_accounting_tests {
         assert_eq!(r.by_address[&at], [copy, own]);
     }
 
-    /// `VICTORYX_TEXEVENTS_SHOWN_BIT` on the registry's own steps: after
+    /// `REVIVE_TEXEVENTS_SHOWN_BIT` on the registry's own steps: after
     /// every step that changes the slots it knows (a show, a show again of
     /// the same slot, a show of a view not the registry's, a release moving
     /// slots to `lingering`, a linger ending on its texture or on another,
@@ -6966,7 +6966,7 @@ mod release_accounting_tests {
         worker2.join().unwrap();
     }
 
-    /// `VICTORYX_STORAGE_WRITES_AHEAD`: a fill goes to the texture thread
+    /// `REVIVE_STORAGE_WRITES_AHEAD`: a fill goes to the texture thread
     /// unless the texture's newest upload is the drain's only; none is
     /// queued while the newest at the same address has not begun its read.
     #[test]
@@ -7093,7 +7093,7 @@ mod release_accounting_tests {
         let (_cut, spares) = q2.cut(512, Some(extra), t0 + 1, 0).expect("cut recycles ring");
         assert!(spares[0].is_some() && spares[1].is_some(), "both displaced arenas must return for off-lock drop");
 
-        // With a hold (`VICTORYX_UPLOAD_HOLD_S`), a burst that had four arenas
+        // With a hold (`REVIVE_UPLOAD_HOLD_S`), a burst that had four arenas
         // in use keeps three idle after the idle timeout, not one.
         const HOLD: u64 = 300_000;
         let mut q3 = Queue {

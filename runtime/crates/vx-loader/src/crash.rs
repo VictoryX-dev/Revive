@@ -112,7 +112,7 @@ pub fn report_crashes() {
         SetUnhandledExceptionFilter(Some(filter));
     }
     // The thread that ends a crashed process whose own handler hangs
-    // (`VICTORYX_CRASH_EXIT_S`), made now: in a crash it could not be.
+    // (`REVIVE_CRASH_EXIT_S`), made now: in a crash it could not be.
     crate::crash_exit::start();
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
@@ -395,12 +395,12 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
         && record.ExceptionInformation[1] == 0
 }
 
-/// `VICTORYX_STACKS_AT_KILL=1`: on the first such write, every other thread's
+/// `REVIVE_STACKS_AT_KILL=1`: on the first such write, every other thread's
 /// stack, to name what the frame loop was stuck in.
 fn stacks_at_kill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    *ON.get_or_init(|| std::env::var_os("VICTORYX_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("REVIVE_STACKS_AT_KILL").is_some_and(|v| v == "1"))
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 

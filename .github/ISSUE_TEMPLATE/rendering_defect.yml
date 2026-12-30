@@ -46,7 +46,7 @@ body:
     id: ab
     attributes:
       label: Switches tried (A/B)
-      description: VICTORYX_* switches you turned on or off and whether the defect changed.
+      description: REVIVE_* switches you turned on or off and whether the defect changed.
       render: text
   - type: textarea
     id: system

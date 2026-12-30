@@ -131,7 +131,7 @@ impl Driver {
 }
 
 /// The in-process retention cap tests give their stores: the default's,
-/// whatever `VICTORYX_PIPELINE_BLOBS_MEMORY_MB` says in the environment.
+/// whatever `REVIVE_PIPELINE_BLOBS_MEMORY_MB` says in the environment.
 const CAP: u64 = RETAINED_MB_DEFAULT << 20;
 
 fn disk(root: &Path, identity: WindowsIdentity) -> Store {

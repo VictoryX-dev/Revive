@@ -123,7 +123,7 @@ fn parse_without_auto_exposure(value: Option<&str>) -> bool {
 
 fn without_auto_exposure() -> bool {
     *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
-        parse_without_auto_exposure(std::env::var("VICTORYX_FSR_AUTO_EXPOSURE").ok().as_deref())
+        parse_without_auto_exposure(std::env::var("REVIVE_FSR_AUTO_EXPOSURE").ok().as_deref())
     })
 }
 
@@ -137,7 +137,7 @@ fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
 
 fn pre_exposure_override() -> Option<f32> {
     *PRE_EXPOSURE
-        .get_or_init(|| parse_pre_exposure(std::env::var("VICTORYX_FSR_PRE_EXPOSURE").ok().as_deref()))
+        .get_or_init(|| parse_pre_exposure(std::env::var("REVIVE_FSR_PRE_EXPOSURE").ok().as_deref()))
 }
 
 /// Sanitizes `preExposure` per `ffx_upscale.h` ("must be > 0.0f").
@@ -164,11 +164,11 @@ fn apply_key_value_overrides(library: ffx::Library, context: &mut ffx::Context) 
         return;
     }
     const KEYS: [(&str, u64, f32, f32); 5] = [
-        ("VICTORYX_FSR_VELOCITY_FACTOR", ffx::CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR, 0.0, 1.0),
-        ("VICTORYX_FSR_REACTIVE_SCALE", ffx::CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE, 0.0, 16.0),
-        ("VICTORYX_FSR_SHADING_CHANGE_SCALE", ffx::CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE, 0.0, 16.0),
-        ("VICTORYX_FSR_ACCUMULATION_ADDED", ffx::CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME, 0.0, 1.0),
-        ("VICTORYX_FSR_MIN_DISOCCLUSION", ffx::CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION, -1.0, 1.0),
+        ("REVIVE_FSR_VELOCITY_FACTOR", ffx::CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR, 0.0, 1.0),
+        ("REVIVE_FSR_REACTIVE_SCALE", ffx::CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE, 0.0, 16.0),
+        ("REVIVE_FSR_SHADING_CHANGE_SCALE", ffx::CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE, 0.0, 16.0),
+        ("REVIVE_FSR_ACCUMULATION_ADDED", ffx::CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME, 0.0, 1.0),
+        ("REVIVE_FSR_MIN_DISOCCLUSION", ffx::CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION, -1.0, 1.0),
     ];
     for (env, key, min, max) in KEYS {
         let Ok(raw) = std::env::var(env) else { continue };
@@ -396,7 +396,7 @@ fn create_context_with_fallback(
             tracing::warn!(
                 result,
                 requested,
-                "FSR: pinned upscaler version (VICTORYX_FSR_VERSION) was refused; retrying with the runtime's default"
+                "FSR: pinned upscaler version (REVIVE_FSR_VERSION) was refused; retrying with the runtime's default"
             );
             link_create_chain(backend, version_desc, None);
             create_header.next = backend as *mut Header;
@@ -468,7 +468,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     let env_version = (library == ffx::Library::Amd)
-        .then(|| std::env::var("VICTORYX_FSR_VERSION").ok())
+        .then(|| std::env::var("REVIVE_FSR_VERSION").ok())
         .flatten();
     let requested = env_version.as_deref().map(str::trim).unwrap_or("");
     let mut override_desc = if !requested.is_empty() {
@@ -479,7 +479,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
                     requested,
                     selected = %selected,
                     id = format_args!("{id:#x}"),
-                    "FSR: overriding upscaler version (VICTORYX_FSR_VERSION)"
+                    "FSR: overriding upscaler version (REVIVE_FSR_VERSION)"
                 );
                 Some(ffx::OverrideVersion {
                     header: Header::new(ffx::OVERRIDE_VERSION),
@@ -493,7 +493,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
                     tracing::warn!(
                         requested,
                         ?names,
-                        "FSR: VICTORYX_FSR_VERSION names no version the runtime offers; its own pick is made (said once)"
+                        "FSR: REVIVE_FSR_VERSION names no version the runtime offers; its own pick is made (said once)"
                     );
                 });
                 None
@@ -815,7 +815,7 @@ pub(crate) fn dispatch(
             crate::dlssfg::missed_upscale(Some(title_list));
             return;
         };
-        // Time the dispatch as its own zone in the `VICTORYX_CARD_TIMES` sums.
+        // Time the dispatch as its own zone in the `REVIVE_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         let states = title.resources.map(|r| r.state);

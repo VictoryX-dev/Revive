@@ -110,7 +110,7 @@
 //! host texture of a description and first level is one shape,
 //! `crate::texevents::handle_shape`; the kind and `shifted` change only
 //! where the read's bytes lie, which the detiling undoes). That is a
-//! premise, checked by `VICTORYX_KEPT_CHECK` ([`kept_check`]).
+//! premise, checked by `REVIVE_KEPT_CHECK` ([`kept_check`]).
 //!
 //! The store ([`Store`], under the handles' lock) indexes every complete
 //! such texture on the card by its name, with its users: the handles that
@@ -155,7 +155,7 @@
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first (with
-//! `VICTORYX_TEX_KEEP_HOT`, the ones never taken back before the ones taken
+//! `REVIVE_TEX_KEEP_HOT`, the ones never taken back before the ones taken
 //! back: [`KeepHot`]; the same bytes go either way) until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
@@ -226,7 +226,7 @@
 //! name; a name found with another description than the change's (the name
 //! does not name one texture); a read made for a change answered from the
 //! store; levels detiled again that differ from what filled the found
-//! texture (`VICTORYX_KEPT_CHECK`); no budget reported for the card.
+//! texture (`REVIVE_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -435,7 +435,7 @@ struct Buffer {
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
 ///
-/// With [`read_pool`] active (`VICTORYX_MIPS_READ_POOL`: auto-enabled on
+/// With [`read_pool`] active (`REVIVE_MIPS_READ_POOL`: auto-enabled on
 /// `> 16 GiB` RAM hosts, `=1` forced on, `=0` off) the bytes are a block of
 /// a power-of-two size class taken back from an earlier buffer where one is
 /// idle, and given back at the end; when off, zeroed bytes of their own,
@@ -487,7 +487,7 @@ impl Drop for Memory {
     }
 }
 
-/// `VICTORYX_MIPS_READ_POOL` (unset or `auto`: enabled on `> 16 GiB` RAM hosts;
+/// `REVIVE_MIPS_READ_POOL` (unset or `auto`: enabled on `> 16 GiB` RAM hosts;
 /// `=1` / `on`: forced on; `=0` / `off`: disabled): the blocks of mip handles'
 /// transient read buffers are kept when a buffer ends, by power-of-two size class from
 /// 4 KiB, up to 128 MiB of them idle, and the next buffer of the class takes
@@ -557,7 +557,7 @@ mod read_pool {
         }
         tracing::warn!(
             value = raw,
-            "VICTORYX_MIPS_READ_POOL: unknown value, falling back to auto (> 16 GiB RAM)"
+            "REVIVE_MIPS_READ_POOL: unknown value, falling back to auto (> 16 GiB RAM)"
         );
         auto()
     }
@@ -565,11 +565,11 @@ mod read_pool {
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let value = std::env::var("VICTORYX_MIPS_READ_POOL").ok();
+            let value = std::env::var("REVIVE_MIPS_READ_POOL").ok();
             let total_phys = super::host_memory_status().map(|(total, _, _)| total);
             let on = enabled_for(value.as_deref(), total_phys);
             if on {
-                tracing::info!("mips: transient read buffers kept for reuse (VICTORYX_MIPS_READ_POOL)");
+                tracing::info!("mips: transient read buffers kept for reuse (REVIVE_MIPS_READ_POOL)");
             }
             on
         })
@@ -1899,12 +1899,12 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
-/// `VICTORYX_WHOLE_LEVELS_STAY=0` (or `off`/`false`/`no`) lets a streaming mip
+/// `REVIVE_WHOLE_LEVELS_STAY=0` (or `off`/`false`/`no`) lets a streaming mip
 /// change with missing pieces replace a complete texture, as before; on by
 /// default (ported from `iamsandakelum/ravana` `9606f6d8`, GPL-3.0-or-later).
 fn whole_levels_stay() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_whole_levels_stay(std::env::var("VICTORYX_WHOLE_LEVELS_STAY").ok().as_deref()))
+    *ON.get_or_init(|| parse_whole_levels_stay(std::env::var("REVIVE_WHOLE_LEVELS_STAY").ok().as_deref()))
 }
 
 fn parse_whole_levels_stay(value: Option<&str>) -> bool {
@@ -2198,7 +2198,7 @@ impl Store {
 
     /// `name`'s texture, of `bytes` on the card and with no users left, goes
     /// to the kept side at `frame` (not trimmed here). With `hot`
-    /// (`VICTORYX_TEX_KEEP_HOT`, [`KeepHot`]) one taken back before is kept
+    /// (`REVIVE_TEX_KEEP_HOT`, [`KeepHot`]) one taken back before is kept
     /// on the hot side of the keys, dropped after the others.
     fn keep(&mut self, name: Name, bytes: u64, hot: bool, frame: u64) {
         let Some(s) = self.by_name.get_mut(&name) else { return };
@@ -2212,7 +2212,7 @@ impl Store {
     }
 
     /// Drops kept textures in [`Store::drop_next`]'s order (least recently
-    /// kept first unless `VICTORYX_TEX_KEEP_HOT`), until the host
+    /// kept first unless `REVIVE_TEX_KEEP_HOT`), until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
@@ -2235,7 +2235,7 @@ impl Store {
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || {
-                "the system reports no budget for the card's memory: nothing is kept, or up to VICTORYX_KEPT_MIPS_MB if set"
+                "the system reports no budget for the card's memory: nothing is kept, or up to REVIVE_KEPT_MIPS_MB if set"
                     .into()
             });
             let cap = kept_cap();
@@ -2293,7 +2293,7 @@ impl Store {
 
     /// The next kept texture leaves the store (counted): its bytes, none
     /// with nothing kept. The least recently kept one; with `hot`
-    /// (`VICTORYX_TEX_KEEP_HOT`, [`KeepHot`]) in [`victim`]'s order, which
+    /// (`REVIVE_TEX_KEEP_HOT`, [`KeepHot`]) in [`victim`]'s order, which
     /// drops the ones never taken back before the ones taken back (the bytes
     /// kept are the same either way: only which textures go changes). Its
     /// `Arc<Hosted>` is pushed to `self.evicted` so D3D12 COM teardown runs
@@ -2342,14 +2342,14 @@ fn counted_free_for(over_target: bool, going: u64, texheap_bytes: Option<[u64; 2
     Some(free.saturating_add(going))
 }
 
-/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): the keys of [`Store::kept`] at or
+/// `REVIVE_TEX_KEEP_HOT` ([`KeepHot`]): the keys of [`Store::kept`] at or
 /// over this are of textures taken back at least once (hot), under it of
 /// the others (cold); each side in the order they were kept. The tick never
 /// reaches it. Ported from victory-bogdy V2.7.0 (ByBogdy; `BOGDY_TEX_KEEP_HOT`,
 /// V2.6.0), GPL-3.0-only.
 const HOT_BIT: u64 = 1 << 63;
 
-/// `VICTORYX_TEX_KEEP_HOT`: how long a cold (never taken back) kept texture
+/// `REVIVE_TEX_KEEP_HOT`: how long a cold (never taken back) kept texture
 /// counts as recent, in title frames (600: 10 s at 60 fps, longer at fewer
 /// frames a second, as in victory-bogdy): a recent cold one is dropped
 /// before a hot one only once no older texture of either side is left
@@ -2360,7 +2360,7 @@ const KEEP_HOT_COLD_FRAMES: u64 = 10 * 60;
 /// [`KeepHot`]'s default time for a taken-back texture, in seconds.
 const KEEP_HOT_SECS: u64 = 60;
 
-/// `VICTORYX_TEX_KEEP_HOT` (off by default): the trims of the kept mip
+/// `REVIVE_TEX_KEEP_HOT` (off by default): the trims of the kept mip
 /// textures (module comment, "Kept textures") drop one never taken back from
 /// the kept side before one taken back (kept up to 3600 title frames ago: 60 s
 /// at 60 fps, longer at fewer frames a second), so the textures
@@ -2399,22 +2399,22 @@ fn parse_keep_hot(value: Option<&str>) -> Option<KeepHot> {
 fn keep_hot() -> Option<KeepHot> {
     static HOT: OnceLock<Option<KeepHot>> = OnceLock::new();
     *HOT.get_or_init(|| {
-        let value = std::env::var("VICTORYX_TEX_KEEP_HOT").ok();
+        let value = std::env::var("REVIVE_TEX_KEEP_HOT").ok();
         let hot = parse_keep_hot(value.as_deref());
         if let Some(h) = hot {
             tracing::info!(
                 hot_frames = h.frames,
                 "kept mip textures: the ones taken back are dropped last, the bytes kept unchanged \
-                 (VICTORYX_TEX_KEEP_HOT)"
+                 (REVIVE_TEX_KEEP_HOT)"
             );
         } else if value.is_some() {
-            tracing::info!("kept mip textures: least recently kept dropped first (VICTORYX_TEX_KEEP_HOT off)");
+            tracing::info!("kept mip textures: least recently kept dropped first (REVIVE_TEX_KEEP_HOT off)");
         }
         hot
     })
 }
 
-/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): the key of the kept texture to drop
+/// `REVIVE_TEX_KEEP_HOT` ([`KeepHot`]): the key of the kept texture to drop
 /// next, and whether it was kept less than `recent_frames` ago. Keys under
 /// [`HOT_BIT`] are cold, the rest hot; `kept_at` gives the frame a texture
 /// was kept at. In this order: the oldest cold one kept `recent_frames` ago
@@ -2605,7 +2605,7 @@ struct KeptCap {
     ceiling: Option<u64>,
 }
 
-/// `VICTORYX_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// `REVIVE_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 /// On a UMA host (`crate::host::uma_opt`) with no number given there is
 /// instead a ceiling of [`DEFAULT_UMA_KEPT_MIPS_MB`] (shared memory the PC
 /// needs too); `none`, `off` or `unlimited` remove it. Ported from
@@ -2650,14 +2650,14 @@ fn kept_cap() -> KeptCap {
         return cap;
     }
     if crate::host::host_if_initialized().is_none() {
-        return effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), false, small_host_ram());
+        return effective_kept_cap(std::env::var("REVIVE_KEPT_MIPS_MB").ok().as_deref(), false, small_host_ram());
     }
     *CAP.get_or_init(|| {
         let uma = crate::host::uma_opt();
         let small_ram = small_host_ram();
-        let cap = effective_kept_cap(std::env::var("VICTORYX_KEPT_MIPS_MB").ok().as_deref(), uma, small_ram);
+        let cap = effective_kept_cap(std::env::var("REVIVE_KEPT_MIPS_MB").ok().as_deref(), uma, small_ram);
         if let Some(bytes) = cap.explicit {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (VICTORYX_KEPT_MIPS_MB)");
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (REVIVE_KEPT_MIPS_MB)");
         } else if let Some(bytes) = cap.ceiling {
             tracing::info!(
                 mb = bytes >> 20,
@@ -2674,7 +2674,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
-/// The kept-mips cap for `value` (`VICTORYX_KEPT_MIPS_MB`): its megabytes as
+/// The kept-mips cap for `value` (`REVIVE_KEPT_MIPS_MB`): its megabytes as
 /// the explicit cap; none for `none` / `off` / `unlimited`; else a ceiling of
 /// [`DEFAULT_SMALL_RAM_KEPT_MIPS_MB`] on `<= 16 GiB` RAM hosts or
 /// [`DEFAULT_UMA_KEPT_MIPS_MB`] on UMA hosts. Ported from neon-agi/tequila
@@ -2719,7 +2719,7 @@ mod kept_cap_tests {
     #[test]
     fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
         assert_eq!(kept_limit(None, None, None), 0);
-        // VICTORYX_KEPT_MIPS_MB still takes precedence (#2470 item 7).
+        // REVIVE_KEPT_MIPS_MB still takes precedence (#2470 item 7).
         assert_eq!(kept_limit(None, Some(256 << 20), None), 256 << 20);
         assert_eq!(kept_limit(None, Some(0), None), 0);
     }
@@ -2835,7 +2835,7 @@ pub(crate) fn submission() {
     let _ = try_trim(&MIPS, &LAST_TRIM_FRAME, frame);
 }
 
-/// Diagnostics builds with `VICTORYX_KEPT_CHECK=1` (read once): a change
+/// Diagnostics builds with `REVIVE_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled
 /// the found texture there ([`Stored::hashes`], made at its fill and
@@ -2845,7 +2845,7 @@ fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORYX_KEPT_CHECK").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("REVIVE_KEPT_CHECK").is_some_and(|v| v == "1"))
     }
     #[cfg(not(feature = "diagnostics"))]
     false
@@ -3111,7 +3111,7 @@ fn cached_staged_cap() -> usize {
 fn async_loaded_detile() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("VICTORYX_ASYNC_LOADED_DETILE")
+        !std::env::var("REVIVE_ASYNC_LOADED_DETILE")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
@@ -3614,15 +3614,15 @@ pub(crate) fn sent_all(handles: &[u64]) {
     });
 }
 
-/// `VICTORYX_MIPS_SENT_BATCH`: [`sent_all`] at the drain (default), or `0`
+/// `REVIVE_MIPS_SENT_BATCH`: [`sent_all`] at the drain (default), or `0`
 /// for one [`sent`] per handle as before. Read once.
 pub(crate) fn sent_batched() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let off = std::env::var("VICTORYX_MIPS_SENT_BATCH")
+        let off = std::env::var("REVIVE_MIPS_SENT_BATCH")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         if off {
-            tracing::info!("mips: sent handles marked one by one (VICTORYX_MIPS_SENT_BATCH=0)");
+            tracing::info!("mips: sent handles marked one by one (REVIVE_MIPS_SENT_BATCH=0)");
         }
         !off
     })
@@ -4212,7 +4212,7 @@ const PREMISE_NAMES: [&str; PREMISES] = [
     "a mip texture with no name (no file record for its texinfo, or the texinfo before its file's table): never kept",
     "a name found in the store with another description than the change's (the name does not name one texture)",
     "a read made for a change answered from the store",
-    "a piece of a found texture detiled again differs from what filled it (VICTORYX_KEPT_CHECK; expected 0)",
+    "a piece of a found texture detiled again differs from what filled it (REVIVE_KEPT_CHECK; expected 0)",
     "no budget reported for the card's memory (nothing is kept)",
 ];
 /// Since the start, in every build.
@@ -4276,7 +4276,7 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const KEPT_BACK: usize = 44;
-/// `VICTORYX_TEX_KEEP_HOT` ([`KeepHot`]): kept textures taken back from the hot
+/// `REVIVE_TEX_KEEP_HOT` ([`KeepHot`]): kept textures taken back from the hot
 /// side, hot ones dropped, and cold ones kept under 10 s ago dropped while hot
 /// ones stay.
 const KEPT_HOT_REUSED: usize = 45;
@@ -4430,7 +4430,7 @@ pub(crate) fn line(frames: f64) {
             if keep_hot().is_some() {
                 let hot = with_mips_read(|m| m.map_or(0, |m| m.store.kept.range(HOT_BIT..).count()));
                 tracing::debug!(
-                    "kept mip textures taken back before (VICTORYX_TEX_KEEP_HOT) per frame: taken back again {:.2}, \
+                    "kept mip textures taken back before (REVIVE_TEX_KEEP_HOT) per frame: taken back again {:.2}, \
                      dropped {:.2}; cold ones kept under 10 s ago dropped while these stay {:.2}; now {hot} of the \
                      {kept} kept",
                     c[KEPT_HOT_REUSED],

@@ -26,7 +26,7 @@
 //! decoded bytes; a result that does not fit is not stored (counted). One
 //! result per key waits there: the same one again, or one the store has, is
 //! not copied. The store stops taking entries at
-//! `VICTORYX_DSTORAGE_CACHE_GB` of data (256 by default).
+//! `REVIVE_DSTORAGE_CACHE_GB` of data (256 by default).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -39,12 +39,12 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
-/// `VICTORYX_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
+/// `REVIVE_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
 /// as well and the two compared.
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("VICTORYX_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+        && *CHECK.get_or_init(|| std::env::var_os("REVIVE_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
@@ -243,7 +243,7 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = parse_cap_bytes(std::env::var("VICTORYX_DSTORAGE_CACHE_GB").ok().as_deref());
+    let cap = parse_cap_bytes(std::env::var("REVIVE_DSTORAGE_CACHE_GB").ok().as_deref());
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
@@ -561,7 +561,7 @@ fn append_batch(
         if !FULL.swap(true, Relaxed) {
             tracing::debug!(
                 cap_gb = store.cap >> 30,
-                "dstorage store: full (VICTORYX_DSTORAGE_CACHE_GB); nothing more is stored"
+                "dstorage store: full (REVIVE_DSTORAGE_CACHE_GB); nothing more is stored"
             );
         }
         OVER_CAP.fetch_add(over_cap, Relaxed);

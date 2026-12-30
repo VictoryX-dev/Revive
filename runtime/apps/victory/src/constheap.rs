@@ -1,5 +1,5 @@
 //! A watch on the title's heap of per-instance shader constants
-//! (`VICTORYX_CONSTANT_HEAP_WATCH`).
+//! (`REVIVE_CONSTANT_HEAP_WATCH`).
 //!
 //! Every shader of a drawable takes its constant buffers from one heap: a
 //! lock-free bitmap allocator (title+0xF_9F00) over some 18 MiB of 16-byte
@@ -58,7 +58,7 @@ impl Free {
     }
 }
 
-/// `VICTORYX_CONSTANT_HEAP_WATCH`: on unless `0` or an off word.
+/// `REVIVE_CONSTANT_HEAP_WATCH`: on unless `0` or an off word.
 fn enabled(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
 }
@@ -128,7 +128,7 @@ fn say(lowest: Free) {
 
 /// Starts the watch on the image at `base`, if it is the retail build.
 pub fn install(hash: &str, base: usize) {
-    if !enabled(std::env::var("VICTORYX_CONSTANT_HEAP_WATCH").ok().as_deref()) {
+    if !enabled(std::env::var("REVIVE_CONSTANT_HEAP_WATCH").ok().as_deref()) {
         return;
     }
     if !hash.eq_ignore_ascii_case(KNOWN_BLAKE3) {

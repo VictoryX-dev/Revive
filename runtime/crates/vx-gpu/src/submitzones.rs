@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use vx_tracy::Zone;
 
 /// Diagnostics builds: each submission's stages timed on the CPU, and a submission whose
-/// stages took `VICTORYX_SLOW_SUBMIT_MS` (15 by default) or more logged with them, the
+/// stages took `REVIVE_SLOW_SUBMIT_MS` (15 by default) or more logged with them, the
 /// longest first (`slow submission stages`).
 #[cfg(feature = "diagnostics")]
 mod timed {
@@ -41,7 +41,7 @@ mod timed {
     fn threshold_ns() -> u64 {
         static MS: OnceLock<u64> = OnceLock::new();
         *MS.get_or_init(|| {
-            std::env::var("VICTORYX_SLOW_SUBMIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15)
+            std::env::var("REVIVE_SLOW_SUBMIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15)
         }) * 1_000_000
     }
 

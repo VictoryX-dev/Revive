@@ -1,7 +1,7 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
-//! The folder ([`folder`]) is `VICTORYX_SHADER_REPLACE=<folder>` when that is
+//! The folder ([`folder`]) is `REVIVE_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout), then the build tree's
 //! `target\shader-replace`, where the build compiles the replacements
@@ -40,7 +40,7 @@
 //! ([`without_translation`]).
 //!
 //! A program the folder has no file for may have a build in the shader pack
-//! ([`pack`], `shader-pack.bin`, `VICTORYX_SHADER_PACK`): its translation
+//! ([`pack`], `shader-pack.bin`, `REVIVE_SHADER_PACK`): its translation
 //! compiled ahead of time, taken as a file of the folder is. A file of the
 //! folder always wins over the pack's.
 
@@ -61,7 +61,7 @@ pub mod pack;
 
 /// Environment switch controlling the in-memory `!dx.precise` metadata strip
 /// for compute and pixel replacement shaders on AMD Radeon GPUs.
-const RADEON_FUSED_SWITCH: &str = "VICTORYX_RADEON_FUSED_REPLACE";
+const RADEON_FUSED_SWITCH: &str = "REVIVE_RADEON_FUSED_REPLACE";
 
 /// Replacement stages eligible for `!dx.precise` stripping.
 ///
@@ -73,7 +73,7 @@ fn radeon_fused_stage(stage: &str) -> bool {
     matches!(stage, "compute" | "pixel")
 }
 
-/// Parses `VICTORYX_RADEON_FUSED_REPLACE`: `1`/`on`/`true`/`yes` forces on,
+/// Parses `REVIVE_RADEON_FUSED_REPLACE`: `1`/`on`/`true`/`yes` forces on,
 /// `0`/`off`/`false`/`no` forces off, and unset/empty/`auto` follows `is_amd`.
 fn parse_radeon_fused_override(value: Option<&str>) -> Option<bool> {
     let raw = value?.trim();
@@ -104,9 +104,9 @@ fn radeon_fused_override() -> Option<bool> {
 /// replacement shaders to restore single-instruction fused FMA (`v_fma_f32` /
 /// `v_fmac_f32`) on AMD Radeon while keeping LLVM fast-math flags off.
 ///
-/// Reads `VICTORYX_RADEON_FUSED_REPLACE` once and resolves `host_is_amd()`
+/// Reads `REVIVE_RADEON_FUSED_REPLACE` once and resolves `host_is_amd()`
 /// dynamically so startup ordering (`open()` before host device init, or
-/// `VICTORYX_TRANSLATE_AS=rdna4`) always sees the active host vendor.
+/// `REVIVE_TRANSLATE_AS=rdna4`) always sees the active host vendor.
 pub(crate) fn radeon_fused_enabled() -> bool {
     radeon_fused_override().unwrap_or_else(vx_shader::emit::host_is_amd)
 }
@@ -455,7 +455,7 @@ static FUSED_MARKS: AtomicU64 = AtomicU64::new(0);
 
 /// The file `apps/victory/build.rs` writes into the folder with the kind of build its
 /// counting replacements were made for: `diagnostics` (their ray-tracing counters,
-/// `VICTORYX_RT_COUNTS`, compiled in) or `release` (compiled out). A folder made before
+/// `REVIVE_RT_COUNTS`, compiled in) or `release` (compiled out). A folder made before
 /// the counters could be compiled out has none, and counts.
 const COUNTS_MARKER: &str = "rt-counts.txt";
 
@@ -497,10 +497,10 @@ fn identity_with(pack: &[u8; 32]) -> [u8; 32] {
     // Whether `read` leaves the retired replacements out ([`RETIRED`]).
     hash.update(&[u8::from(retired_left_out())]);
     // Whether `!dx.precise` metadata is stripped in memory for compute/pixel replacements
-    // on AMD Radeon (`VICTORYX_RADEON_FUSED_REPLACE`).
+    // on AMD Radeon (`REVIVE_RADEON_FUSED_REPLACE`).
     hash.update(&[u8::from(radeon_fused_enabled())]);
     // The hashes `read` leaves to the translated game shaders.
-    let native = std::env::var("VICTORYX_NATIVE_SHADERS").unwrap_or_default();
+    let native = std::env::var("REVIVE_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
     native.sort_unstable();
     native.dedup();
@@ -634,7 +634,7 @@ pub(crate) fn is_packed(hash: &str, stage: &str) -> bool {
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
 /// has the portable heap's null, title-end and heap-view slots built in, so on
-/// the wide heap (`VICTORYX_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
+/// the wide heap (`REVIVE_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
 /// usable: without one the program is the translation's, as on `main`.
 fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
     if vx_shader::emit::view_heap_limit() == (1 << 21) - 1 {
@@ -705,7 +705,7 @@ pub fn open() -> Result<(), String> {
         .get_or_init(|| {
             if switched_off() {
                 tracing::info!(
-                    "shader replacements: off (VICTORYX_SHADER_REPLACE=0), every shader is the translation's"
+                    "shader replacements: off (REVIVE_SHADER_REPLACE=0), every shader is the translation's"
                 );
                 pack::open(None);
                 return Ok(HashMap::new());
@@ -723,14 +723,14 @@ pub fn open() -> Result<(), String> {
         .map_err(Clone::clone)
 }
 
-/// `VICTORYX_SHADER_REPLACE=0` (or `off`): no replacement is read and every
+/// `REVIVE_SHADER_REPLACE=0` (or `off`): no replacement is read and every
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
 fn switched_off() -> bool {
-    std::env::var("VICTORYX_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
+    std::env::var("REVIVE_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
 }
 
-/// Whether a `VICTORYX_SHADER_REPLACE` value is an off value: `0`, `off` or
+/// Whether a `REVIVE_SHADER_REPLACE` value is an off value: `0`, `off` or
 /// `none`, in any case, the spaces around it left out. (`OFF` was taken
 /// for a folder of that name, and `revive-runtime run` stopped at the start.)
 fn off_value(value: &str) -> bool {
@@ -738,7 +738,7 @@ fn off_value(value: &str) -> bool {
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
 
-/// The folder a `VICTORYX_SHADER_REPLACE` value names, the spaces around it
+/// The folder a `REVIVE_SHADER_REPLACE` value names, the spaces around it
 /// left out: a cmd line's `set X=<folder> && ...` keeps the one before
 /// `&&`, no Windows name ends in a space, and the folder with it could not
 /// be read, which stopped `revive-runtime run` at the start. Spaces alone name none
@@ -755,11 +755,11 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `VICTORYX_SHADER_REPLACE` when set (and not
+/// The replacements' folder: `REVIVE_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("VICTORYX_SHADER_REPLACE").as_deref().and_then(named_folder) {
+    if let Some(dir) = std::env::var_os("REVIVE_SHADER_REPLACE").as_deref().and_then(named_folder) {
         return Ok(dir);
     }
     let exe = std::env::current_exe()
@@ -769,7 +769,7 @@ fn folder() -> Result<PathBuf, String> {
     first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
-            "no replacement shaders: none of these folders exists: {} (VICTORYX_SHADER_REPLACE=<folder> names another)",
+            "no replacement shaders: none of these folders exists: {} (REVIVE_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
     })
@@ -800,7 +800,7 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
 
 /// Compare resolved paths so relative paths and junctions behave identically.
 fn bundled_dir(dir: &Path) -> bool {
-    if std::env::var_os("VICTORYX_SHADER_REPLACE").is_none() {
+    if std::env::var_os("REVIVE_SHADER_REPLACE").is_none() {
         return true;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -809,7 +809,7 @@ fn bundled_dir(dir: &Path) -> bool {
 }
 
 /// Retired replacements, `<hash>.<stage>`: with
-/// `VICTORYX_RETIRED_REPLACEMENTS` on (the default) [`read`] leaves out every
+/// `REVIVE_RETIRED_REPLACEMENTS` on (the default) [`read`] leaves out every
 /// file of the folder named after one (the container, its declarations and its
 /// variants with it), so the program runs as the console's code translated, even
 /// when an older build's file is still in `shader-replace`. Each was written for
@@ -856,11 +856,11 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
-/// Whether `VICTORYX_RETIRED_REPLACEMENTS` leaves the [`RETIRED`] replacements out:
+/// Whether `REVIVE_RETIRED_REPLACEMENTS` leaves the [`RETIRED`] replacements out:
 /// on when unset, `0`/`off`/`false`/`no` reads them as before. Read once.
 pub(crate) fn retired_left_out() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_retired_left_out(std::env::var("VICTORYX_RETIRED_REPLACEMENTS").ok().as_deref()))
+    *ON.get_or_init(|| parse_retired_left_out(std::env::var("REVIVE_RETIRED_REPLACEMENTS").ok().as_deref()))
 }
 
 fn parse_retired_left_out(value: Option<&str>) -> bool {
@@ -872,7 +872,7 @@ fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), Fil
     let mut refused = 0u64;
     // Profiles can keep the translated game shaders for replacements that
     // are incompatible with their host descriptor layout.
-    let native = std::env::var("VICTORYX_NATIVE_SHADERS").unwrap_or_default();
+    let native = std::env::var("REVIVE_NATIVE_SHADERS").unwrap_or_default();
     let native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
@@ -883,7 +883,7 @@ fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), Fil
     });
     // A shader pack kept in the folder is read by `pack::open`, not as a replacement.
     paths.retain(|path| !path.file_name().is_some_and(pack::is_pack_name));
-    // The retired replacements and their declarations, unless `VICTORYX_RETIRED_REPLACEMENTS=0`.
+    // The retired replacements and their declarations, unless `REVIVE_RETIRED_REPLACEMENTS=0`.
     if retired_left_out() {
         let before = paths.len();
         paths.retain(|path| !path.file_name().and_then(|n| n.to_str()).is_some_and(retired));
@@ -892,7 +892,7 @@ fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), Fil
             tracing::info!(
                 files = left_out,
                 "shader replacements: the retired ones are left out, their programs run as translated \
-                 (VICTORYX_RETIRED_REPLACEMENTS=0 reads them)"
+                 (REVIVE_RETIRED_REPLACEMENTS=0 reads them)"
             );
         }
     }
@@ -1221,7 +1221,7 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
         )
     } else {
         "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
-         reflections are missing (VICTORYX_SHADER_REPLACE=0 is the way to run without them on purpose)"
+         reflections are missing (REVIVE_SHADER_REPLACE=0 is the way to run without them on purpose)"
             .to_owned()
     })
 }
@@ -1842,7 +1842,7 @@ const STRUCTURED_O3_MAX_BYTES: usize = 80_000;
 /// - Compact structured `-O3` replacements (`o3_bytes <= STRUCTURED_O3_MAX_BYTES`)
 ///   compile cleanly on Blackwell 616-620 without OOM and are used directly (`UseO3`).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
-/// - `VICTORYX_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
+/// - `REVIVE_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
 fn nvidia_shadow_policy(
     hash: &str,
     stage: &str,
@@ -1888,7 +1888,7 @@ const SHADOW: (&str, &str) = ("191ecaed66eea3b1", "compute");
 static NO_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Has [`apply`] pick [`SHADOW`]'s variant as for a host it knows nothing of
-/// (the `-O3` one, or what `VICTORYX_NVIDIA_SHADOW_REPLACE` asks for) instead of
+/// (the `-O3` one, or what `REVIVE_NVIDIA_SHADOW_REPLACE` asks for) instead of
 /// making the host device to read its GPU and driver: for `translate`, before
 /// its first program. Making the device tells the translator the host's vendor
 /// and widest wave (`vx_shader::emit::set_host_amd`, `set_host_max_wave`), so a
@@ -1913,7 +1913,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
-    let env = std::env::var("VICTORYX_NVIDIA_SHADOW_REPLACE").ok();
+    let env = std::env::var("REVIVE_NVIDIA_SHADOW_REPLACE").ok();
     let file = if (hash, stage) == SHADOW {
         let host_info = policy_host(NO_HOST.load(std::sync::atomic::Ordering::Relaxed), crate::host::host);
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
@@ -1929,7 +1929,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             o3_bytes,
         ) {
             NvidiaShadowPolicy::SkipByOverride => {
-                tracing::warn!(hash, "shader replacement skipped by VICTORYX_NVIDIA_SHADOW_REPLACE override");
+                tracing::warn!(hash, "shader replacement skipped by REVIVE_NVIDIA_SHADOW_REPLACE override");
                 return None;
             }
             NvidiaShadowPolicy::SkipMissingOd => {
@@ -1937,7 +1937,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     tracing::warn!(
                         hash,
                         driver = format_args!("{}.{:02}", version / 100, version % 100),
-                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set VICTORYX_NVIDIA_SHADOW_REPLACE=1 to force)"
+                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set REVIVE_NVIDIA_SHADOW_REPLACE=1 to force)"
                     );
                 } else {
                     tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
@@ -1962,7 +1962,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     tracing::warn!(
                         hash,
                         stage,
-                        "VICTORYX_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
+                        "REVIVE_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
                     );
                 } else if blackwell
                     && ver.is_some_and(|v| (61600..62100).contains(&v))
@@ -2703,7 +2703,7 @@ mod tests {
     }
 
     /// Release builds compile the replacements' ray-tracing counters out (`rt_count` under
-    /// `VICTORYX_RT_COUNTS`, apps/victory/build.rs), so a replacement whose view reads
+    /// `REVIVE_RT_COUNTS`, apps/victory/build.rs), so a replacement whose view reads
     /// positions binds the structure, its instance array and the pool but no `u252`. The
     /// host still declares the counters for it; what the container binds only has to be
     /// among what the host declares.
@@ -2860,7 +2860,7 @@ mod env_tests {
 
     #[test]
     fn a_named_folder_is_taken_without_the_spaces_around_it() {
-        // `set VICTORYX_SHADER_REPLACE=D:\x && revive-runtime ...` in cmd keeps the space
+        // `set REVIVE_SHADER_REPLACE=D:\x && revive-runtime ...` in cmd keeps the space
         // before `&&`; Windows names never end in a space.
         assert_eq!(named_folder(OsStr::new(r"D:\ReVIve\shader-replace ")), Some(PathBuf::from(r"D:\ReVIve\shader-replace")));
         assert_eq!(named_folder(OsStr::new(r"D:\ReVIve\shader-replace")), Some(PathBuf::from(r"D:\ReVIve\shader-replace")));
@@ -2878,7 +2878,7 @@ mod env_tests {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
 
-        let dir = std::env::var_os("VICTORYX_TEST_SHADER_DIR")
+        let dir = std::env::var_os("REVIVE_TEST_SHADER_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace"));
 

@@ -1,6 +1,6 @@
 //! The title's recursive lock, its job-queue pop and its frame heaps'
 //! allocator, each done as the title does it but kinder to a PC's cores
-//! (`VICTORYX_TTAS_SPINFIX`, `heap` on by default; `0`/`off` for none,
+//! (`REVIVE_TTAS_SPINFIX`, `heap` on by default; `0`/`off` for none,
 //! `1`/`all` for all three, or any of `lock,pop,heap`).
 //!
 //! - `lock` (title+0x4B40, `sys_cs_lock`): the title tries a locked
@@ -49,7 +49,7 @@ struct Parts {
     heap: bool,
 }
 
-/// `VICTORYX_TTAS_SPINFIX`: unset or empty enables `heap` only; `0`/`off`
+/// `REVIVE_TTAS_SPINFIX`: unset or empty enables `heap` only; `0`/`off`
 /// disables all three; `1`/`all` enables all three; otherwise a comma list of
 /// `lock`, `pop`, `heap`. A word it does not know is returned so it can be
 /// said.
@@ -348,12 +348,12 @@ extern "system" fn heap_allocated(size: u64, reverse: u64, class: u64, align: u6
     }
 }
 
-/// Places the parts `VICTORYX_TTAS_SPINFIX` asks for in the image at
+/// Places the parts `REVIVE_TTAS_SPINFIX` asks for in the image at
 /// `base`, if it is a build we have them for. Call before the title runs.
 pub fn install(hash: &str, base: usize) {
-    let (parts, unknown) = parse(std::env::var("VICTORYX_TTAS_SPINFIX").ok().as_deref());
+    let (parts, unknown) = parse(std::env::var("REVIVE_TTAS_SPINFIX").ok().as_deref());
     if !unknown.is_empty() {
-        tracing::warn!("spin fixes: VICTORYX_TTAS_SPINFIX words not known, ignored: {}", unknown.join(", "));
+        tracing::warn!("spin fixes: REVIVE_TTAS_SPINFIX words not known, ignored: {}", unknown.join(", "));
     }
     if parts == Parts::default() {
         return;
@@ -388,7 +388,7 @@ pub fn install(hash: &str, base: usize) {
         place("heap", f.rva, unsafe { vx_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &HEAP_ALLOC) });
     }
     if !placed.is_empty() {
-        tracing::info!("spin fixes: {} (VICTORYX_TTAS_SPINFIX)", placed.join(", "));
+        tracing::info!("spin fixes: {} (REVIVE_TTAS_SPINFIX)", placed.join(", "));
     }
 }
 

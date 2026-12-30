@@ -1,6 +1,6 @@
 //! Differential GPU bit-compare of two translations of the same console program.
 //!
-//! Why: every rewrite behind `VICTORYX_EXACT_OPT` must give the same bits as the translation
+//! Why: every rewrite behind `REVIVE_EXACT_OPT` must give the same bits as the translation
 //! without it, for every input. The proof is the case analysis that comes with each rewrite;
 //! this test is the check that the proof and its implementation agree, with a D3D12 device's
 //! shader compiler in the loop (WARP's; the card's, amdxc, with `VX_DIFF_ADAPTER=hw`), which
@@ -42,7 +42,7 @@
 //!   huge and tiny values) with a probability of 1/32, 1/8, 1/4 or 1/2 by `s % 4`; seeds with
 //!   `s % 8 >= 4` take tame data (mostly small whole numbers and floats in [0, 1]), so that
 //!   stores a program guards with sizes from its data are reached too.
-//! - `VX_DIFF_A` / `VX_DIFF_B`: `VICTORYX_EXACT_OPT` of each side (default `0` / `1`).
+//! - `VX_DIFF_A` / `VX_DIFF_B`: `REVIVE_EXACT_OPT` of each side (default `0` / `1`).
 //!   `VX_DIFF_B=0` compares the baseline with itself: the harness's own check.
 //! - `VX_DIFF_ATTRS`: the pixel programs' vertex attributes: `flat` (one value per draw, the
 //!   same at every corner), `vary` (random per corner), or by default flat for even seeds and
@@ -2455,7 +2455,7 @@ fn gpu_diff_exact_opt() {
         }
     };
     eprintln!(
-        "gpu_diff on {}{}: side A VICTORYX_EXACT_OPT={}, side B ={}; seeds {:?}; groups {:?}; pixel target {}x{}",
+        "gpu_diff on {}{}: side A REVIVE_EXACT_OPT={}, side B ={}; seeds {:?}; groups {:?}; pixel target {}x{}",
         gpu.name,
         if set.as_rdna4 { ", translated as for an RX 9070 XT" } else { "" },
         u8::from(set.sides[0]),

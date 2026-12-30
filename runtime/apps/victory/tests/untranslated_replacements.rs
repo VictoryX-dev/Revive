@@ -57,13 +57,13 @@ fn decal_resolve_layout() -> NativeProgram {
 #[test]
 fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
-    if std::env::var_os("VICTORYX_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
+    if std::env::var_os("REVIVE_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface",
             ])
-            .env("VICTORYX_SHADER_REPLACE", &dir)
+            .env("REVIVE_SHADER_REPLACE", &dir)
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&child.stdout);

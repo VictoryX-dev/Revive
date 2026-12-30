@@ -1,5 +1,5 @@
 //! Per-program dynamic view-heap `NonUniformResourceIndex` override
-//! (`VICTORYX_HEAP_NONUNIFORM`).
+//! (`REVIVE_HEAP_NONUNIFORM`).
 //!
 //! Adapted from `VGLALALA/vodka-rdna` (`20b03d5`, GPL-3.0-or-later) and
 //! ButterCream's Radeon rain finding (GPL-3.0-or-later).
@@ -81,7 +81,7 @@ impl Policy {
 fn active_policy() -> &'static Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     POLICY.get_or_init(|| {
-        Policy::parse(&std::env::var("VICTORYX_HEAP_NONUNIFORM").unwrap_or_default())
+        Policy::parse(&std::env::var("REVIVE_HEAP_NONUNIFORM").unwrap_or_default())
     })
 }
 

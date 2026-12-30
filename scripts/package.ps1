@@ -18,7 +18,7 @@
 #   fidelityfx\ unchanged, with AMD's licence file;
 # -WithAgilitySdk: Microsoft's D3D12 Agility SDK runtime (D3D12Core.dll, from the
 #   unpacked Microsoft.Direct3D.D3D12 NuGet package in -AgilitySdkDir or
-#   $env:VICTORYX_AGILITY_SDK) into D3D12\ with Microsoft's licence: Windows 10's
+#   $env:REVIVE_AGILITY_SDK) into D3D12\ with Microsoft's licence: Windows 10's
 #   in-box D3D12 runtime refuses every pipeline without it, and revive-runtime.exe
 #   exports D3D12SDKVersion/D3D12SDKPath so Windows loads it from there;
 # -WithDxc: Microsoft's pinned DirectXShaderCompiler 1.8.2502 (dxc.exe,
@@ -39,19 +39,19 @@ param(
     # The runtime with --features diagnostics (a plain release build otherwise).
     [switch]$Diagnostic,
     [switch]$WithFidelityFx,
-    [string]$FidelityFxDir = $env:VICTORYX_FIDELITYFX_DIR,
+    [string]$FidelityFxDir = $env:REVIVE_FIDELITYFX_DIR,
     # AMD's SDK release the DLLs came from (default: from a folder named like
     # FidelityFX-SDK-2.4.0); the DLLs' own file versions differ from it.
     [string]$SdkRelease,
     [switch]$WithAgilitySdk,
     # The unpacked Microsoft.Direct3D.D3D12 NuGet package (the D3D12 Agility
     # SDK) whose version runtime\apps\victory\src\agility.rs declares.
-    [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
+    [string]$AgilitySdkDir = $env:REVIVE_AGILITY_SDK,
     [switch]$NoBuild,
     # ReVIve's compiled replacement shaders (a shader-replace folder with its heap-2097152
     # subfolder), as shipped with the runtime release: they were made with dxc 1.8.2502,
     # and a build with another dxc gave containers the card hung on. Required.
-    [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
+    [string]$ShaderReplaceDir = $env:REVIVE_SHADER_REPLACE,
     # Microsoft's Visual C++ runtime DLLs (msvcp140, vcruntime140, vcruntime140_1) the
     # runtime links to, from Visual Studio's redistributable folder (found when not given).
     [switch]$WithMsvcRuntime,
@@ -61,12 +61,12 @@ param(
     # (Switch Pro, 8BitDo, generic; vx-hle gameinput/sdl.rs). PlayStation pads are read over
     # HID either way, for their adaptive triggers and light bar.
     [switch]$WithSdl,
-    [string]$SdlDir = $env:VICTORYX_SDL_DIR,
+    [string]$SdlDir = $env:REVIVE_SDL_DIR,
     # Microsoft's DirectXShaderCompiler (dxc.exe, dxcompiler.dll, dxil.dll and LICENSE-DXC.txt,
     # pinned to v1.8.2502 in packaging\third-party.txt), placed beside revive-runtime.exe so the
     # launcher and `revive-runtime compile-shader-pack` discover dxc.exe automatically.
     [switch]$WithDxc,
-    [string]$DxcDir = $env:VICTORYX_DXC_DIR,
+    [string]$DxcDir = $env:REVIVE_DXC_DIR,
     # Skip building the .msi installer (used for Diagnostic packages, which ship as ZIP only).
     [switch]$NoMsi,
     # Skip rebuilding the launcher (launcher-web; used when build-release.ps1 already built it in the Release pass).
@@ -81,7 +81,7 @@ $dlls = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll',
         'amd_fidelityfx_framegeneration_dx12.dll', 'amd_fidelityfx_denoiser_dx12.dll'
 $ffxVersion = 'not included in this package'
 if ($WithFidelityFx) {
-    if (-not $FidelityFxDir) { throw '-WithFidelityFx needs -FidelityFxDir (or VICTORYX_FIDELITYFX_DIR): the folder with AMD''s signed FidelityFX DLLs and LICENSE-AMD-FidelityFX.md' }
+    if (-not $FidelityFxDir) { throw '-WithFidelityFx needs -FidelityFxDir (or REVIVE_FIDELITYFX_DIR): the folder with AMD''s signed FidelityFX DLLs and LICENSE-AMD-FidelityFX.md' }
     # AMD's DLLs: all four present, signed by AMD, plus AMD's license text.
     $license = Join-Path $FidelityFxDir 'LICENSE-AMD-FidelityFX.md'
     foreach ($d in $dlls) {
@@ -130,9 +130,9 @@ if ($ShaderReplaceDir) {
     $shaderVersion += if ($countsOut) { '; ray-tracing counters compiled out' } else { '; ray-tracing counters compiled in' }
 } elseif ($WithFidelityFx -or $WithAgilitySdk -or $WithMsvcRuntime) {
     # A package with the third-party parts is one to ship: it must run.
-    throw 'needs -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): a package to ship needs the compiled replacement shaders (only a check package, without the third-party parts, may leave them out)'
+    throw 'needs -ShaderReplaceDir (or REVIVE_SHADER_REPLACE): a package to ship needs the compiled replacement shaders (only a check package, without the third-party parts, may leave them out)'
 } else {
-    Write-Warning 'no -ShaderReplaceDir (or VICTORYX_SHADER_REPLACE): a package without the compiled replacement shaders, for checking only'
+    Write-Warning 'no -ShaderReplaceDir (or REVIVE_SHADER_REPLACE): a package without the compiled replacement shaders, for checking only'
     $shaderVersion = 'NOT INCLUDED (a package for checking only: the runtime needs them)'
 }
 
@@ -158,7 +158,7 @@ if ($WithMsvcRuntime) {
 
 $sdlVersion = 'not included in this package'
 if ($WithSdl) {
-    if (-not $SdlDir) { throw '-WithSdl needs -SdlDir (or VICTORYX_SDL_DIR): the unpacked SDL3-<version>-win32-x64.zip with SDL3.dll and LICENSE.txt' }
+    if (-not $SdlDir) { throw '-WithSdl needs -SdlDir (or REVIVE_SDL_DIR): the unpacked SDL3-<version>-win32-x64.zip with SDL3.dll and LICENSE.txt' }
     foreach ($f in 'SDL3.dll', 'LICENSE.txt') {
         if (-not (Test-Path (Join-Path $SdlDir $f))) { throw "missing $(Join-Path $SdlDir $f)" }
     }
@@ -171,7 +171,7 @@ $dxcVersion = 'not included in this package'
 $dxcLicense = $null
 if ($WithDxc) {
     if (-not $DxcDir) {
-        throw '-WithDxc needs -DxcDir (or VICTORYX_DXC_DIR): the folder with pinned dxc.exe, dxcompiler.dll, dxil.dll and LICENSE-DXC.txt'
+        throw '-WithDxc needs -DxcDir (or REVIVE_DXC_DIR): the folder with pinned dxc.exe, dxcompiler.dll, dxil.dll and LICENSE-DXC.txt'
     }
     $dxcPins = @{}
     foreach ($line in Get-Content -Encoding UTF8 (Join-Path $root 'packaging\third-party.txt')) {
@@ -219,7 +219,7 @@ if ($WithAgilitySdk) {
     # Microsoft's D3D12 Agility SDK runtime: signed by Microsoft, and the SDK
     # version revive-runtime.exe declares (D3D12SDKVersion), or Windows ignores it.
     if (-not $AgilitySdkDir) {
-        throw '-WithAgilitySdk needs -AgilitySdkDir (the unpacked Microsoft.Direct3D.D3D12 NuGet package) or VICTORYX_AGILITY_SDK'
+        throw '-WithAgilitySdk needs -AgilitySdkDir (the unpacked Microsoft.Direct3D.D3D12 NuGet package) or REVIVE_AGILITY_SDK'
     }
     $agilityBin = Join-Path $AgilitySdkDir 'build\native\bin\x64'
     $agilityCore = Join-Path $agilityBin 'D3D12Core.dll'
@@ -254,8 +254,8 @@ if ($untracked) {
 }
 $hash = git rev-parse --short HEAD
 # The in-game overlay's header shows them (runtime/crates/victory-gpu/src/runinfo.rs).
-$env:VICTORYX_VERSION = $Version
-$env:VICTORYX_COMMIT = $hash
+$env:REVIVE_VERSION = $Version
+$env:REVIVE_COMMIT = $hash
 # Where cargo put them (CARGO_TARGET_DIR and [build] target-dir honoured).
 function Get-TargetDir([string]$workspace) {
     $manifest = Join-Path $root "$workspace\Cargo.toml"

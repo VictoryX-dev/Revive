@@ -29,7 +29,7 @@ impl Module {
             return;
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| vx_core::switch::on_unless_off("VICTORYX_SINK_INPUTS")) {
+        if *ON.get_or_init(|| vx_core::switch::on_unless_off("REVIVE_SINK_INPUTS")) {
             self.sink_stage_inputs();
         } else if self.pixel_stage {
             // Retain the existing in-block scheduling when cross-block motion is off.

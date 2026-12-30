@@ -1,5 +1,5 @@
 //! Updates applied off the title's thread, in submission order
-//! (`VICTORYX_SAVE_BACKGROUND=1`, off by default).
+//! (`REVIVE_SAVE_BACKGROUND=1`, off by default).
 //!
 //! Applying an update writes and flushes every changed blob and renames a
 //! directory: tens of milliseconds on a fast disk, far more on a slow or
@@ -22,14 +22,14 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use super::HRESULT;
 
-/// `VICTORYX_SAVE_BACKGROUND`: `1`, `on`, `true` or `yes`; read once.
+/// `REVIVE_SAVE_BACKGROUND`: `1`, `on`, `true` or `yes`; read once.
 pub(super) fn background() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_SAVE_BACKGROUND")
+        let on = std::env::var("REVIVE_SAVE_BACKGROUND")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!("game save: updates are applied in the background (VICTORYX_SAVE_BACKGROUND=1)");
+            tracing::info!("game save: updates are applied in the background (REVIVE_SAVE_BACKGROUND=1)");
         }
         on
     })

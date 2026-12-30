@@ -1,7 +1,7 @@
 //! The performance HUD's options (F9): which metrics it shows and in what order, its presets,
 //! where it sits and how it looks. Kept as `hud_*` keys in the menu's own file
 //! (`menu_style.ini`, written by the F10 menu and the launcher), given to the runtime at its start
-//! in one variable, `VICTORYX_HUD` (`key=value;key=value`, the keys without their `hud_`), by
+//! in one variable, `REVIVE_HUD` (`key=value;key=value`, the keys without their `hud_`), by
 //! `revive-runtime run`.
 //!
 //! Plain data and parsing only, with no dependency but `std`: the launcher compiles this file as
@@ -802,7 +802,7 @@ impl Config {
         })
     }
 
-    /// Sets the options a `VICTORYX_HUD` value names (`key=value;key=value`, `hud_` before a
+    /// Sets the options a `REVIVE_HUD` value names (`key=value;key=value`, `hud_` before a
     /// key allowed). The keys taken.
     pub fn apply_spec(&mut self, spec: &str) -> Vec<String> {
         let mut taken = Vec::new();
@@ -816,7 +816,7 @@ impl Config {
         taken
     }
 
-    /// The options that differ from the defaults as a `VICTORYX_HUD` value.
+    /// The options that differ from the defaults as a `REVIVE_HUD` value.
     pub fn spec(&self) -> String {
         let default = Config::default();
         KEYS.iter()
@@ -924,7 +924,7 @@ pub fn rate_colour(config: &Config, palette: &Palette, fps: f32) -> [u8; 3] {
     }
 }
 
-/// How the HUD is shown at the start, from `VICTORYX_PERF_OVERLAY` (the menu's `perf_overlay`):
+/// How the HUD is shown at the start, from `REVIVE_PERF_OVERLAY` (the menu's `perf_overlay`):
 /// whether it shows, and the preset it asks for. `mini`/`small` (r6's small panel) asks for the
 /// compact preset (the minimal one where `panel_small_detail = 0` took its frame time and 1 % low
 /// away); a preset's name asks for that preset; `0`, `off` or nothing hides it; any other value

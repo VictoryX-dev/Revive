@@ -37,7 +37,7 @@ ReVIve publishes **independently authored runtime source code and synthetic test
    - *Experimental*
    - *Engineering targets*
    Never present an estimate or synthetic probe as a gameplay result.
-3. **Keep risky changes reversible.** Put behavioural experiments behind a `VICTORYX_*` environment variable that defaults to **off**, documented in [runtime/docs/environment-variables.md](runtime/docs/environment-variables.md).
+3. **Keep risky changes reversible.** Put behavioural experiments behind a `REVIVE_*` environment variable that defaults to **off**, documented in [runtime/docs/environment-variables.md](runtime/docs/environment-variables.md).
 4. **Preserve ownership and submission semantics.** Keep D3D12 resource lifetimes, fence waits, descriptor visibility and the order of the title's events intact.
 5. **Focused, reviewable pull requests.** Keep unrelated cleanups and behavioural changes apart, and explain *why* the change is sound, not just *what* changed.
 
@@ -62,7 +62,7 @@ ReVIve publishes **independently authored runtime source code and synthetic test
    - `scripts\ci.ps1 -Step test` and `scripts\ci.ps1 -Step test-diagnostics` (or `cargo test` in `runtime/`)
    - `scripts\ci.ps1 -Step launcher` (or `cargo test` in `launcher/`) if you touched the launcher
    - `scripts\check-restricted.ps1`
-5. If you add or rename a `VICTORYX_*` variable, document it in [runtime/docs/environment-variables.md](runtime/docs/environment-variables.md); if the launcher sets it, add it to `SWITCHES` in `launcher/src/profile.rs` and to [docs/RUNTIME_SWITCHES.md](docs/RUNTIME_SWITCHES.md).
+5. If you add or rename a `REVIVE_*` variable, document it in [runtime/docs/environment-variables.md](runtime/docs/environment-variables.md); if the launcher sets it, add it to `SWITCHES` in `launcher/src/profile.rs` and to [docs/RUNTIME_SWITCHES.md](docs/RUNTIME_SWITCHES.md).
 6. If your change claims a performance improvement, follow [docs/BENCHMARKING.md](docs/BENCHMARKING.md) and report hardware, build, settings, workload and the harness's `BENCH_FRAMES` lines.
 
 ---
@@ -74,7 +74,7 @@ Before marking a pull request ready for review, verify:
 - [ ] No proprietary files, title or asset names, SDK text or personal paths in code, comments, tests or commit messages.
 - [ ] `scripts\check-restricted.ps1` passes.
 - [ ] `scripts\ci.ps1` steps `fmt`, `clippy`, `test` and `test-diagnostics` pass (and `launcher`, if relevant).
-- [ ] New experimental behaviour is behind an off-by-default `VICTORYX_*` variable and documented.
+- [ ] New experimental behaviour is behind an off-by-default `REVIVE_*` variable and documented.
 - [ ] Every performance or correctness claim states its evidence class and hardware context.
 - [ ] Risks, invariants and rollback path are explained in the PR description.
 

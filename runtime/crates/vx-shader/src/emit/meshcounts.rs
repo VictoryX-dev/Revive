@@ -1,5 +1,5 @@
 //! A mesh program's own counts in place of the declared maxima
-//! (`VICTORYX_MESH_EXACT`, `super::super::meshexact`): the lowering's side.
+//! (`REVIVE_MESH_EXACT`, `super::super::meshexact`): the lowering's side.
 //!
 //! Adapted from `iceboerg00/larp-amd` (GPL-3.0-or-later).
 //!
@@ -17,7 +17,7 @@ use super::{Lower, Lowered, Parts, Why};
 
 impl Lower<'_> {
     /// Whether the count call and the culls wait for the plan's block
-    /// (`VICTORYX_MESH_EXACT=1` and a plan that holds). First drops a plan whose
+    /// (`REVIVE_MESH_EXACT=1` and a plan that holds). First drops a plan whose
     /// block lies behind a branch a stripped form left out, or not every
     /// lane runs.
     pub(super) fn mesh_exact_live(&mut self) -> bool {
@@ -371,7 +371,7 @@ mod wave32_multi_wave_tests {
     }
 }
 
-/// `VICTORYX_MESH_WAVE32` (`super::mesh_wave_size`). Ported from MrEikka/jaxe 22318a8
+/// `REVIVE_MESH_WAVE32` (`super::mesh_wave_size`). Ported from MrEikka/jaxe 22318a8
 /// (GPL-3.0-or-later).
 #[cfg(test)]
 mod mesh_wave32_tests {
@@ -409,7 +409,7 @@ mod mesh_wave32_tests {
         // shaders, see `super::super::mesh_wave_size`)
     }
 
-    /// `VICTORYX_MESH_OUTPUTS_ONCE` (`bitcode/mesh_once.rs`) reads no wave size and moves
+    /// `REVIVE_MESH_OUTPUTS_ONCE` (`bitcode/mesh_once.rs`) reads no wave size and moves
     /// neither the counts nor their way through the group's memory: these programs, which
     /// write no output twice, come out the same byte for byte with it, the wave size declared
     /// or not, the counts broadcast (lane 0's own) or the whole group's.

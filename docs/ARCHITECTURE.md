@@ -23,7 +23,7 @@ Two independent Cargo workspaces plus the WiX MSI installer project:
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `vx-core` | Shared plumbing: paths (`VICTORYX_GAME_DIR`, `_CACHE_DIR`, `_DATA_DIR`), the guard that keeps game-derived data out of the source tree (`policy.rs`), logging, i18n |
+| `vx-core` | Shared plumbing: paths (`REVIVE_GAME_DIR`, `_CACHE_DIR`, `_DATA_DIR`), the guard that keeps game-derived data out of the source tree (`policy.rs`), logging, i18n |
 | `vx-pe` | Read-only analysis of PE32+ images and COFF import libraries |
 | `vx-loader` | Prepares, maps and binds the title's image in-process; TLS, detours and hooks, thread start-up, crash handler, and emulation of console AMD-only CPU instructions |
 | `vx-hle` | Console system API surface (`modules/`: kernel, xmem, files, DirectStorage with Windows 11 `IoRing` + `OVERLAPPED` fallback, audio/Opus, GameInput with native HID + SDL3, XGameRuntime), F10 settings menu (`settings/`), and benchmark harness (`bench.rs`) |
@@ -77,7 +77,7 @@ On the console, CPU and GPU share unified memory and GPU addresses are CPU addre
 ## Pipelines and shaders
 
 - **Packed LZ4 blob cache (`vx-gpu/src/pipeline/blobs.rs`, `blobs/pack.rs`):** Each host pipeline's `GetCachedBlob` is compressed with LZ4 (`VICBLOB2`, backward-compatible with earlier blobs) and appended into a packed data/index container keyed by a full hash of the host pipeline description. Driver-rejected blobs (after driver or GPU changes) are recompiled and replaced automatically.
-- **Start-up warm-up:** While the title is held at its menu, ReVIve warms every known pipeline across parallel workers (up to 24 logical processors during start-up on AMD, capped in gameplay) with an on-screen progress counter (~6.5 minutes on a 16-thread CPU from an empty cache; seconds on warm starts). With `VICTORYX_WARM_FROM_BLOBS=1` (always set by the launcher), cached blobs are also instantiated before play so the driver never stalls mid-world.
+- **Start-up warm-up:** While the title is held at its menu, ReVIve warms every known pipeline across parallel workers (up to 24 logical processors during start-up on AMD, capped in gameplay) with an on-screen progress counter (~6.5 minutes on a 16-thread CPU from an empty cache; seconds on warm starts). With `REVIVE_WARM_FROM_BLOBS=1` (always set by the launcher), cached blobs are also instantiated before play so the driver never stalls mid-world.
 - **Shader translation (`vx-shader`) & cache (`shader_cache.rs`):** Console DXBC/DXIL containers with precompiled GFX10 code are lifted to IR, structured, resource-traced, and emitted as host DXIL. Cached entries key on container bytes, translator source BLAKE3, and per-hash rules so edits retranslate only affected shaders.
 - **Replacement shaders (`vx-gpu/src/shader_replace.rs`, `runtime/shaders/replace/`):** Hand-written HLSL programs (`<16-hex>.<stage>.hlsl`) compiled by `apps/victory/build.rs` with DXC (for both 1,000,000-slot and 2,097,152-slot descriptor heap layouts, plus `nvidia-od/` variants) alongside `.views` and `.interface` files. Release packages compile these with pinned DXC 1.8.2502 and ship `shader-replace\` beside `revive-runtime.exe`.
 
@@ -85,8 +85,8 @@ On the console, CPU and GPU share unified memory and GPU addresses are CPU addre
 
 ## Rendering, input, and UI
 
-- **Ray tracing (`rt.rs`, `bvh.rs`):** Translates title BVH builds into native DXR 1.1 acceleration structures (`VICTORYX_RT=0` disables host RT).
-- **Upscaling & smooth frame generation (`ffx.rs`, `fsr.rs`, `fsrfg.rs`, `dlss.rs`, `dlssfg.rs`, `host.rs`):** Supports AMD FSR 4 (RX 9000) / FSR 3.1, FSR frame generation, and NVIDIA DLSS (user-supplied DLLs). The swap chain presents on its own dedicated high-priority command queue (`VICTORYX_PRESENT_QUEUE`, on by default), spacing generated and native frames evenly without blocking the game thread behind graphics-queue work.
+- **Ray tracing (`rt.rs`, `bvh.rs`):** Translates title BVH builds into native DXR 1.1 acceleration structures (`REVIVE_RT=0` disables host RT).
+- **Upscaling & smooth frame generation (`ffx.rs`, `fsr.rs`, `fsrfg.rs`, `dlss.rs`, `dlssfg.rs`, `host.rs`):** Supports AMD FSR 4 (RX 9000) / FSR 3.1, FSR frame generation, and NVIDIA DLSS (user-supplied DLLs). The swap chain presents on its own dedicated high-priority command queue (`REVIVE_PRESENT_QUEUE`, on by default), spacing generated and native frames evenly without blocking the game thread behind graphics-queue work.
 - **Input (`vx-hle/src/modules/gameinput`):** Remappable keyboard/mouse, XInput/Xbox controllers, native HID driver for PlayStation DualSense and DualShock 4 (adaptive triggers, light bar, haptics over USB and Bluetooth), and `SDL3.dll` for Switch Pro, 8BitDo, and generic gamepads (configured to leave PlayStation pads to native HID).
 - **In-game F10 menu & F9 overlay:** F10 writes settings to `%LOCALAPPDATA%\VictoryX\game\data\7952987A\{settings.ini,menu_style.ini}`; F9 shows the performance HUD (presets, nine positions with offsets, size, themes; `hud_*` keys in `menu_style.ini`): FPS, frame time, 1% / 0.1% lows, min/avg/max, a frame-time graph, GPU and CPU load, VRAM (and its pools), RAM, upscaler, frame generation, resolution, pipeline compiles and a clock.
 

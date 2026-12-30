@@ -1,4 +1,4 @@
-//! Mesh programs that write each of their outputs in one place (`VICTORYX_MESH_OUTPUTS_ONCE`,
+//! Mesh programs that write each of their outputs in one place (`REVIVE_MESH_OUTPUTS_ONCE`,
 //! [`crate::emit::mesh_outputs_once`]).
 //!
 //! Ported and adapted from Xiaohu's `crates/xiaohu-shader/src/emit/bitcode/mesh_once.rs`
@@ -29,7 +29,7 @@
 //! wrote before, each with what its last write gave it, at its own index. A lane that wrote
 //! nothing still writes nothing, and a way that ends before any of the writes ends as it did.
 //! So the outputs and the counts are the same bit for bit, for every lane of every wave,
-//! whatever the wave size (`VICTORYX_MESH_WAVE32`) and however the counts reach the lanes (a
+//! whatever the wave size (`REVIVE_MESH_WAVE32`) and however the counts reach the lanes (a
 //! broadcast through group memory included). Where every write of an output stands under one
 //! test (the lowering's `lane < count`), that test itself guards the write at the end; a write
 //! every lane passes needs no guard.
@@ -1255,7 +1255,7 @@ mod tests {
         let mut validator = match Validator::load(path.as_deref()) {
             Ok(v) => v,
             Err(e) => {
-                assert!(std::env::var_os("VICTORYX_DXIL").is_none(), "VICTORYX_DXIL is set but does not load: {e}");
+                assert!(std::env::var_os("REVIVE_DXIL").is_none(), "REVIVE_DXIL is set but does not load: {e}");
                 return;
             }
         };

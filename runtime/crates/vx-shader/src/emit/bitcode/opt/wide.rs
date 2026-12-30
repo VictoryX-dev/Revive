@@ -909,7 +909,7 @@ impl Module {
     /// for `shift <= L <= 0x7fff_ffc0` so `L - shift` is shared across reads of the
     /// same shifted view while preserving overflow and 2GB-clamp semantics.
     ///
-    /// With `VICTORYX_EXACT_OPT` ([`Module::exact_ranges`]) also the form `Lower::shifted`
+    /// With `REVIVE_EXACT_OPT` ([`Module::exact_ranges`]) also the form `Lower::shifted`
     /// makes, `min(select(off + shift <u shift, off, off + shift), L)`: the select is that
     /// maximum for every `off` and `shift` (where the sum does not pass 2^32 it is at least
     /// `off` and the test fails; where it passes, the wrapped sum is below both `off` and
@@ -1347,7 +1347,7 @@ mod tests {
 
     /// The three forms of a shifted offset are one value for every offset and every shift up
     /// to `0x7fff_ffc0`: `select(off + s <u s, off, off + s)` (the translation without
-    /// `VICTORYX_EXACT_OPT`), `UMax(off, off + s)` (with it), and, under the 2 GiB bound `L`,
+    /// `REVIVE_EXACT_OPT`), `UMax(off, off + s)` (with it), and, under the 2 GiB bound `L`,
     /// `UMin(off, L - s) + s` (`share_view_shift_bounds`) for `UMin(UMax(off, off + s), L)`.
     #[test]
     fn the_shift_guard_forms_agree_for_every_offset_and_shift() {

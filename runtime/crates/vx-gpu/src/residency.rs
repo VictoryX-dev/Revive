@@ -25,7 +25,7 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
-//! Enabled by default; set `VICTORYX_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
+//! Enabled by default; set `REVIVE_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
 //! to disable for A/B testing.
 
 use std::sync::OnceLock;
@@ -94,13 +94,13 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
-/// Whether WDDM residency priority tagging is active (`VICTORYX_RESIDENCY_PRIORITY`, default on).
+/// Whether WDDM residency priority tagging is active (`REVIVE_RESIDENCY_PRIORITY`, default on).
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("VICTORYX_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (VICTORYX_RESIDENCY_PRIORITY)");
+        let on = flag_on(std::env::var_os("REVIVE_RESIDENCY_PRIORITY").as_deref());
+        tracing::info!(on, "residency: WDDM tiered residency priorities (REVIVE_RESIDENCY_PRIORITY)");
         on
     })
 }

@@ -56,13 +56,13 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 > - **F10 menu:** the emblem, glass cards and a description pane for the selected option.
 > - **Unchanged:** every preset, position, scale and theme option still works, and the game's own image is not touched.
 
-> **Fewer streaming hitches:** 🟢 texture and buffer uploads on the copy queue no longer wait behind the host queues' work by default (`VICTORYX_PIECES_COPY_UNORDERED=0` restores the ordering). In A/B runs on the reference system this gave 8–12% higher average frame rates and cut the total hitch time of the benchmark route from about 3.6 s to 0.6 s.
+> **Fewer streaming hitches:** 🟢 texture and buffer uploads on the copy queue no longer wait behind the host queues' work by default (`REVIVE_PIECES_COPY_UNORDERED=0` restores the ordering). In A/B runs on the reference system this gave 8–12% higher average frame rates and cut the total hitch time of the benchmark route from about 3.6 s to 0.6 s.
 
-> **VictoryX is now Project ReVIve:** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. Your saves and settings stay shared in `%LOCALAPPDATA%\VictoryX\game\data`, ReVIve isolates its shader and pipeline cache to `%LOCALAPPDATA%\VictoryX\game\revive-cache` so other forks never contaminate it, every `VICTORYX_*` switch keeps working, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
+> **VictoryX is now Project ReVIve:** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. Your saves and settings stay shared in `%LOCALAPPDATA%\VictoryX\game\data`, ReVIve isolates its shader and pipeline cache to `%LOCALAPPDATA%\VictoryX\game\revive-cache` so other forks never contaminate it, every `REVIVE_*` switch keeps working, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
 
 > **New performance HUD (F9):** the in-game panel rebuilt in the same black-and-red look, with presets (minimal, compact, standard, detailed, benchmark, custom; Shift+F9 cycles them), nine screen positions with offset and scale, themes, a frame-time bar graph that marks hitches, hitches per minute, frame-pacing quality, memory changes over the last minute and warning badges (VRAM near budget, pipelines compiling). Every option is in F10 and in the launcher's Game settings.
 
-> **Smooth frame generation:** The swap chain now presents on its own dedicated high-priority queue (`VICTORYX_PRESENT_QUEUE`, on by default), pacing generated and native frames evenly (~10 ms apart at 2× instead of alternating ~20 ms and 6–9 ms) without blocking the game thread. On the reference RX 9070 XT (FSR FG 2×, 7-scene benchmark), 1% lows jumped from **~20 FPS to 28–43 FPS**.
+> **Smooth frame generation:** The swap chain now presents on its own dedicated high-priority queue (`REVIVE_PRESENT_QUEUE`, on by default), pacing generated and native frames evenly (~10 ms apart at 2× instead of alternating ~20 ms and 6–9 ms) without blocking the game thread. On the reference RX 9070 XT (FSR FG 2×, 7-scene benchmark), 1% lows jumped from **~20 FPS to 28–43 FPS**.
 
 > **Standard Windows Installer (`.msi`) & automatic builds:** Releases now ship as a native Windows Installer (**`ReVIve-AMD-….msi`**) alongside a portable ZIP. Every merge to `main` publishes a `dev-…` pre-release automatically on [Releases](https://github.com/VictoryX-dev/Revive/releases), and the launcher's **Update** button downloads and installs newer `.msi` builds in place.
 
@@ -78,7 +78,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | :--- | :---: | :--- |
 | **Confirmed in gameplay** | 🟢 | Measured in actual gameplay on the reference hardware described below. |
 | **Synthetic fixtures** | 🔵 | Verified by unit tests or isolated fixtures, without gameplay confirmation. |
-| **Experimental** | 🟡 | Behind an opt-in `VICTORYX_*` switch, or not yet validated beyond the reference system. |
+| **Experimental** | 🟡 | Behind an opt-in `REVIVE_*` switch, or not yet validated beyond the reference system. |
 | **Engineering targets** | ⚪ | Goals we are working toward, not achieved results or release promises. |
 
 ## Install and update
@@ -129,7 +129,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 ## Performance
 
-🟢 **Confirmed in gameplay** on the reference system using the automated benchmark harness (`VICTORYX_BENCH`, [runtime/docs/benchmark-harness.md](runtime/docs/benchmark-harness.md)): seven fixed scenes (standing, shooting, driving, flying), started through the launcher. Measurements are from one system, not universal guarantees.
+🟢 **Confirmed in gameplay** on the reference system using the automated benchmark harness (`REVIVE_BENCH`, [runtime/docs/benchmark-harness.md](runtime/docs/benchmark-harness.md)): seven fixed scenes (standing, shooting, driving, flying), started through the launcher. Measurements are from one system, not universal guarantees.
 
 ### Reference test system
 
@@ -231,13 +231,13 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crate map, loading, memory/texture events, packed LZ4 pipelines, shaders, present queue |
 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | Open defects and limitations with evidence classes |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Completed milestones, active work, and engineering targets |
-| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | Benchmark harness (`VICTORYX_BENCH`) and measurement rules |
-| [docs/RUNTIME_SWITCHES.md](docs/RUNTIME_SWITCHES.md) | Launcher-managed switches and commonly used `VICTORYX_*` variables |
+| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | Benchmark harness (`REVIVE_BENCH`) and measurement rules |
+| [docs/RUNTIME_SWITCHES.md](docs/RUNTIME_SWITCHES.md) | Launcher-managed switches and commonly used `REVIVE_*` variables |
 | [docs/BUILDING.md](docs/BUILDING.md) | Prerequisites, Cargo profiles, replacement shaders, `.msi`/`.zip` packaging |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Contributor workflow, CI checks and caching, restricted-content scanning |
 | [launcher/README.md](launcher/README.md) | Desktop launcher architecture, pages, CLI flags, and self-update flow |
 | [launcher-web/CONTRACT.md](launcher-web/CONTRACT.md) | Web-UI launcher layout, page modules, Tauri commands, browser preview on mock data |
-| [runtime/docs/](runtime/docs/) | Full `VICTORYX_*` reference, controls and input, benchmark harness details |
+| [runtime/docs/](runtime/docs/) | Full `REVIVE_*` reference, controls and input, benchmark harness details |
 | [CHANGELOG.md](CHANGELOG.md) | Release and milestone history |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to propose changes, run checks, and submit pull requests |
 | [SECURITY.md](SECURITY.md) | Private vulnerability reporting policy |
@@ -274,7 +274,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUC
 
 - **Correctness first:** no unsafe resource lifetime shortcuts or silently skipped rendering work.
 - **Measure real improvements:** distinguish gameplay benchmarks from synthetic tests, experimental switches and targets.
-- **Keep experiments reversible:** put risky changes behind documented, off-by-default `VICTORYX_*` switches.
+- **Keep experiments reversible:** put risky changes behind documented, off-by-default `REVIVE_*` switches.
 - **Keep contributions reviewable:** explain *why* the change is sound, not just *what* changed.
 
 ## Building and testing

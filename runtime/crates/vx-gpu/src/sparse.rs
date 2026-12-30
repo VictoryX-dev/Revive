@@ -50,7 +50,7 @@
 //! against the graphics queue. All `UpdateTileMappings` calls stay on the graphics (`DIRECT`)
 //! queue so tile updates remain legal across every D3D12 tier, driver, capture layer, and
 //! `vkd3d-proton` transfer queue without stalling async copy uploads behind graphics/compute
-//! work during unmaps. With `VICTORYX_SPARSE_GEOM_SYNC` (on by default), `UpdateTileMappings`
+//! work during unmaps. With `REVIVE_SPARSE_GEOM_SYNC` (on by default), `UpdateTileMappings`
 //! (both maps and unmaps) on a geometry reserved buffer waits on `copy_fence` only for in-flight
 //! copy-queue writes targeting that same reserved buffer (preventing D3D12 debug error 1047 and
 //! RDNA 3/4 concurrent page-table/SDMA hazards with zero bubbles on unrelated buffers), signals
@@ -242,21 +242,21 @@ const SPARSE_GEOM_SYNC_WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on",
 /// [`geom_sync`] for a value read: on unless explicitly set to an off word.
 pub(crate) fn parse_sparse_geom_sync(value: Option<&std::ffi::OsStr>) -> bool {
     !matches!(
-        vx_core::switch::word_in("VICTORYX_SPARSE_GEOM_SYNC", value, &SPARSE_GEOM_SYNC_WORDS),
+        vx_core::switch::word_in("REVIVE_SPARSE_GEOM_SYNC", value, &SPARSE_GEOM_SYNC_WORDS),
         Some("0" | "off" | "false" | "no")
     )
 }
 
 /// Whether per-buffer geometry copy/tile queue ordering and multi-queue
-/// fence-gated tile retirement are active (`VICTORYX_SPARSE_GEOM_SYNC`, on by default).
+/// fence-gated tile retirement are active (`REVIVE_SPARSE_GEOM_SYNC`, on by default).
 pub(crate) fn geom_sync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_sparse_geom_sync(std::env::var_os("VICTORYX_SPARSE_GEOM_SYNC").as_deref());
+        let on = parse_sparse_geom_sync(std::env::var_os("REVIVE_SPARSE_GEOM_SYNC").as_deref());
         tracing::info!(
             on,
             "sparse: per-buffer geometry copy/tile queue ordering and multi-queue fence retirement \
-             (VICTORYX_SPARSE_GEOM_SYNC=0 disables)"
+             (REVIVE_SPARSE_GEOM_SYNC=0 disables)"
         );
         on
     })
@@ -342,34 +342,34 @@ fn tier(device: &ID3D12Device) -> i32 {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
-    // `VICTORYX_RT_WHOLE`: the buffers are made whole whatever the device has, for a frame
+    // `REVIVE_RT_WHOLE`: the buffers are made whole whatever the device has, for a frame
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    // `VICTORYX_WINE_NO_SPARSE` (on by default under Wine; `=0` turns it off): no reserved
+    // `REVIVE_WINE_NO_SPARSE` (on by default under Wine; `=0` turns it off): no reserved
     // buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d) ended with the
     // whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("VICTORYX_WINE_NO_SPARSE") {
+    let no_sparse = match std::env::var("REVIVE_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
         Err(_) => crate::host::on_wine(),
     };
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
             tier,
-            "VICTORYX_WINE_NO_SPARSE: no reserved buffers (NVIDIA GPU VA mapping crash under Wine); ray tracing's \
-             structure memory, positions' pool and streamed geometry's buffers are made whole (VICTORYX_WINE_NO_SPARSE=0 to undo)"
+            "REVIVE_WINE_NO_SPARSE: no reserved buffers (NVIDIA GPU VA mapping crash under Wine); ray tracing's \
+             structure memory, positions' pool and streamed geometry's buffers are made whole (REVIVE_WINE_NO_SPARSE=0 to undo)"
         );
         tier = 0;
         TIER.store(tier, Ordering::Relaxed);
         return tier;
     }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && vx_core::switch::on("VICTORYX_RT_WHOLE") {
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && vx_core::switch::on("REVIVE_RT_WHOLE") {
         tracing::info!(
             tier,
-            "VICTORYX_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
+            "REVIVE_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
              device has tiled resources"
         );
         tier = 0;
@@ -461,7 +461,7 @@ fn parse_geometry_whole_override(value: Option<&std::ffi::OsStr>) -> Option<bool
     }
 }
 
-/// Explicit `VICTORYX_GEOMETRY_WHOLE=0|1` override (cached once).
+/// Explicit `REVIVE_GEOMETRY_WHOLE=0|1` override (cached once).
 /// - `Some(true)`: force whole committed geometry buffers regardless of WDDM budget.
 /// - `Some(false)`: keep streamed geometry tile-mapped regardless of VRAM size.
 /// - `None`: automatic (whole when dedicated VRAM >= 14 GiB and live WDDM budget
@@ -469,18 +469,18 @@ fn parse_geometry_whole_override(value: Option<&std::ffi::OsStr>) -> Option<bool
 fn geometry_whole_override() -> Option<bool> {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        let override_val = parse_geometry_whole_override(std::env::var_os("VICTORYX_GEOMETRY_WHOLE").as_deref());
+        let override_val = parse_geometry_whole_override(std::env::var_os("REVIVE_GEOMETRY_WHOLE").as_deref());
         tracing::info!(
             override_val = ?override_val,
             "streamed geometry: large buffers whole when dedicated VRAM >= 14 GiB and live WDDM budget >= 12 GiB \
-             with staging headroom (VICTORYX_GEOMETRY_WHOLE=0|1 overrides)"
+             with staging headroom (REVIVE_GEOMETRY_WHOLE=0|1 overrides)"
         );
         override_val
     })
 }
 
 /// Whether streamed geometry of `size` bytes should be committed whole instead
-/// of tile-mapped, given an optional `VICTORYX_GEOMETRY_WHOLE` override, static
+/// of tile-mapped, given an optional `REVIVE_GEOMETRY_WHOLE` override, static
 /// `dedicated_vram`, and live WDDM `figures`.
 #[inline]
 fn geometry_whole_fits(
@@ -516,7 +516,7 @@ impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
     /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM
-    /// and sufficient live WDDM budget headroom (unless `VICTORYX_GEOMETRY_WHOLE=0|1` overrides),
+    /// and sufficient live WDDM budget headroom (unless `REVIVE_GEOMETRY_WHOLE=0|1` overrides),
     /// or where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
@@ -545,7 +545,7 @@ impl Sparse {
                         used_mb = figures.map_or(0, |f| f.used >> 20),
                         size_mb = size >> 20,
                         "streamed geometry: keeping buffer tile-mapped due to reduced live WDDM budget/headroom \
-                         (preserving GPU_UPLOAD staging headroom; VICTORYX_GEOMETRY_WHOLE=1 forces whole)"
+                         (preserving GPU_UPLOAD staging headroom; REVIVE_GEOMETRY_WHOLE=1 forces whole)"
                     );
                 });
             }
@@ -915,17 +915,17 @@ fn merge_runs(runs: impl IntoIterator<Item = Run>) -> Vec<Run> {
 }
 
 /// Whether [`update`] joins neighbouring runs ([`merge_runs`]): on unless
-/// `VICTORYX_SPARSE_COALESCE` is an off word, which keeps one region a chunk as before.
+/// `REVIVE_SPARSE_COALESCE` is an off word, which keeps one region a chunk as before.
 fn merging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let off = vx_core::switch::word(
-            "VICTORYX_SPARSE_COALESCE",
+            "REVIVE_SPARSE_COALESCE",
             &["0", "off", "false", "no", "1", "on", "true", "yes"],
         )
         .is_some_and(|w| matches!(w, "0" | "off" | "false" | "no"));
         if off {
-            tracing::info!("sparse: one tile region a chunk (VICTORYX_SPARSE_COALESCE=0)");
+            tracing::info!("sparse: one tile region a chunk (REVIVE_SPARSE_COALESCE=0)");
         }
         !off
     })
@@ -1051,7 +1051,7 @@ mod span_tests {
         assert!(!geometry_whole_fits(None, 16 * GIB, fig(13_824 * MIB, 10 * GIB), 512 * MIB));
         // Over-budget always stays sparse under auto mode.
         assert!(!geometry_whole_fits(None, 24 * GIB, fig(20 * GIB, 21 * GIB), 256 * MIB));
-        // Explicit VICTORYX_GEOMETRY_WHOLE=0|1 overrides always win.
+        // Explicit REVIVE_GEOMETRY_WHOLE=0|1 overrides always win.
         assert!(geometry_whole_fits(Some(true), 8 * GIB, fig(6 * GIB, 5 * GIB), 512 * MIB));
         assert!(geometry_whole_fits(Some(true), 16 * GIB, fig(10_800 * MIB, 10 * GIB), 512 * MIB));
         assert!(!geometry_whole_fits(Some(false), 24 * GIB, fig(22 * GIB, 2 * GIB), 256 * MIB));

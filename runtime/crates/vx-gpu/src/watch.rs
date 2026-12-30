@@ -496,7 +496,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     writes_fresh_marked(start, end, None).map(|(now, written, _)| (now, written))
 }
 
-/// Fast read-only probe for `VICTORYX_COLD_SKIP`: if `[start, end)` is already
+/// Fast read-only probe for `REVIVE_COLD_SKIP`: if `[start, end)` is already
 /// covered by the submission's `ask_ahead` snapshot, appends only its per-2 MiB
 /// chunk write marks (skipping `PageU64::collect_range` completely) and returns
 /// `true`.
@@ -537,7 +537,7 @@ pub(crate) fn asked_any(start: usize, end: usize, pred: impl FnMut(usize, u64) -
 /// [`writes`] into `out` (emptied first) in place of a new list, its
 /// asking's number returned; when `marks` is `Some`, the per-2 MiB chunk
 /// write marks are appended to it under the same journal lock
-/// (`VICTORYX_COLD_SKIP`, `crate::shadow::cold_skip`). A refresh asks this per range it copies, on
+/// (`REVIVE_COLD_SKIP`, `crate::shadow::cold_skip`). A refresh asks this per range it copies, on
 /// recording threads, so a caller that keeps `out` between calls allocates
 /// nothing once it has grown.
 ///
@@ -839,7 +839,7 @@ struct Guards {
 }
 
 /// How long a block the title writes again soon after it was guarded is
-/// left open (`VICTORYX_GUARD_HOT=<ms>`; 20 under Wine unless set, off
+/// left open (`REVIVE_GUARD_HOT=<ms>`; 20 under Wine unless set, off
 /// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
 /// commit de5c6f678): a write fault that opens a block within that time of
 /// its guarding makes it rest that long unguarded. Meanwhile every
@@ -854,7 +854,7 @@ struct Guards {
 fn hot() -> Option<std::time::Duration> {
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
-        let given = std::env::var("VICTORYX_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
+        let given = std::env::var("REVIVE_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
         let ms = match given {
             Some(ms) => ms,
             None if crate::host::on_wine() => 20.0,
@@ -1807,7 +1807,7 @@ pub fn kernel_wrote(at: usize, len: usize) {
 /// [`kernel_wrote`] for a DirectStorage request's fill of title memory, done
 /// (whole, or in part after a failure), its bytes in: the textures there may
 /// be read by the texture thread as they land
-/// (`crate::texevents::storage_ours`, `VICTORYX_STORAGE_WRITES_AHEAD`).
+/// (`crate::texevents::storage_ours`, `REVIVE_STORAGE_WRITES_AHEAD`).
 /// Only the DirectStorage completion calls it; every other write of the
 /// runtime's stays [`kernel_wrote`].
 ///

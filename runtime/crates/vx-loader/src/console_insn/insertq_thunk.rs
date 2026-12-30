@@ -24,10 +24,10 @@
 //!
 //! Each thunk is a function with unwind data ([`Layout`]), so a stack walk
 //! (an exception, a profiler, a crash report) inside one finds the title's
-//! frame. `VICTORYX_PATCH_INSERTQ=0` emulates every execution instead.
+//! frame. `REVIVE_PATCH_INSERTQ=0` emulates every execution instead.
 
 /// The switch that turns the patch off.
-const SWITCH: &str = "VICTORYX_PATCH_INSERTQ";
+const SWITCH: &str = "REVIVE_PATCH_INSERTQ";
 
 /// Bytes of a thunk page one thunk, its constant and its unwind data take.
 const SLOT: usize = 128;
@@ -903,7 +903,7 @@ mod tests {
     }
 
     /// Feed simultaneous stale faults through the real exception path, even
-    /// on an SSE4a host. Rerun with VICTORYX_PATCH_INSERTQ=0 to check the opt-out.
+    /// on an SSE4a host. Rerun with REVIVE_PATCH_INSERTQ=0 to check the opt-out.
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn concurrent_faults_honor_the_switch_and_resume_at_registered_calls() {

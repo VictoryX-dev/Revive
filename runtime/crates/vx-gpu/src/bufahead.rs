@@ -1,5 +1,5 @@
 //! Host copies of title buffers made ahead of the draws that bind them
-//! (`VICTORYX_BUFFER_AHEAD`).
+//! (`REVIVE_BUFFER_AHEAD`).
 //!
 //! A buffer view's host copy is made at the first bind that needs it
 //! (`crate::shadow::find`): on a recording thread, in the middle of a
@@ -49,7 +49,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::shadow::Shadow;
 
-/// What `VICTORYX_BUFFER_AHEAD` says.
+/// What `REVIVE_BUFFER_AHEAD` says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
@@ -69,12 +69,12 @@ fn mode_of(word: Option<&str>) -> Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let word = vx_core::switch::word("VICTORYX_BUFFER_AHEAD", &["0", "off", "report", "1", "on"]);
+        let word = vx_core::switch::word("REVIVE_BUFFER_AHEAD", &["0", "off", "report", "1", "on"]);
         let mode = mode_of(word.map(str::to_ascii_lowercase).as_deref());
         if mode != Mode::Off {
             tracing::info!(
                 ?mode,
-                "VICTORYX_BUFFER_AHEAD: buffer views the title writes are noted{}; at most {} MB and {} copies a frame, \
+                "REVIVE_BUFFER_AHEAD: buffer views the title writes are noted{}; at most {} MB and {} copies a frame, \
                  {} MB made and not bound yet",
                 if mode == Mode::On { " and their host copies made ahead on a worker" } else { " (report only)" },
                 FRAME_BYTES >> 20,
@@ -268,7 +268,7 @@ fn start_worker() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         if let Err(e) = std::thread::Builder::new().name("vx-bufahead".into()).spawn(worker) {
-            tracing::warn!(error = %e, "VICTORYX_BUFFER_AHEAD: the worker did not start; nothing is made ahead");
+            tracing::warn!(error = %e, "REVIVE_BUFFER_AHEAD: the worker did not start; nothing is made ahead");
         }
     });
 }
@@ -454,7 +454,7 @@ fn report_now_and_then() {
     let n = |c_: C| c[c_ as usize];
     let ms = |c_: C| c[c_ as usize] as f64 / 1e6;
     tracing::info!(
-        "VICTORYX_BUFFER_AHEAD ({:?}), from the start: {} ranges noted ({:.0} MB), {} dropped for a full queue; \
+        "REVIVE_BUFFER_AHEAD ({:?}), from the start: {} ranges noted ({:.0} MB), {} dropped for a full queue; \
          made ahead {} ({:.0} MB, {:.0} ms), found made {}, none to make {}, skipped {} for the frame's limit and {} \
          for the unbound limit; found at a bind {}, let go unbound {}, forgotten unbound {}, {:.0} MB unbound now; \
          binds' makings over 1 ms: {} ({:.0} ms), of them noted 5 ms or more before {}, never noted {}, \
@@ -482,7 +482,7 @@ fn report_now_and_then() {
         n(C::SlowSkipped),
     );
     if n(C::NotesCleared) > 0 {
-        tracing::info!(times = n(C::NotesCleared), "VICTORYX_BUFFER_AHEAD: the notes started again (full)");
+        tracing::info!(times = n(C::NotesCleared), "REVIVE_BUFFER_AHEAD: the notes started again (full)");
     }
 }
 

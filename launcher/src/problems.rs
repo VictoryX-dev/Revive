@@ -30,7 +30,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Short stutters while driving or turning",
         help: "A draw whose pipeline is still being made waits for it at most this long a frame, instead of \
                until it is made: the frame goes on, and what it draws shows a frame or two later.",
-        env: "VICTORYX_PIPELINE_WAIT_MS",
+        env: "REVIVE_PIPELINE_WAIT_MS",
         choices: &[("8 ms a frame", "8"), ("4 ms a frame", "4")],
         default: "wait until made",
         expert: false,
@@ -41,7 +41,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Stutter on an Intel CPU with E-cores",
         help: "The game's threads are not bound to the fast cores: Windows places them. On a Ryzen with two \
                core dies, \"one die\" keeps them on the first.",
-        env: "VICTORYX_CORES",
+        env: "REVIVE_CORES",
         choices: &[("let Windows place", "free"), ("one die (Ryzen)", "ccd")],
         default: "fast cores",
         expert: false,
@@ -52,7 +52,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Crash in a cutscene with frame generation on",
         help: "Frame generation without the separate picture of the HUD. The HUD may smear a little in the \
                generated frames.",
-        env: "VICTORYX_FG_HUDLESS",
+        env: "REVIVE_FG_HUDLESS",
         choices: &[("HUD capture off", "0")],
         default: "HUD capture on",
         expert: false,
@@ -63,7 +63,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Crashes with \"device removed\"",
         help: "The driver records what the card was doing when it was lost, into the run's log: send that log \
                with the report. Costs a little speed.",
-        env: "VICTORYX_D3D12_DRED",
+        env: "REVIVE_D3D12_DRED",
         choices: &[("record it", "1")],
         default: "off",
         expert: false,
@@ -74,7 +74,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "High GPU power or fan noise in menus and loading screens",
         help: "Caps frame rate when no 3D world is on screen (menus, loading screens and full-screen maps) \
                instead of presenting hundreds of frames per second. Gameplay and benchmarks are never capped.",
-        env: "VICTORYX_LOADING_REST",
+        env: "REVIVE_LOADING_REST",
         choices: &[("60 fps cap", "60"), ("30 fps cap", "30"), ("uncapped", "0")],
         default: "125 fps cap",
         expert: false,
@@ -86,7 +86,7 @@ pub static FIXES: &[Fix] = &[
         help: "Raises texture streaming distance toward the output/render ratio under DLSS, FSR or XeSS \
                upscaling while at least 768 MiB of VRAM headroom remains, backing off automatically under \
                memory pressure.",
-        env: "VICTORYX_TEXTURES_FOR_SCREEN",
+        env: "REVIVE_TEXTURES_FOR_SCREEN",
         choices: &[("on", "1")],
         default: "off",
         expert: false,
@@ -98,7 +98,7 @@ pub static FIXES: &[Fix] = &[
         help: "Writes small CPU-updated buffer objects directly into CPU-visible GPU memory over Resizable BAR \
                instead of staging async DMA copies. Enabled automatically on discrete GPUs with GPU_UPLOAD and \
                at least 11 GiB of VRAM.",
-        env: "VICTORYX_REBAR_OBJECTS",
+        env: "REVIVE_REBAR_OBJECTS",
         choices: &[("force on", "1"), ("off", "0")],
         default: "auto (>=11 GB ReBAR)",
         expert: false,
@@ -109,7 +109,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Heap first lane (AMD)",
         help: "Pixel shaders read their resource index once per wave. On by default on AMD cards, off on \
                others. Every shader is translated again at the next start.",
-        env: "VICTORYX_HEAP_FIRST_LANE",
+        env: "REVIVE_HEAP_FIRST_LANE",
         choices: &[("on", "1"), ("off", "0")],
         default: "by card",
         expert: true,
@@ -120,7 +120,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Wave size",
         help: "The most lanes a shader wave may have on this card (within what the card offers). Every shader \
                is translated again at the next start.",
-        env: "VICTORYX_HOST_MAX_WAVE",
+        env: "REVIVE_HOST_MAX_WAVE",
         choices: &[("32", "32"), ("64", "64")],
         default: "the card's",
         expert: true,
@@ -130,7 +130,7 @@ pub static FIXES: &[Fix] = &[
         key: "fsr_fg_version",
         symptom: "FSR frame generation version",
         help: "Which of the FSR frame generators the FidelityFX folder offers is used.",
-        env: "VICTORYX_FSR_FG_VERSION",
+        env: "REVIVE_FSR_FG_VERSION",
         choices: &[("3.1", "3.1"), ("4.0", "4.0")],
         default: "the newest",
         expert: true,
@@ -140,7 +140,7 @@ pub static FIXES: &[Fix] = &[
         key: "dxc_opt",
         symptom: "Shader translation opt-in DXC pass",
         help: "Enables an extra DXC optimization pass during shader compilation. Every shader is translated again at the next start.",
-        env: "VICTORYX_DXC_OPT",
+        env: "REVIVE_DXC_OPT",
         choices: &[("on", "1")],
         default: "off",
         expert: true,
@@ -150,7 +150,7 @@ pub static FIXES: &[Fix] = &[
         key: "amd_fast_fp",
         symptom: "AMD fast floating-point shader ops",
         help: "Fast (inexact) floating-point shader math on AMD GPUs: a few fps, at the cost of results that differ from the console's. Off by default; shaders re-translate at the next start.",
-        env: "VICTORYX_AMD_FAST_FP",
+        env: "REVIVE_AMD_FAST_FP",
         choices: &[("off", "0"), ("on", "1")],
         default: "off",
         expert: true,
@@ -160,7 +160,7 @@ pub static FIXES: &[Fix] = &[
         key: "f16_native",
         symptom: "Native 16-bit float shader execution",
         help: "Uses hardware native 16-bit floats on supported GPUs (RDNA 4 / Turing+). Every shader re-translates at the next start.",
-        env: "VICTORYX_F16_NATIVE",
+        env: "REVIVE_F16_NATIVE",
         choices: &[("off", "0"), ("on", "1")],
         default: "by card",
         expert: true,
@@ -170,7 +170,7 @@ pub static FIXES: &[Fix] = &[
         key: "lighting_first",
         symptom: "Lighting-first render phase ordering",
         help: "Puts lighting ahead in the title render-phase queue (auto on 12+ physical cores). Disable if troubleshooting driver timeouts.",
-        env: "VICTORYX_LIGHTING_FIRST",
+        env: "REVIVE_LIGHTING_FIRST",
         choices: &[("off", "0"), ("on", "1")],
         default: "auto (>=12 cores)",
         expert: true,
@@ -180,7 +180,7 @@ pub static FIXES: &[Fix] = &[
         key: "keep_srv_layout",
         symptom: "Keep common SRV texture layout",
         help: "Keeps shader-read textures in a common layout across lists instead of transitioning back cleanly.",
-        env: "VICTORYX_KEEP_SRV_LAYOUT",
+        env: "REVIVE_KEEP_SRV_LAYOUT",
         choices: &[("on", "1")],
         default: "off",
         expert: true,
@@ -190,7 +190,7 @@ pub static FIXES: &[Fix] = &[
         key: "scoped_barriers",
         symptom: "Scoped D3D12 barriers",
         help: "Narrows barrier scopes on supported hosts. Turn off to fall back to broader synchronization while diagnosing visual bugs.",
-        env: "VICTORYX_SCOPED_BARRIERS",
+        env: "REVIVE_SCOPED_BARRIERS",
         choices: &[("off", "0")],
         default: "on",
         expert: true,
@@ -201,7 +201,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "AOT DXC shader pack (shader-pack.bin)",
         help: "Loads ahead-of-time DXC -O3 compiled shaders from shader-pack.bin in the cache folder when \
                present. Turn off to run every non-replaced shader from the live translator for comparison.",
-        env: "VICTORYX_SHADER_PACK",
+        env: "REVIVE_SHADER_PACK",
         choices: &[("off", "0")],
         default: "auto (on)",
         expert: true,
@@ -213,7 +213,7 @@ pub static FIXES: &[Fix] = &[
         help: "Recomputes cheap exact integer and constant-buffer values past high-pressure shader blocks to \
                lower peak VGPR occupancy. Turn off to bisect shader translation issues; every shader \
                re-translates at the next start.",
-        env: "VICTORYX_CROSS_BLOCK_REMAT",
+        env: "REVIVE_CROSS_BLOCK_REMAT",
         choices: &[("off", "0")],
         default: "on",
         expert: true,
@@ -225,7 +225,7 @@ pub static FIXES: &[Fix] = &[
         help: "Keeps rounded console multiply-adds as separate multiply and add ops so depth and colour passes \
                agree to the last bit (preventing dark spots on skin and clothing on NVIDIA GPUs). Every shader \
                re-translates at the next start.",
-        env: "VICTORYX_SPLIT_MAD",
+        env: "REVIVE_SPLIT_MAD",
         choices: &[("on", "1"), ("off", "0")],
         default: "by card (NVIDIA on)",
         expert: true,
@@ -237,7 +237,7 @@ pub static FIXES: &[Fix] = &[
         help: "Copies and sanitizes GPU ExecuteIndirect draw, mesh and counted dispatch arguments in device \
                scratch memory so unfilled sentinel records cannot halt NVIDIA GPUs (0x887A0006). \"All \
                dispatches\" also clamps single uncounted compute dispatches.",
-        env: "VICTORYX_CLAMP_INDIRECT",
+        env: "REVIVE_CLAMP_INDIRECT",
         choices: &[("on", "1"), ("all dispatches", "all"), ("off", "0")],
         default: "auto (NVIDIA on)",
         expert: true,
@@ -248,7 +248,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Elide redundant internal queue fence waits",
         help: "Skips already-completed internal host queue fence waits, coalesces held command-list runs across \
                satisfied waits and drops GPU-empty write-only lists while preserving fence ordering.",
-        env: "VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS",
+        env: "REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS",
         choices: &[("on", "1")],
         default: "off",
         expert: true,
@@ -259,7 +259,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Adaptive distance-band VRAM pressure mip streaming",
         help: "Requests coarser streamed texture mip levels on distant bands first when VRAM pressure rises, \
                restoring full detail automatically once memory pressure decays.",
-        env: "VICTORYX_VRAM_ADAPTIVE",
+        env: "REVIVE_VRAM_ADAPTIVE",
         choices: &[("off", "0")],
         default: "on",
         expert: true,
@@ -270,7 +270,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Split placed alias-pool heaps (WDDM system-RAM spill guard)",
         help: "Caps each placed alias-pool D3D12 heap so fragmented WDDM video memory does not spill a single \
                multi-gigabyte heap into system RAM and collapse frame rate.",
-        env: "VICTORYX_ALIAS_HEAP_MAX_MB",
+        env: "REVIVE_ALIAS_HEAP_MAX_MB",
         choices: &[("256 MB", "256"), ("off (single heap)", "0")],
         default: "512 MB",
         expert: true,
@@ -281,7 +281,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "Native SSE2 thunks for SSE4a insertq (Intel CPUs)",
         help: "Atomically patches SSE4a insertq sites to RFLAGS- and unwind-preserving native SSE2 thunks on \
                CPUs without SSE4a (Intel) instead of taking a fault per execution.",
-        env: "VICTORYX_PATCH_INSERTQ",
+        env: "REVIVE_PATCH_INSERTQ",
         choices: &[("off (emulate)", "0")],
         default: "on",
         expert: true,
@@ -292,7 +292,7 @@ pub static FIXES: &[Fix] = &[
         symptom: "AVX2 SIMD texture tiling and audio convolution",
         help: "Uses bit-exact AVX2 SIMD fast paths for texture tiling/detiling and audio DSP convolution when \
                supported by the CPU. Turn off to force the scalar reference paths.",
-        env: "VICTORYX_INTEL_SIMD",
+        env: "REVIVE_INTEL_SIMD",
         choices: &[("off (scalar)", "0")],
         default: "auto (AVX2)",
         expert: true,
@@ -353,7 +353,7 @@ mod tests {
         u.fixes.insert("pipeline_wait".into(), "999".into());
         u.fixes.insert("nonsense".into(), "1".into());
         let a: Vec<_> = active(&u).map(|(f, v)| (f.env, v)).collect();
-        assert_eq!(a, vec![("VICTORYX_CORES", "free")]);
+        assert_eq!(a, vec![("REVIVE_CORES", "free")]);
     }
 
     #[test]

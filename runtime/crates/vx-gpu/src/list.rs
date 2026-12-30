@@ -122,7 +122,7 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: Mutex<OpenEvents>,
-    /// With `VICTORYX_DEFER_LISTS=1`/`auto`, of a title's list: its calls
+    /// With `REVIVE_DEFER_LISTS=1`/`auto`, of a title's list: its calls
     /// written down for threads of ours to translate (`thin`).
     thin: Mutex<thin::Front>,
 }
@@ -2407,7 +2407,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = vx_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
     // Asked for now, not at the first draw: one list's missing pipelines
-    // are made together (`VICTORYX_PIPELINE_ASK_AHEAD`; never waits).
+    // are made together (`REVIVE_PIPELINE_ASK_AHEAD`; never waits).
     crate::pipeline::ask_ahead(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
@@ -2597,7 +2597,7 @@ mod state {
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
     /// build without the hooks): it goes with the view to the draws that
     /// use it. Diagnostics: the bind is counted, and with
-    /// `VICTORYX_WRITERS=1` its binder noted, apart if the hooks are in and
+    /// `REVIVE_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
     pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
@@ -3527,12 +3527,12 @@ pub fn translator_priority() -> i32 {
 }
 
 /// Whether title list calls are written down and translated on worker threads
-/// (`VICTORYX_DEFER_LISTS=1`/`auto`).
+/// (`REVIVE_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {
     thin::on()
 }
 
-/// A frame the title presented (`VICTORYX_DEFER_LISTS=auto` chooses who
+/// A frame the title presented (`REVIVE_DEFER_LISTS=auto` chooses who
 /// translates).
 pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
@@ -3545,12 +3545,12 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
 }
 
 /// [`thin_submitted`], giving `send` the lists ahead of the first cut at a
-/// memory wait as soon as they are translated (`VICTORYX_THIN_PREFIX_SEND`).
+/// memory wait as soon as they are translated (`REVIVE_THIN_PREFIX_SEND`).
 pub(crate) fn thin_submitted_prefix(lists: &[This], send: impl FnOnce(&[This])) -> Vec<This> {
     thin::submitted_prefix(lists, send)
 }
 
-/// `VICTORYX_THIN_PREFIX_SEND` (off by default; `1` on).
+/// `REVIVE_THIN_PREFIX_SEND` (off by default; `1` on).
 pub(crate) fn thin_prefix_send() -> bool {
     thin::prefix_send()
 }
@@ -3578,7 +3578,7 @@ pub(crate) fn tables_rewriting() -> bool {
 }
 
 /// A submission whose prefix may go to the card now
-/// (`VICTORYX_THIN_PREFIX_SEND`): none while a global table rewrite is under
+/// (`REVIVE_THIN_PREFIX_SEND`): none while a global table rewrite is under
 /// way. Held until its rest is translated.
 pub(crate) fn thin_prefix_open() -> Option<ThinOpen> {
     thin::try_open()

@@ -1,4 +1,4 @@
-//! RDNA nested-join structuring (`VICTORYX_AMD_NESTS`): puts wide side joins of
+//! RDNA nested-join structuring (`REVIVE_AMD_NESTS`): puts wide side joins of
 //! a compute program inside one another for AMD's Windows D3D12 shader compiler
 //! (`amdxc64.dll`).
 //!
@@ -33,10 +33,10 @@ const NONE: usize = usize::MAX;
 pub(crate) const ACTIVATE_RAYS: u64 = 0x39f0_e9ae_b156_a61c;
 
 /// Minimum side-join fan-in (`>= 16` forward incoming edges) required for
-/// `Shader::finish` to structure side joins under `VICTORYX_AMD_NESTS`.
+/// `Shader::finish` to structure side joins under `REVIVE_AMD_NESTS`.
 pub(crate) const DEFAULT_NEST_WIDTH: usize = 16;
 
-/// Mode for `VICTORYX_AMD_NESTS`.
+/// Mode for `REVIVE_AMD_NESTS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AmdNestsMode {
     /// `0` / `off` / `false` / `no`: completely disabled.
@@ -89,14 +89,14 @@ pub(crate) fn amd_nests_mode() -> AmdNestsMode {
     {
         static MODE: std::sync::OnceLock<AmdNestsMode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
-            let raw = std::env::var_os("VICTORYX_AMD_NESTS");
+            let raw = std::env::var_os("REVIVE_AMD_NESTS");
             let lossy = raw.as_ref().map(|v| v.to_string_lossy());
             parse_amd_nests(lossy.as_deref())
         })
     }
 }
 
-/// Pure decision function for whether `VICTORYX_AMD_NESTS` activates on a
+/// Pure decision function for whether `REVIVE_AMD_NESTS` activates on a
 /// shader of stage `is_compute` and container `hash`.
 ///
 /// Non-compute shaders (`!is_compute`, e.g. pixel, mesh, vertex, geometry) are
@@ -120,7 +120,7 @@ pub(crate) fn amd_nests_for(
     }
 }
 
-/// Whether `VICTORYX_AMD_NESTS` is active on this host for compute shader `hash`.
+/// Whether `REVIVE_AMD_NESTS` is active on this host for compute shader `hash`.
 pub(crate) fn amd_nests_enabled(hash: u64) -> bool {
     amd_nests_for(
         amd_nests_mode(),
@@ -189,7 +189,7 @@ impl Module {
 
     /// [`Self::nest_joins`] with optional rejection of active-mask wave
     /// operations (`forbid_wave_ops`, used for unverified compute shaders
-    /// outside [`ACTIVATE_RAYS`] under `VICTORYX_AMD_NESTS=all`).
+    /// outside [`ACTIVATE_RAYS`] under `REVIVE_AMD_NESTS=all`).
     ///
     /// Always rejects pixel-stage modules and any candidate region containing
     /// thread-group barriers (`Attr::NoDuplicate` / `dx.op.barrier`),
@@ -1413,8 +1413,8 @@ mod tests {
     #[test]
     fn victoryx_amd_nests_switch_parsing_scope_and_cache_key() {
         assert!(
-            crate::SWITCHES.contains(&"VICTORYX_AMD_NESTS"),
-            "VICTORYX_AMD_NESTS must be in SWITCHES so cache keys stay isolated"
+            crate::SWITCHES.contains(&"REVIVE_AMD_NESTS"),
+            "REVIVE_AMD_NESTS must be in SWITCHES so cache keys stay isolated"
         );
         for v in [
             None,
@@ -1582,7 +1582,7 @@ mod tests {
             );
         }
 
-        // Under `forbid_wave_ops = true` (VICTORYX_AMD_NESTS=all on unverified shaders),
+        // Under `forbid_wave_ops = true` (REVIVE_AMD_NESTS=all on unverified shaders),
         // active-mask wave ops prevent nesting, while lane-index queries remain safe.
         let mut wave_op = build_side_join_with_call("dx.op.waveActiveOp.i32", Attr::NoUnwind, 119);
         assert_eq!(wave_op.nest_joins_checked(2, true), 0);
@@ -1661,7 +1661,7 @@ mod tests {
         let mut nested = with_test_amd_nests_mode(AmdNestsMode::Here, build);
         assert_ne!(
             unnested, nested,
-            "VICTORYX_AMD_NESTS=here must structure 18-way side join on ACTIVATE_RAYS"
+            "REVIVE_AMD_NESTS=here must structure 18-way side join on ACTIVATE_RAYS"
         );
         if let Some(val_path) = Validator::default_path() {
             let mut val = Validator::load(Some(&val_path)).expect("load Validator");

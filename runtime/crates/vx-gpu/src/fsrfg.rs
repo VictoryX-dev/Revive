@@ -1,11 +1,11 @@
 //! AMD FSR frame generation (`4.0.2` ML on RDNA 4 / `3.1.x` elsewhere), plus
 //! the unified swap-chain proxy wrapper [`Proxy`] hosting either AMD's
-//! FidelityFX DX12 proxy swap chain (`VICTORYX_FSR_PROXY=1`) or Intel's XeSS
+//! FidelityFX DX12 proxy swap chain (`REVIVE_FSR_PROXY=1`) or Intel's XeSS
 //! Frame Generation proxy swap chain ([`crate::xefg::Presentation`]).
 //!
 //! Upgrades over baseline:
 //! - Full FidelityFX SDK 2.0 `ffx_framegeneration.h` flags: `ASYNC_WORKLOAD_SUPPORT`
-//!   (async compute queue overlap on AMD proxy path via `VICTORYX_FSR_PROXY_ASYNC`,
+//!   (async compute queue overlap on AMD proxy path via `REVIVE_FSR_PROXY_ASYNC`,
 //!   default on when proxy is enabled) and `DEPTH_INFINITE`.
 //! - Accurate HDR transfer function + luminance metadata for both scRGB
 //!   (`R16G16B16A16_FLOAT`) and HDR10 PQ (`R10G10B10A2_UNORM` when `hdr::hdr_active()`),
@@ -29,7 +29,7 @@ use crate::ffx::{self, Header, OK, Resource};
 
 pub(crate) mod earlier;
 
-/// `VICTORYX_FSR_FG_PLAIN_PICTURE`, on by default: AMD's generator is given
+/// `REVIVE_FSR_FG_PLAIN_PICTURE`, on by default: AMD's generator is given
 /// the title's picture in a texture no shader may write, like one of a swap
 /// chain. Its library (3.1.6) makes another, worse frame of the same picture
 /// where shaders may (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`): what comes
@@ -38,7 +38,7 @@ pub(crate) mod earlier;
 /// to compare; to go once it was seen on every FSR version the launcher offers.
 pub(crate) fn plain_picture() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| plain_picture_of(std::env::var("VICTORYX_FSR_FG_PLAIN_PICTURE").ok().as_deref()))
+    *ON.get_or_init(|| plain_picture_of(std::env::var("REVIVE_FSR_FG_PLAIN_PICTURE").ok().as_deref()))
 }
 
 fn plain_picture_of(value: Option<&str>) -> bool {
@@ -152,13 +152,13 @@ pub(crate) fn version_matches(requested: &str, name: &str) -> bool {
     cand == req || cand.starts_with(&format!("{req}."))
 }
 
-/// The version id `VICTORYX_FSR_FG_VERSION` asks for (highest matching semver),
+/// The version id `REVIVE_FSR_FG_VERSION` asks for (highest matching semver),
 /// if it names one the card offers.
 fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
     PINNED
         .get_or_init(|| {
-            let asked = std::env::var("VICTORYX_FSR_FG_VERSION").ok()?.trim().to_owned();
+            let asked = std::env::var("REVIVE_FSR_FG_VERSION").ok()?.trim().to_owned();
             if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
                 return None;
             }
@@ -174,12 +174,12 @@ fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
                 .cloned();
             match &found {
                 Some((_, name)) => {
-                    tracing::info!(asked, version = %name, "FSR frame generation: version pinned by VICTORYX_FSR_FG_VERSION");
+                    tracing::info!(asked, version = %name, "FSR frame generation: version pinned by REVIVE_FSR_FG_VERSION");
                 }
                 None => tracing::warn!(
                     asked,
                     offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "FSR frame generation: VICTORYX_FSR_FG_VERSION names no version the card offers; the newest is taken"
+                    "FSR frame generation: REVIVE_FSR_FG_VERSION names no version the card offers; the newest is taken"
                 ),
             }
             found
@@ -325,12 +325,12 @@ pub(crate) fn flags(
     flags
 }
 
-/// Whether `VICTORYX_FSR_PROXY_ASYNC` enables async compute overlap inside AMD's
-/// proxy swap chain (default ON when `VICTORYX_FSR_PROXY=1`; set `0`/`off` to force sync).
+/// Whether `REVIVE_FSR_PROXY_ASYNC` enables async compute overlap inside AMD's
+/// proxy swap chain (default ON when `REVIVE_FSR_PROXY=1`; set `0`/`off` to force sync).
 pub(crate) fn proxy_async_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_FSR_PROXY_ASYNC")
+        std::env::var("REVIVE_FSR_PROXY_ASYNC")
             .ok()
             .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
@@ -624,7 +624,7 @@ unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32
     result
 }
 
-/// Resolves `VICTORYX_FSR_PROXY`: strictly gated to native Windows AMD GPUs
+/// Resolves `REVIVE_FSR_PROXY`: strictly gated to native Windows AMD GPUs
 /// (`is_amd && !on_wine`) and opt-in (`default off`).
 fn parse_proxy_setting(setting: Option<&str>, is_amd: bool, on_wine: bool) -> bool {
     if !is_amd || on_wine {
@@ -638,24 +638,24 @@ fn parse_proxy_setting(setting: Option<&str>, is_amd: bool, on_wine: bool) -> bo
 
 /// The view-space-to-meters factor given to FSR frame generation's prepare: 0 (unknown to
 /// the runtime, as skuza-oss/vodka and larp-more-better give it) unless
-/// `VICTORYX_FSR_FG_METERS` is `title` (or `1`/`on`), when the title's own factor is given,
+/// `REVIVE_FSR_FG_METERS` is `title` (or `1`/`on`), when the title's own factor is given,
 /// as before. The title's value is logged once.
 fn prepare_meters(title: f32) -> f32 {
     static SETTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let use_title = *SETTING.get_or_init(|| meters_from_title(std::env::var("VICTORYX_FSR_FG_METERS").ok().as_deref()));
+    let use_title = *SETTING.get_or_init(|| meters_from_title(std::env::var("REVIVE_FSR_FG_METERS").ok().as_deref()));
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!(
             title,
             given = use_title,
-            "FSR frame generation: the title's view-space-to-meters factor ({}; VICTORYX_FSR_FG_METERS=title gives it)",
+            "FSR frame generation: the title's view-space-to-meters factor ({}; REVIVE_FSR_FG_METERS=title gives it)",
             if use_title { "given" } else { "0 given instead" }
         );
     }
     meters_for(title, use_title)
 }
 
-/// `VICTORYX_FSR_FG_METERS`: whether the title's factor is given (`title`, `1`, `on`, `true`,
+/// `REVIVE_FSR_FG_METERS`: whether the title's factor is given (`title`, `1`, `on`, `true`,
 /// `yes`); anything else, and unset, gives 0.
 fn meters_from_title(setting: Option<&str>) -> bool {
     matches!(
@@ -671,16 +671,16 @@ fn meters_for(title: f32, use_title: bool) -> f32 {
 
 fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
     static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let setting = SETTING.get_or_init(|| std::env::var("VICTORYX_FSR_PROXY").ok());
+    let setting = SETTING.get_or_init(|| std::env::var("REVIVE_FSR_PROXY").ok());
     parse_proxy_setting(setting.as_deref(), is_amd, on_wine)
 }
 
-/// Whether `VICTORYX_FSR_PROXY_UI` uses AMD's separate UI composition pass when
+/// Whether `REVIVE_FSR_PROXY_UI` uses AMD's separate UI composition pass when
 /// the title presents separate overlay planes (on unless `0`/`off`/`false`/`no`).
 pub(crate) fn proxy_ui_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_FSR_PROXY_UI")
+        std::env::var("REVIVE_FSR_PROXY_UI")
             .ok()
             .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
@@ -821,7 +821,7 @@ impl FsrProxy {
             offered = ?names,
             async_compute = proxy_async_enabled(),
             format = desc.Format.0,
-            "FSR proxy: AMD FidelityFX swap chain enabled (opt-in via VICTORYX_FSR_PROXY=1)"
+            "FSR proxy: AMD FidelityFX swap chain enabled (opt-in via REVIVE_FSR_PROXY=1)"
         );
         Some((chain, proxy))
     }
@@ -899,7 +899,7 @@ impl FsrProxy {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::info!(
-                        "FSR proxy: separate premultiplied UI composition active (VICTORYX_FSR_PROXY_UI=0 to blend on backbuffer)"
+                        "FSR proxy: separate premultiplied UI composition active (REVIVE_FSR_PROXY_UI=0 to blend on backbuffer)"
                     );
                 });
             }
@@ -994,9 +994,9 @@ pub(crate) enum Proxy {
 }
 
 impl Proxy {
-    /// Creates either an Intel XeFG proxy swap chain (when `VICTORYX_XESS_FG` /
+    /// Creates either an Intel XeFG proxy swap chain (when `REVIVE_XESS_FG` /
     /// `frame_generator=xefg` is requested) or AMD's FidelityFX proxy swap chain
-    /// (when `VICTORYX_FSR_PROXY=1`).
+    /// (when `REVIVE_FSR_PROXY=1`).
     pub(crate) fn create(
         is_amd: bool,
         factory: &IDXGIFactory2,

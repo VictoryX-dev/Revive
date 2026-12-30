@@ -3,8 +3,8 @@
 //! places with an offset ([`config::place`]).
 //!
 //! F9 shows and hides it (`super::perf::key`); Shift+F9 goes to the next preset. Its options come
-//! at the start from `VICTORYX_HUD` (`revive-runtime run` sets it from the menu's file's `hud_*` keys),
-//! after r6's `VICTORYX_PANEL_*` variables, and change live from the F10 menu ([`set`]).
+//! at the start from `REVIVE_HUD` (`revive-runtime run` sets it from the menu's file's `hud_*` keys),
+//! after r6's `REVIVE_PANEL_*` variables, and change live from the F10 menu ([`set`]).
 //!
 //! Hidden, it costs a present one atomic load (`super::perf::frame`). Shown, each of the title's
 //! frames at the host's present notes its time into a ring allocated when the HUD showed
@@ -46,8 +46,8 @@ static SHOWING: Mutex<()> = Mutex::new(());
 /// Wakes the painting thread early (an option changed, the HUD hid).
 static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
-/// The options as the start gives them: the defaults, r6's panel variables, `VICTORYX_HUD`, and
-/// whether `VICTORYX_PERF_OVERLAY` shows the HUD (and with which preset).
+/// The options as the start gives them: the defaults, r6's panel variables, `REVIVE_HUD`, and
+/// whether `REVIVE_PERF_OVERLAY` shows the HUD (and with which preset).
 fn from_env() -> (Config, bool) {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let mut c = Config::default();
@@ -57,17 +57,17 @@ fn from_env() -> (Config, bool) {
         "panel_opacity",
         "panel_color",
     ] {
-        if let Some(v) = var(&format!("VICTORYX_{}", key.to_ascii_uppercase())) {
+        if let Some(v) = var(&format!("REVIVE_{}", key.to_ascii_uppercase())) {
             c.legacy(key, &v);
         }
     }
-    let taken = var("VICTORYX_HUD")
+    let taken = var("REVIVE_HUD")
         .map(|spec| c.apply_spec(&spec))
         .unwrap_or_default();
-    let small_detail = var("VICTORYX_PANEL_SMALL_DETAIL")
+    let small_detail = var("REVIVE_PANEL_SMALL_DETAIL")
         .is_none_or(|v| !matches!(v.trim(), "0" | "off" | "false"));
     let (shown, preset) = config::start(
-        &var("VICTORYX_PERF_OVERLAY").unwrap_or_default(),
+        &var("REVIVE_PERF_OVERLAY").unwrap_or_default(),
         small_detail,
     );
     if let Some(p) = preset
@@ -553,10 +553,10 @@ mod tests {
     }
 
     /// PNG pictures of the HUD over a made-up game frame, each preset and theme, written where
-    /// `VICTORYX_HUD_PREVIEWS` says (nothing is written without it).
+    /// `REVIVE_HUD_PREVIEWS` says (nothing is written without it).
     #[test]
     fn previews() {
-        let Some(dir) = std::env::var_os("VICTORYX_HUD_PREVIEWS") else {
+        let Some(dir) = std::env::var_os("REVIVE_HUD_PREVIEWS") else {
             return;
         };
         let dir = std::path::PathBuf::from(dir);
@@ -676,7 +676,7 @@ mod tests {
             .expect("written");
         }
         // A P6 picture left in the folder (r6's panel, from `vx_hle`'s `perf_picture` test with
-        // `VICTORYX_PERF_SHOT`), made a PNG beside these for comparing.
+        // `REVIVE_PERF_SHOT`), made a PNG beside these for comparing.
         for entry in std::fs::read_dir(&dir).expect("the folder").flatten() {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "ppm") {

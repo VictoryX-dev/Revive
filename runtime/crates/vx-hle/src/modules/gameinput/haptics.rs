@@ -1,4 +1,4 @@
-//! DualSense haptics (`VICTORYX_DS_HAPTICS`, default on when a PlayStation
+//! DualSense haptics (`REVIVE_DS_HAPTICS`, default on when a PlayStation
 //! controller is detected; `0` disables): the PS5 build's haptic sounds,
 //! played on the controller's actuators. Ported from lobomfz/VIctory-xmem#273
 //! (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only.
@@ -26,7 +26,7 @@
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
 //! Xbox build applies neither. The default is +8 dB: in play the group peaks
 //! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
-//! wired pad. `VICTORYX_HAPTICS_GAIN_DB` overrides it. `VICTORYX_HAPTICS_LOG=1`
+//! wired pad. `REVIVE_HAPTICS_GAIN_DB` overrides it. `REVIVE_HAPTICS_LOG=1`
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
@@ -277,7 +277,7 @@ fn bluetooth_preset(raw: Option<&str>) -> u8 {
 pub(super) fn bluetooth_volume() -> u8 {
     static PRESET: LazyLock<u8> = LazyLock::new(|| {
         bluetooth_preset(
-            std::env::var("VICTORYX_DS_BT_SPEAKER_VOLUME")
+            std::env::var("REVIVE_DS_BT_SPEAKER_VOLUME")
                 .ok()
                 .as_deref(),
         )
@@ -328,7 +328,7 @@ struct SpeakerMeter {
 
 impl SpeakerLevel {
     fn from_env() -> Self {
-        Self::new(std::env::var("VICTORYX_DS_SPEAKER_GAIN_DB").ok().as_deref())
+        Self::new(std::env::var("REVIVE_DS_SPEAKER_GAIN_DB").ok().as_deref())
     }
 
     fn new(raw: Option<&str>) -> Self {
@@ -419,7 +419,7 @@ fn interleave(
 }
 
 fn gain_from_env() -> f32 {
-    let db = std::env::var("VICTORYX_HAPTICS_GAIN_DB")
+    let db = std::env::var("REVIVE_HAPTICS_GAIN_DB")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|db| db.is_finite())
@@ -518,7 +518,7 @@ unsafe fn take(group: usize, speaker: bool) {
 }
 
 /// Starts the controller player thread and enables ring capture once (at startup
-/// when a PlayStation pad is present or `VICTORYX_DS_HAPTICS=1`, or later when a
+/// when a PlayStation pad is present or `REVIVE_DS_HAPTICS=1`, or later when a
 /// PlayStation pad connects after launch).
 #[cfg(windows)]
 fn start_player() {
@@ -546,7 +546,7 @@ fn start_player() {
             20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
         ),
         log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators (VICTORYX_DS_HAPTICS, VICTORYX_HAPTICS_GAIN_DB, VICTORYX_HAPTICS_LOG)"
+        "haptics: the PadHaptics submix goes to the DualSense's actuators (REVIVE_DS_HAPTICS, REVIVE_HAPTICS_GAIN_DB, REVIVE_HAPTICS_LOG)"
     );
 }
 
@@ -687,26 +687,26 @@ pub(super) fn reset_for_test() {
 
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
-/// connects later; `VICTORYX_DS_HAPTICS=0` disables it).
+/// connects later; `REVIVE_DS_HAPTICS=0` disables it).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub(super) unsafe fn apply_asked(base: usize, size: usize) {
-    let setting = parse_haptics_setting(std::env::var("VICTORYX_DS_HAPTICS").ok().as_deref());
+    let setting = parse_haptics_setting(std::env::var("REVIVE_DS_HAPTICS").ok().as_deref());
     match setting {
         HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by VICTORYX_DS_HAPTICS=0");
+            tracing::debug!("haptics: disabled by REVIVE_DS_HAPTICS=0");
             return;
         }
         HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
-            tracing::debug!("haptics: skipped because VICTORYX_DUALSENSE=0");
+            tracing::debug!("haptics: skipped because REVIVE_DUALSENSE=0");
             return;
         }
         HapticsSetting::Auto | HapticsSetting::ForceOn => {}
     }
     LOG.store(
-        super::playstation::env_flag("VICTORYX_HAPTICS_LOG"),
+        super::playstation::env_flag("REVIVE_HAPTICS_LOG"),
         Ordering::Relaxed,
     );
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size || PAD_HAPTICS_ID + 2 > size {
@@ -734,7 +734,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         start_player();
     } else {
         tracing::info!(
-            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; VICTORYX_DS_HAPTICS=0 disables)"
+            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; REVIVE_DS_HAPTICS=0 disables)"
         );
     }
 }
@@ -756,7 +756,7 @@ pub(super) unsafe fn install_speaker(base: usize) {
     }
     // Let players keep voice audio on their main output without losing HD
     // haptics. In that case leave all of the title's voice routes intact.
-    let voice = parse_haptics_setting(std::env::var("VICTORYX_DS_SPEAKER").ok().as_deref());
+    let voice = parse_haptics_setting(std::env::var("REVIVE_DS_SPEAKER").ok().as_deref());
     // SAFETY: the caller's promise.
     let speaker = voice != HapticsSetting::Off
         && unsafe { pad_speaker::install(base, crate::runtime::image_size(base)) };
@@ -1107,7 +1107,7 @@ mod player {
     }
 }
 
-/// Hooks the mixer when `VICTORYX_DS_HAPTICS` is on (default on when a PlayStation
+/// Hooks the mixer when `REVIVE_DS_HAPTICS` is on (default on when a PlayStation
 /// controller is detected; `0` disables), once, in the main image.
 #[cfg(windows)]
 pub(super) fn install() {
@@ -1384,7 +1384,7 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("")), HapticsSetting::Auto);
         assert_eq!(parse_haptics_setting(Some("   ")), HapticsSetting::Auto);
         assert_eq!(parse_haptics_setting(Some("0")), HapticsSetting::Off);
-        // Windows cmd `set VICTORYX_DS_HAPTICS=0 && ...` leaves a trailing space.
+        // Windows cmd `set REVIVE_DS_HAPTICS=0 && ...` leaves a trailing space.
         assert_eq!(parse_haptics_setting(Some("0 ")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some(" off ")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);

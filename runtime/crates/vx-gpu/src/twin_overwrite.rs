@@ -1,4 +1,4 @@
-//! Full-overwrite depth-plane `twin_in` copy elision (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+//! Full-overwrite depth-plane `twin_in` copy elision (`REVIVE_TWIN_OVERWRITE_SKIP`).
 //!
 //! When a depth/stencil texture transitions into `UNORDERED_ACCESS`, `vx-gpu`
 //! normally copies the depth (or stencil) plane into its colour twin (`twin_in`)

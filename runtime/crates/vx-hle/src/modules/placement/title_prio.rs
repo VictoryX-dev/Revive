@@ -1,4 +1,4 @@
-//! `VICTORYX_TITLE_PRIO=lmb` (off by default; for A/B only): the
+//! `REVIVE_TITLE_PRIO=lmb` (off by default; for A/B only): the
 //! priorities the title asks for its own threads, retuned for a PC.
 //!
 //! On the console each of the title's threads has a core to itself or
@@ -18,7 +18,7 @@
 //!   every other thread get what they ask for.
 //!
 //! Our own boost of critical subrender phases (the app's
-//! `VICTORYX_SUBRENDER_BOOST_PRIORITY`) raises a thread only when it runs
+//! `REVIVE_SUBRENDER_BOOST_PRIORITY`) raises a thread only when it runs
 //! below the boost, so with this a subrender worker stays at +2 and never
 //! goes past it.
 //!
@@ -62,10 +62,10 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The real entry (image offset) of each title thread, by thread id.
 static ENTRIES: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
 
-/// Whether `VICTORYX_TITLE_PRIO` asks for the retune: `lmb`, read once.
+/// Whether `REVIVE_TITLE_PRIO` asks for the retune: `lmb`, read once.
 pub(super) fn wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| parse(std::env::var("VICTORYX_TITLE_PRIO").ok().as_deref()))
+    *WANTED.get_or_init(|| parse(std::env::var("REVIVE_TITLE_PRIO").ok().as_deref()))
 }
 
 /// Whether the value is `lmb` (any case, trimmed).
@@ -80,13 +80,13 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
-        tracing::warn!("title thread priorities (VICTORYX_TITLE_PRIO=lmb): the image {blake3_hex} is not the known build; left as asked");
+        tracing::warn!("title thread priorities (REVIVE_TITLE_PRIO=lmb): the image {blake3_hex} is not the known build; left as asked");
         return;
     }
     BASE.store(base, Relaxed);
     ON.store(true, Relaxed);
     tracing::info!(
-        "title thread priorities (VICTORYX_TITLE_PRIO=lmb): render and subrender threads at highest, SysDependency jobs at normal"
+        "title thread priorities (REVIVE_TITLE_PRIO=lmb): render and subrender threads at highest, SysDependency jobs at normal"
     );
 }
 
@@ -139,7 +139,7 @@ pub(super) extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i
             entry = format_args!("title+{:#x}", entry.unwrap_or_default()),
             asked = priority,
             given,
-            "title thread priorities (VICTORYX_TITLE_PRIO=lmb): a thread's priority retuned"
+            "title thread priorities (REVIVE_TITLE_PRIO=lmb): a thread's priority retuned"
         );
     }
     set(thread, given)

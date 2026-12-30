@@ -250,17 +250,17 @@ pub fn run(
     // No host device: making one mid-batch (for a replacement's policy) would change the
     // translator's vendor and wave for the programs after it (`shader_replace::without_host`).
     shader_replace::without_host();
-    // `VICTORYX_HOST_MAX_WAVE=32`: translate as for a host whose waves have
+    // `REVIVE_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = host_max_wave_from_env(std::env::var("VICTORYX_HOST_MAX_WAVE").ok().as_deref()) {
+    if let Some(n) = host_max_wave_from_env(std::env::var("REVIVE_HOST_MAX_WAVE").ok().as_deref()) {
         vx_shader::emit::set_host_max_wave(n);
     }
     vx_shader::emit::set_host_uses_native_f16(
         vx_shader::emit::host_native_f16_override() == Some(true),
     );
-    // `VICTORYX_TRANSLATE_AS=rdna4`: as the runtime does on an AMD RX 9000 card, so that what a
-    // card of that kind gets can be looked at offline (`--list` with `VICTORYX_EMIT_DUMP`).
-    let as_rdna4 = std::env::var("VICTORYX_TRANSLATE_AS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("rdna4"));
+    // `REVIVE_TRANSLATE_AS=rdna4`: as the runtime does on an AMD RX 9000 card, so that what a
+    // card of that kind gets can be looked at offline (`--list` with `REVIVE_EMIT_DUMP`).
+    let as_rdna4 = std::env::var("REVIVE_TRANSLATE_AS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("rdna4"));
     if as_rdna4 {
         vx_shader::emit::set_host_max_wave(64);
         vx_shader::emit::set_host_amd(true);
@@ -697,9 +697,9 @@ fn check(
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
     }
-    // `VICTORYX_EMIT_DUMP` with `--list`: every emitted shader as a file.
+    // `REVIVE_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
-        && let Ok(dir) = std::env::var("VICTORYX_EMIT_DUMP")
+        && let Ok(dir) = std::env::var("REVIVE_EMIT_DUMP")
     {
         let name: String = label()
             .chars()
@@ -743,7 +743,7 @@ fn check(
                 .find(|l| l.contains("error"))
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = std::env::var("VICTORYX_EMIT_DUMP") {
+            if let Ok(dir) = std::env::var("REVIVE_EMIT_DUMP") {
                 let n = t
                     .failed
                     .get(&format!("validator: {first}"))
@@ -944,7 +944,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Parses the `VICTORYX_HOST_MAX_WAVE` override. Trim shell-added whitespace,
+/// Parses the `REVIVE_HOST_MAX_WAVE` override. Trim shell-added whitespace,
 /// as other VICTORYX switches do.
 fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())

@@ -410,9 +410,9 @@ impl Invocation {
         // The default is to prime the driver's cache too. An explicit
         // opt-out permits verified disk hits to bypass driver creation.
         let disk_only = env.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("VICTORYX_WARM_FROM_BLOBS") && matches!(v.trim(), "0" | "off")
+            k.eq_ignore_ascii_case("REVIVE_WARM_FROM_BLOBS") && matches!(v.trim(), "0" | "off")
         });
-        for (name, value) in [("VICTORYX_PRELOAD", "1"), ("VICTORYX_WARM_FROM_BLOBS", if disk_only { "0" } else { "1" })] {
+        for (name, value) in [("REVIVE_PRELOAD", "1"), ("REVIVE_WARM_FROM_BLOBS", if disk_only { "0" } else { "1" })] {
             env.retain(|k, _| !k.eq_ignore_ascii_case(name));
             env.insert(name.into(), value.into());
         }
@@ -2110,8 +2110,8 @@ mod tests {
     fn disk_only_is_explicit_and_handles_windows_variable_casing() {
         let env = BTreeMap::from([("victoryx_warm_from_blobs".to_owned(), "0".to_owned())]);
         let inv = Invocation::new(Some(Path::new("runtime.exe")), None, &env, Path::new("game.exe"), false).unwrap();
-        assert_eq!(inv.env["VICTORYX_WARM_FROM_BLOBS"], "0");
-        assert_eq!(inv.env["VICTORYX_PRELOAD"], "1");
+        assert_eq!(inv.env["REVIVE_WARM_FROM_BLOBS"], "0");
+        assert_eq!(inv.env["REVIVE_PRELOAD"], "1");
         assert_eq!(inv.env.len(), 2);
     }
 
@@ -2119,15 +2119,15 @@ mod tests {
     fn forces_the_two_switches_and_an_absolute_game_path() {
         let env = BTreeMap::from([
             ("victoryx_preload".to_owned(), "0".to_owned()),
-            ("VICTORYX_OTHER".to_owned(), "x".to_owned()),
+            ("REVIVE_OTHER".to_owned(), "x".to_owned()),
         ]);
         let inv = Invocation::new(Some(Path::new("runtime.exe")), None, &env, Path::new("game.exe"), false).unwrap();
         assert_eq!(
             inv.env,
             BTreeMap::from([
-                ("VICTORYX_OTHER".to_owned(), "x".to_owned()),
-                ("VICTORYX_PRELOAD".to_owned(), "1".to_owned()),
-                ("VICTORYX_WARM_FROM_BLOBS".to_owned(), "1".to_owned()),
+                ("REVIVE_OTHER".to_owned(), "x".to_owned()),
+                ("REVIVE_PRELOAD".to_owned(), "1".to_owned()),
+                ("REVIVE_WARM_FROM_BLOBS".to_owned(), "1".to_owned()),
             ])
         );
         assert!(inv.game.is_absolute());
@@ -2312,7 +2312,7 @@ mod tests {
             let v = outcome(
                 "done",
                 "if not \"%1\"==\"prepare-pipelines\" exit /b 9\n\
-                 if not \"%VICTORYX_PRELOAD%%VICTORYX_WARM_FROM_BLOBS%\"==\"11\" exit /b 8\n\
+                 if not \"%REVIVE_PRELOAD%%REVIVE_WARM_FROM_BLOBS%\"==\"11\" exit /b 8\n\
                  echo log line\necho PREPARE progress 0 0\necho PREPARE stats 123 2 3 4 5 6 7\n\
                  echo PREPARE done 10 10 1\nexit /b 0",
             );

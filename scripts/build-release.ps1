@@ -17,7 +17,7 @@
 # the commit, so a re-run of the same commit gives the same name); a version
 # that does not already end in the commit gets -<commit> appended to the ZIP
 # name. The runtime embeds the version and commit exactly as package.ps1
-# does (VICTORYX_VERSION, VICTORYX_COMMIT; `revive-runtime build-info`).
+# does (REVIVE_VERSION, REVIVE_COMMIT; `revive-runtime build-info`).
 #
 # Validation (any failure stops the build with a non-zero exit code):
 #   - the repository passes scripts\check-restricted.ps1 (denylist);
@@ -40,26 +40,26 @@ param(
     # The CI run number; 0 for a local build.
     [int]$RunNumber = 0,
     [switch]$WithFidelityFx,
-    [string]$FidelityFxDir = $env:VICTORYX_FIDELITYFX_DIR,
+    [string]$FidelityFxDir = $env:REVIVE_FIDELITYFX_DIR,
     # The AMD FidelityFX SDK release the DLLs came from, for the manifest
     # (package.ps1 -SdkRelease; default: from the folder's name).
     [string]$FidelityFxRelease = $env:FIDELITYFX_SDK_RELEASE,
     [switch]$WithAgilitySdk,
-    [string]$AgilitySdkDir = $env:VICTORYX_AGILITY_SDK,
+    [string]$AgilitySdkDir = $env:REVIVE_AGILITY_SDK,
     # ReVIve's compiled replacement shaders (package.ps1 -ShaderReplaceDir).
-    [string]$ShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE,
+    [string]$ShaderReplaceDir = $env:REVIVE_SHADER_REPLACE,
     # The Diagnostic package's own (default: -ShaderReplaceDir): a folder the diagnostics build
     # compiled (rt-counts.txt 'diagnostics'), whose replacements keep the ray-tracing counters
     # its report reads. A release folder works there too; the report then says it lacks them.
-    [string]$DiagnosticShaderReplaceDir = $env:VICTORYX_SHADER_REPLACE_DIAGNOSTIC,
+    [string]$DiagnosticShaderReplaceDir = $env:REVIVE_SHADER_REPLACE_DIAGNOSTIC,
     # Microsoft's Visual C++ runtime DLLs beside revive-runtime.exe (package.ps1 -WithMsvcRuntime).
     [switch]$WithMsvcRuntime,
     # SDL3's gamepad library beside revive-runtime.exe (package.ps1 -WithSdl).
     [switch]$WithSdl,
-    [string]$SdlDir = $env:VICTORYX_SDL_DIR,
+    [string]$SdlDir = $env:REVIVE_SDL_DIR,
     # Microsoft's DirectXShaderCompiler beside revive-runtime.exe (package.ps1 -WithDxc).
     [switch]$WithDxc,
-    [string]$DxcDir = $env:VICTORYX_DXC_DIR,
+    [string]$DxcDir = $env:REVIVE_DXC_DIR,
     # Require the notice files (NOTICE, CREDITS.md, THIRD_PARTY_NOTICES.md) at
     # the repository root: for builds that publish.
     [switch]$RequireNotices,
@@ -96,10 +96,10 @@ function Step([string]$what) { Write-Host "== $what" -ForegroundColor Cyan; $sum
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail 'git is not on PATH' 2 }
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Fail 'cargo is not on PATH' 2 }
 # Validating existing packages needs no SDK folders: the switches then only say what a package is expected to carry.
-if (-not $Validate -and $WithFidelityFx -and -not $FidelityFxDir) { Fail '-WithFidelityFx needs -FidelityFxDir (or VICTORYX_FIDELITYFX_DIR)' 2 }
-if (-not $Validate -and $WithAgilitySdk -and -not $AgilitySdkDir) { Fail '-WithAgilitySdk needs -AgilitySdkDir (or VICTORYX_AGILITY_SDK)' 2 }
-if (-not $Validate -and $WithSdl -and -not $SdlDir) { Fail '-WithSdl needs -SdlDir (or VICTORYX_SDL_DIR)' 2 }
-if (-not $Validate -and $WithDxc -and -not $DxcDir) { Fail '-WithDxc needs -DxcDir (or VICTORYX_DXC_DIR)' 2 }
+if (-not $Validate -and $WithFidelityFx -and -not $FidelityFxDir) { Fail '-WithFidelityFx needs -FidelityFxDir (or REVIVE_FIDELITYFX_DIR)' 2 }
+if (-not $Validate -and $WithAgilitySdk -and -not $AgilitySdkDir) { Fail '-WithAgilitySdk needs -AgilitySdkDir (or REVIVE_AGILITY_SDK)' 2 }
+if (-not $Validate -and $WithSdl -and -not $SdlDir) { Fail '-WithSdl needs -SdlDir (or REVIVE_SDL_DIR)' 2 }
+if (-not $Validate -and $WithDxc -and -not $DxcDir) { Fail '-WithDxc needs -DxcDir (or REVIVE_DXC_DIR)' 2 }
 if ($RunNumber -lt 0) { Fail '-RunNumber must be 0 or more' 2 }
 
 $commit = (git rev-parse --short HEAD).Trim()

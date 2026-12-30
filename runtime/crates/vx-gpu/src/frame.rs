@@ -210,12 +210,12 @@ impl Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORYX_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// `REVIVE_EVEN_PACING=1`: frames begin at least one interval apart, never
 /// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-VICTORYX 6426a77.)
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        let on = std::env::var("REVIVE_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
         if on {
             tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
         }
@@ -254,10 +254,10 @@ static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
 /// menu's or `settings.ini`'s `frame_rate`), 0 before any.
 static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
 
-/// A cap above 60 frames a second, if one is asked for: `VICTORYX_FRAME_RATE`
+/// A cap above 60 frames a second, if one is asked for: `REVIVE_FRAME_RATE`
 /// when set (it fixes the setting), else the settings' `frame_rate`.
 fn rate_above_sixty() -> Option<u32> {
-    std::env::var("VICTORYX_FRAME_RATE")
+    std::env::var("REVIVE_FRAME_RATE")
         .ok()
         .and_then(|rate| rate.trim().parse::<u32>().ok())
         .or_else(|| Some(SETTING_RATE.load(Ordering::Relaxed)))

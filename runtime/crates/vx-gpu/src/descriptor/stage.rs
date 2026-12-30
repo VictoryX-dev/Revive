@@ -605,7 +605,7 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// The changes of host copies of buffers alone ([`changed`]), not of
 /// placed textures or mip handles: what the answers that only ever hold
-/// buffer copies stand under with `VICTORYX_BUFFER_SEQ_ISOLATE=1`
+/// buffer copies stand under with `REVIVE_BUFFER_SEQ_ISOLATE=1`
 /// ([`buffer_seq`]). Every texture event and mip exchange moves [`SEQ`],
 /// and a move of `SEQ` empties every recording thread's buffer memo and
 /// its constant caches (`crate::draw`), though no buffer copy changed:
@@ -642,7 +642,7 @@ pub(crate) fn placed_textures_changed(addresses: &[u64]) {
 
 /// The texture a mip handle shows (`crate::texevents`' handle entry) is
 /// another from now on: as [`placed_texture_changed`], or with
-/// `VICTORYX_MIP_VERSIONS=1` by the handle's version alone ([`mips_changed`]).
+/// `REVIVE_MIP_VERSIONS=1` by the handle's version alone ([`mips_changed`]).
 pub(crate) fn placed_mip_changed(handle: u64) {
     if crate::mips::is_handle(handle) && mip_versions_on() {
         mips_changed(handle);
@@ -652,7 +652,7 @@ pub(crate) fn placed_mip_changed(handle: u64) {
 }
 
 /// Per mip handle, by its low bits, a version moved at each exchange of the
-/// texture the handle shows, with `VICTORYX_MIP_VERSIONS=1`
+/// texture the handle shows, with `REVIVE_MIP_VERSIONS=1`
 /// ([`mips_changed`]). A mip handle is a name (bit 62, `crate::mips`), never
 /// memory a buffer lies in, yet its exchanges went into the change count
 /// and log every buffer answer stands under: every exchange emptied the
@@ -673,14 +673,14 @@ fn mip_version(handle: u64) -> &'static AtomicU64 {
 /// [`view_seq`], which counts them too.
 static MIPS_TOLD: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORYX_MIP_VERSIONS` (default on; `=0` tells an exchange as any
+/// `REVIVE_MIP_VERSIONS` (default on; `=0` tells an exchange as any
 /// texture's change). Read once.
 fn mip_versions_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_MIP_VERSIONS");
+        let on = vx_core::switch::on_unless_off("REVIVE_MIP_VERSIONS");
         if on {
-            tracing::info!("descriptor: VICTORYX_MIP_VERSIONS=1, mip handle exchanges told by the handle's version");
+            tracing::info!("descriptor: REVIVE_MIP_VERSIONS=1, mip handle exchanges told by the handle's version");
         }
         on
     })
@@ -907,7 +907,7 @@ pub(crate) fn seq() -> u64 {
 /// What an answer that may hold a texture view not staged here stands
 /// under (`crate::draw`'s stage cache and table views' slots): [`seq`]
 /// with the mip exchanges told by version alone ([`MIPS_TOLD`]; none with
-/// `VICTORYX_MIP_VERSIONS` off, when this is [`seq`]). Not a count
+/// `REVIVE_MIP_VERSIONS` off, when this is [`seq`]). Not a count
 /// [`changes_in`] or [`met_since`] take.
 pub(crate) fn view_seq() -> u64 {
     SEQ.load(SeqCst).wrapping_add(MIPS_TOLD.load(SeqCst))
@@ -915,7 +915,7 @@ pub(crate) fn view_seq() -> u64 {
 
 /// What an answer holding only buffer copies (`crate::draw`'s memo, its
 /// constant-view caches, its vertex and index buffers) stands under:
-/// [`seq`], or with `VICTORYX_BUFFER_SEQ_ISOLATE=1` the count of buffer
+/// [`seq`], or with `REVIVE_BUFFER_SEQ_ISOLATE=1` the count of buffer
 /// changes alone ([`BUFFER_SEQ`]), which texture events leave. Not a count
 /// [`changes_in`] or [`met_since`] take.
 #[inline]
@@ -929,15 +929,15 @@ fn buffer_count(isolated: bool, seq: &AtomicU64, buffers: &AtomicU64) -> u64 {
     if isolated { buffers.load(SeqCst) } else { seq.load(SeqCst) }
 }
 
-/// `VICTORYX_BUFFER_SEQ_ISOLATE` (default on; `=0` uses [`seq`] for every
+/// `REVIVE_BUFFER_SEQ_ISOLATE` (default on; `=0` uses [`seq`] for every
 /// answer). Read once.
 fn buffer_seq_isolated() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_BUFFER_SEQ_ISOLATE");
+        let on = vx_core::switch::on_unless_off("REVIVE_BUFFER_SEQ_ISOLATE");
         if on {
             tracing::info!(
-                "descriptor: VICTORYX_BUFFER_SEQ_ISOLATE=1, buffer memos stand under buffer changes alone \
+                "descriptor: REVIVE_BUFFER_SEQ_ISOLATE=1, buffer memos stand under buffer changes alone \
                  (texture events no longer empty them)"
             );
         }
@@ -2705,12 +2705,12 @@ pub(crate) mod ways {
         tracing::debug!("  placed buffer views at the title's making per frame: {}", text(&SEEN, frames));
     }
 
-    /// Behind the report of the card's time (`VICTORYX_CARD_TIMES`): the
+    /// Behind the report of the card's time (`REVIVE_CARD_TIMES`): the
     /// counts since the last report, `frames` being the frames of that time.
     pub(crate) fn report(frames: f64) {
         static SEEN: Mutex<[u64; N]> = Mutex::new([0; N]);
         tracing::info!(
-            "placed buffer views at the title's making (VICTORYX_CARD_TIMES), per frame over {frames:.0} frames: {}",
+            "placed buffer views at the title's making (REVIVE_CARD_TIMES), per frame over {frames:.0} frames: {}",
             text(&SEEN, frames)
         );
     }

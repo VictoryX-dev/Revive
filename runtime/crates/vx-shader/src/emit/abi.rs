@@ -1,4 +1,4 @@
-//! The unified resource-binding planner (`VICTORYX_UNIFIED_ABI_PLANNER`): which
+//! The unified resource-binding planner (`REVIVE_UNIFIED_ABI_PLANNER`): which
 //! of a stage's static table bindings leave the descriptor heaps for native
 //! root-signature bindings, chosen together under one DWORD budget.
 //!
@@ -74,7 +74,7 @@ pub(crate) struct Candidate {
     pub weight: u64,
 }
 
-/// How views share a table (`VICTORYX_BUNDLE_TABLE_SRVS`).
+/// How views share a table (`REVIVE_BUNDLE_TABLE_SRVS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bundle {
     /// Never: a table each.
@@ -552,30 +552,30 @@ pub(crate) fn loop_depths(blocks: &[Block]) -> Vec<u32> {
     depth
 }
 
-/// `VICTORYX_UNIFIED_ABI_PLANNER` (default on; `0`/`off`/`false`: the three
+/// `REVIVE_UNIFIED_ABI_PLANNER` (default on; `0`/`off`/`false`: the three
 /// planners of before, one after another).
 pub(crate) fn unified() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_switch_on("VICTORYX_UNIFIED_ABI_PLANNER"))
+    *ON.get_or_init(|| super::lower::env_switch_on("REVIVE_UNIFIED_ABI_PLANNER"))
 }
 
-/// `VICTORYX_PROMOTE_SAMPLERS` (default on).
+/// `REVIVE_PROMOTE_SAMPLERS` (default on).
 pub(crate) fn promote_samplers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_switch_on("VICTORYX_PROMOTE_SAMPLERS"))
+    *ON.get_or_init(|| super::lower::env_switch_on("REVIVE_PROMOTE_SAMPLERS"))
 }
 
-/// `VICTORYX_PROMOTE_TABLE_UAVS` (default on).
+/// `REVIVE_PROMOTE_TABLE_UAVS` (default on).
 pub(crate) fn promote_table_uavs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_switch_on("VICTORYX_PROMOTE_TABLE_UAVS"))
+    *ON.get_or_init(|| super::lower::env_switch_on("REVIVE_PROMOTE_TABLE_UAVS"))
 }
 
-/// `VICTORYX_BUNDLE_TABLE_SRVS`: unset, `1` or `overflow`: [`Bundle::Overflow`];
+/// `REVIVE_BUNDLE_TABLE_SRVS`: unset, `1` or `overflow`: [`Bundle::Overflow`];
 /// `all`: [`Bundle::All`]; `0`/`off`/`false`: [`Bundle::Off`].
 pub(crate) fn bundle_mode() -> Bundle {
     static MODE: OnceLock<Bundle> = OnceLock::new();
-    *MODE.get_or_init(|| bundle_of(std::env::var("VICTORYX_BUNDLE_TABLE_SRVS").ok().as_deref()))
+    *MODE.get_or_init(|| bundle_of(std::env::var("REVIVE_BUNDLE_TABLE_SRVS").ok().as_deref()))
 }
 
 pub(crate) fn bundle_of(value: Option<&str>) -> Bundle {

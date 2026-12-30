@@ -1,5 +1,5 @@
 //! NVIDIA DLSS or AMD FSR in place of the title's FidelityFX upscaler
-//! (on by default; `VICTORYX_UPSCALER=off` leaves the title as it is).
+//! (on by default; `REVIVE_UPSCALER=off` leaves the title as it is).
 //!
 //! The title calls FidelityFX through four imports of
 //! `amd_fidelityfx_loader_xbox.dll`; `apps/victory` puts [`create_context`],
@@ -58,10 +58,10 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `VICTORYX_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
+/// `REVIVE_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| wanted_for(std::env::var("VICTORYX_UPSCALER").ok().as_deref()))
+    *ON.get_or_init(|| wanted_for(std::env::var("REVIVE_UPSCALER").ok().as_deref()))
 }
 
 /// [`wanted`] for the variable's value: every value but `off` or `0`, the
@@ -185,7 +185,7 @@ fn parse_xess_env(value: Option<&str>) -> bool {
 
 fn env_xess_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_xess_env(std::env::var("VICTORYX_UPSCALER").ok().as_deref()))
+    *ON.get_or_init(|| parse_xess_env(std::env::var("REVIVE_UPSCALER").ok().as_deref()))
 }
 
 fn ensure_xess_prepared() {
@@ -213,7 +213,7 @@ fn effective_asked_upscaler() -> u32 {
 /// own ([`status`] says why).
 fn asked_upscaler() -> u32 {
     let asked = effective_asked_upscaler();
-    if asked == XESS || (asked == DEFAULT && !ready(DLSS) && !ready(FSR) && std::env::var_os("VICTORYX_XESS_PATH").is_some()) {
+    if asked == XESS || (asked == DEFAULT && !ready(DLSS) && !ready(FSR) && std::env::var_os("REVIVE_XESS_PATH").is_some()) {
         ensure_xess_prepared();
     }
     let (resolved, fell_back_to_fsr) = resolve_upscaler(asked, ready);
@@ -276,7 +276,7 @@ pub fn live() -> bool {
 }
 
 /// The switch of [`defer_reset`].
-pub const DEFER_RESET_SWITCH: &str = "VICTORYX_DEFER_UPSCALER_RESET";
+pub const DEFER_RESET_SWITCH: &str = "REVIVE_DEFER_UPSCALER_RESET";
 
 /// The words [`DEFER_RESET_SWITCH`] takes.
 const DEFER_RESET_WORDS: [&str; 9] = ["auto", "1", "on", "true", "yes", "0", "off", "false", "no"];
@@ -289,7 +289,7 @@ const DEFER_RESET_WORDS: [&str; 9] = ["auto", "1", "on", "true", "yes", "0", "of
 /// which makes the upscaler's context and the render-size targets again
 /// while frames are in flight.
 ///
-/// `VICTORYX_DEFER_UPSCALER_RESET`: `auto` (the default: unset, empty, or a
+/// `REVIVE_DEFER_UPSCALER_RESET`: `auto` (the default: unset, empty, or a
 /// value that is none of its words) defers on AMD hosts only; `1` (or another
 /// on word) on every host; `0` (or another off word) never defers, so F10
 /// changes are taken live as before. Read once; the host is asked at each
@@ -428,7 +428,7 @@ pub(crate) fn mip_bias_ratio() -> Option<f32> {
     (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
-/// Applies the configured `VICTORYX_MIP_BIAS` policy to a console sampler
+/// Applies the configured `REVIVE_MIP_BIAS` policy to a console sampler
 /// descriptor (`crate::sampler::console`).
 #[inline]
 pub(crate) fn adjust_sampler_mip_bias(desc: D3D12_SAMPLER_DESC, native_bias: f32) -> D3D12_SAMPLER_DESC {
@@ -486,7 +486,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let sides = [w, h, width, height].map(|v| u64::from(v.clamp(0, 0xFFFF) as u16));
     RENDER_SIZE.store(sides[0] | sides[1] << 16 | sides[2] << 32 | sides[3] << 48, Relaxed);
     // The split of large indirect dispatches is bounded by every size the
-    // title renders at (`VICTORYX_SMART_SPLIT`).
+    // title renders at (`REVIVE_SMART_SPLIT`).
     crate::indirect::note_render_size(w.max(0) as u32, h.max(0) as u32);
     crate::indirect::note_render_size(width.max(0) as u32, height.max(0) as u32);
     (w, h)
@@ -1114,10 +1114,10 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// The model folder (`VICTORYX_DLSS_PATH`), or `dlss\` beside `revive-runtime.exe` if present:
+/// The model folder (`REVIVE_DLSS_PATH`), or `dlss\` beside `revive-runtime.exe` if present:
 /// NGX looks for its models there after the program's own folder.
 pub(crate) fn model_folder() -> Option<String> {
-    folder_of(std::env::var("VICTORYX_DLSS_PATH").ok()).or_else(|| {
+    folder_of(std::env::var("REVIVE_DLSS_PATH").ok()).or_else(|| {
         std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.join("dlss")))
@@ -1142,14 +1142,14 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     assert_eq!(folder_of(named.clone()), named);
 }
 
-/// NGX's own log lines (`VICTORYX_DLSS_LOG=1`).
+/// NGX's own log lines (`REVIVE_DLSS_LOG=1`).
 unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     if message.is_null() {
         return;
     }
     // SAFETY: NGX passes a terminated string, valid for the call.
     let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
-    // This callback is registered only when VICTORYX_DLSS_LOG=1. Keep it at INFO
+    // This callback is registered only when REVIVE_DLSS_LOG=1. Keep it at INFO
     // so an opt-in NGX capture is available in ordinary release builds too;
     // the release logging cap intentionally filters DEBUG events.
     tracing::info!(
@@ -1181,7 +1181,7 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset NGX is asked when `VICTORYX_DLSS_PRESET` names none: K before
+/// The preset NGX is asked when `REVIVE_DLSS_PRESET` names none: K before
 /// Ada, M from Ada on and on any other adapter (ported from
 /// `larpcity/larp#6611`, GPL-3.0-or-later).
 fn default_preset(arch: crate::mfg::Arch) -> u32 {
@@ -1198,7 +1198,7 @@ fn default_preset(arch: crate::mfg::Arch) -> u32 {
 ///   Quality, and Balanced; Preset M (13) for Performance; Preset L (12) for
 ///   UltraPerformance.
 /// - On Turing/Ampere (no FP8 Tensor Cores): Preset K (11) for all modes.
-/// - Explicit `VICTORYX_DLSS_PRESET` overrides every mode hint.
+/// - Explicit `REVIVE_DLSS_PRESET` overrides every mode hint.
 fn mode_presets(arch: crate::mfg::Arch, preset_override: Option<u32>) -> [(&'static std::ffi::CStr, u32); 6] {
     if let Some(p) = preset_override {
         return [
@@ -1229,7 +1229,7 @@ fn mode_presets(arch: crate::mfg::Arch, preset_override: Option<u32>) -> [(&'sta
 ///
 /// The two features read hints of different names (`nvsdk_ngx_defs_dlssd.h`
 /// and `nvsdk_ngx_defs.h`): under Super Resolution's names, Ray
-/// Reconstruction ignores `VICTORYX_RR_PRESET` and uses its library's default.
+/// Reconstruction ignores `REVIVE_RR_PRESET` and uses its library's default.
 fn preset_hints(
     arch: crate::mfg::Arch,
     preset_override: Option<u32>,
@@ -1258,17 +1258,17 @@ fn preset_for_quality(arch: crate::mfg::Arch, preset_override: Option<u32>, qual
     }
 }
 
-/// The preset asked (`VICTORYX_DLSS_PRESET`: a letter or the number), else
-/// `default`, and whether `VICTORYX_DLSS_PRESET` named it. Read once, at NGX's
+/// The preset asked (`REVIVE_DLSS_PRESET`: a letter or the number), else
+/// `default`, and whether `REVIVE_DLSS_PRESET` named it. Read once, at NGX's
 /// start: a value it does not know is said once.
 fn preset(default: u32) -> (u32, bool) {
-    let value = std::env::var("VICTORYX_DLSS_PRESET").ok();
+    let value = std::env::var("REVIVE_DLSS_PRESET").ok();
     let named = value.as_deref().is_some_and(|v| !v.trim().is_empty());
     match parse_preset(value.as_deref(), default) {
         Ok(preset) => (preset, named),
         Err(v) => {
             tracing::warn!(
-                "VICTORYX_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): \
+                "REVIVE_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): \
                  preset {} is asked",
                 preset_name(default)
             );
@@ -1277,7 +1277,7 @@ fn preset(default: u32) -> (u32, bool) {
     }
 }
 
-/// `VICTORYX_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
+/// `REVIVE_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
 /// Unset or blank is `default`; anything else is the trimmed value, refused.
 fn parse_preset(value: Option<&str>, default: u32) -> Result<u32, &str> {
@@ -1350,7 +1350,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("VICTORYX_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = std::env::var_os("REVIVE_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -1407,20 +1407,20 @@ pub fn prepare() -> Result<String, String> {
             "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
              model folder {})",
             init_result_text(init_result),
-            model.as_deref().unwrap_or("none: VICTORYX_DLSS_PATH unset")
+            model.as_deref().unwrap_or("none: REVIVE_DLSS_PATH unset")
         ));
     }
     let arch = crate::mfg::arch();
     let (preset, named) = preset(default_preset(arch));
     let preset_override = named.then_some(preset);
     let preset_desc = if let Some(p) = preset_override {
-        format!("preset {} (VICTORYX_DLSS_PRESET)", preset_name(p))
+        format!("preset {} (REVIVE_DLSS_PRESET)", preset_name(p))
     } else if arch == crate::mfg::Arch::AmpereTuring {
         "preset K (default for RTX 20/30)".to_owned()
     } else {
         "presets K/M/L (DLAA-Balanced K, Perf M, UltraPerf L)".to_owned()
     };
-    let negate_jitter = parse_negate_jitter(std::env::var("VICTORYX_DLSS_JITTER").ok().as_deref());
+    let negate_jitter = parse_negate_jitter(std::env::var("REVIVE_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1443,14 +1443,14 @@ pub fn prepare() -> Result<String, String> {
             true => ", Ray Reconstruction ready",
             false => "",
         },
-        if negate_jitter { ", jitter negated (VICTORYX_DLSS_JITTER=negate)" } else { "" }
+        if negate_jitter { ", jitter negated (REVIVE_DLSS_JITTER=negate)" } else { "" }
     ))
 }
 
-/// `VICTORYX_DLSS_JITTER=negate`, as [`vx_core::switch::word`] reads it.
+/// `REVIVE_DLSS_JITTER=negate`, as [`vx_core::switch::word`] reads it.
 fn parse_negate_jitter(value: Option<&str>) -> bool {
     let value = value.map(std::ffi::OsStr::new);
-    vx_core::switch::word_in("VICTORYX_DLSS_JITTER", value, &["negate"]).is_some()
+    vx_core::switch::word_in("REVIVE_DLSS_JITTER", value, &["negate"]).is_some()
 }
 
 /// The title's mode pick went through the detour: `picked` is what the
@@ -2008,15 +2008,15 @@ fn enabled_by_default(name: &str) -> bool {
 }
 
 /// Keep the DLSS Super Resolution feature resident while DLSS Ray Reconstruction
-/// is active (`VICTORYX_DLSS_KEEP_SR`: default on; `0`/`off` frees SR when RR runs).
+/// is active (`REVIVE_DLSS_KEEP_SR`: default on; `0`/`off` frees SR when RR runs).
 fn keep_sr_with_rr() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| enabled_by_default("VICTORYX_DLSS_KEEP_SR"))
+    *KEEP.get_or_init(|| enabled_by_default("REVIVE_DLSS_KEEP_SR"))
 }
 
 fn prewarm_sr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_by_default("VICTORYX_RR_PREWARM_SR"))
+    *ON.get_or_init(|| enabled_by_default("REVIVE_RR_PREWARM_SR"))
 }
 
 fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRequest>) -> Option<FeatureRequest> {
@@ -2814,7 +2814,7 @@ mod tests {
     fn ray_reconstruction_preset_goes_under_its_own_hint_names() {
         const MODES: [&str; 6] = ["DLAA", "Quality", "Balanced", "Performance", "UltraPerformance", "UltraQuality"];
         for arch in [Arch::Blackwell, Arch::Ada, Arch::AmpereTuring, Arch::Other] {
-            // `VICTORYX_DLSS_PRESET` is Super Resolution's and does not reach Ray Reconstruction.
+            // `REVIVE_DLSS_PRESET` is Super Resolution's and does not reach Ray Reconstruction.
             for sr_override in [None, Some(super::PRESET_K)] {
                 let hints = super::preset_hints(arch, sr_override, Some(5));
                 for ((name, preset), mode) in hints.into_iter().zip(MODES) {
@@ -2984,7 +2984,7 @@ pub(crate) fn report(frames: f64) {
     let fsr = crate::fsr::report(frames);
     let xess = crate::xess::report(frames);
     tracing::debug!(
-        "  upscaler (VICTORYX_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
+        "  upscaler (REVIVE_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \

@@ -30,8 +30,8 @@ Please include:
 ReVIve executes native x86-64 code in-process on Windows and translates system and graphics APIs. Security-relevant areas include:
 
 - **Loader & PE/import boundary (`vx-pe`, `vx-loader`):** memory-safety bugs when parsing untrusted PE images, setting up mappings and TLS, placing hooks, or emulating CPU instructions in the exception handler.
-- **Host path & virtual filesystem boundary (`vx-hle`):** path traversal or unintended host file access outside the configured drives, `VICTORYX_GAME_DIR`, `VICTORYX_DATA_DIR` or `VICTORYX_CACHE_DIR`.
-- **Files the runtime loads:** the replacement-shader folder (`VICTORYX_SHADER_REPLACE`, `.dxil`, `.views`, `.interface`), cached pipeline blobs and shader-cache entries, and DLLs loaded from `mods\` or beside `revive-runtime.exe`.
+- **Host path & virtual filesystem boundary (`vx-hle`):** path traversal or unintended host file access outside the configured drives, `REVIVE_GAME_DIR`, `REVIVE_DATA_DIR` or `REVIVE_CACHE_DIR`.
+- **Files the runtime loads:** the replacement-shader folder (`REVIVE_SHADER_REPLACE`, `.dxil`, `.views`, `.interface`), cached pipeline blobs and shader-cache entries, and DLLs loaded from `mods\` or beside `revive-runtime.exe`.
 - **Launcher (`launcher/`):** command-line or environment injection, path validation, and the settings files it edits.
 - **Shader & format parsers (`vx-formats`, `vx-shader`, `vx-pipeline`):** out-of-bounds reads or writes, or unbounded resource use, when parsing malformed containers or caches.
 

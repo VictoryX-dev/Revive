@@ -55,7 +55,7 @@ static PLACEMENT_LOGGED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3]
 fn card_mapped_staging_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("VICTORYX_STAGING_CARD_MAPPED")
+        !std::env::var("REVIVE_STAGING_CARD_MAPPED")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
@@ -94,7 +94,7 @@ fn allocate_staging<T>(
     }
 }
 /// Default idle retention window for spare upload arenas (60 s, avoiding
-/// churn during brief pauses; `VICTORYX_STAGING_IDLE_MS` overrides).
+/// churn during brief pauses; `REVIVE_STAGING_IDLE_MS` overrides).
 const IDLE_MS: u64 = 60_000;
 
 fn parse_idle_ms(value: Option<&str>) -> u64 {
@@ -106,7 +106,7 @@ fn parse_idle_ms(value: Option<&str>) -> u64 {
 
 fn idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| parse_idle_ms(std::env::var("VICTORYX_STAGING_IDLE_MS").ok().as_deref()))
+    *MS.get_or_init(|| parse_idle_ms(std::env::var("REVIVE_STAGING_IDLE_MS").ok().as_deref()))
 }
 
 /// Each spare holds 32 MiB. Shorten its idle window only under sustained
@@ -195,7 +195,7 @@ unsafe impl<B: Send> Send for Staging<B> {}
 
 impl<B> Staging<B> {
     /// When the current arena fills, prefer the tightest unused tail over
-    /// restarting a free arena (when `VICTORYX_UPLOAD_TAILS=1`, ported from
+    /// restarting a free arena (when `REVIVE_UPLOAD_TAILS=1`, ported from
     /// `skuza-oss/vodka` `60e4ffd` / `8ae22b0`, GPL-3.0-or-later).
     /// A waiting or in-flight prefix is never rewound, even for an exact fit.
     fn next_arena(&mut self, piece: u64, finished: u64, tails: bool) -> Option<usize> {
@@ -238,7 +238,7 @@ impl<B> Staging<B> {
         if !self.has_room(piece) {
             static TAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let tails = *TAILS
-                .get_or_init(|| std::env::var_os("VICTORYX_UPLOAD_TAILS").is_some_and(|v| v == "1"));
+                .get_or_init(|| std::env::var_os("REVIVE_UPLOAD_TAILS").is_some_and(|v| v == "1"));
             let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
                 return Err(want(false));
             };

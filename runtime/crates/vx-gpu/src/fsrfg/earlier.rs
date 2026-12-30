@@ -1,5 +1,5 @@
 //! What AMD's frame generation gets of a frame's depth and motion
-//! (`VICTORYX_FSR_FG_CAR_GHOSTS`). Ported from Xiaohu (GPL-3.0-or-later); the
+//! (`REVIVE_FSR_FG_CAR_GHOSTS`). Ported from Xiaohu (GPL-3.0-or-later); the
 //! approach is Darner's (CREDITS.md).
 //!
 //! With them as they are, the back of a car driving ahead is drawn a second time
@@ -28,7 +28,7 @@ use crate::host::transition;
 use crate::mvfg::{HISTORY_REST as REST, make_resource, read_format, texture_desc};
 
 const SOURCE: &str = include_str!("earlier.hlsl");
-const SWITCH: &str = "VICTORYX_FSR_FG_CAR_GHOSTS";
+const SWITCH: &str = "REVIVE_FSR_FG_CAR_GHOSTS";
 
 /// Off until it was seen in the game.
 const BY_ITSELF: Given = Given::No;
@@ -51,7 +51,7 @@ impl Given {
     }
 }
 
-/// `VICTORYX_FSR_FG_CAR_GHOSTS`: `1`/`on` the 3.1 generator, `all` both, `0`/`off`
+/// `REVIVE_FSR_FG_CAR_GHOSTS`: `1`/`on` the 3.1 generator, `all` both, `0`/`off`
 /// none; quotes around it are left out; anything else as unset.
 fn given_of(value: Option<&str>) -> Given {
     let value = value.unwrap_or_default().trim();

@@ -438,7 +438,7 @@ pub(crate) struct Twin {
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane. Made with the colour twin, or with
-    /// `VICTORYX_TWIN_TRIM` (on by default) when an unordered access view
+    /// `REVIVE_TWIN_TRIM` (on by default) when an unordered access view
     /// of the depth plane first asks for it ([`twin_plane_resource`]): a
     /// plane no shader can write gets no twin, so no pass draws a twin
     /// nothing wrote over it. Read through [`Twin::plane`], which never
@@ -492,7 +492,7 @@ impl Twin {
     }
 }
 
-/// `VICTORYX_TWIN_TRIM` (on by default; `0`, `off`, `false` or `no` as before): the twin
+/// `REVIVE_TWIN_TRIM` (on by default; `0`, `off`, `false` or `no` as before): the twin
 /// of a depth plane is made when an unordered access view of the plane
 /// first asks for it rather than with its depth texture ([`Twin::plane`]),
 /// and a list does not copy a twin back into its depth texture, nor draw
@@ -504,18 +504,18 @@ pub(crate) fn twin_trim() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool_words(&ON, "VICTORYX_TWIN_TRIM", "depth twins: lazy plane twins, no copy back of a twin copy")
+    crate::perf_flags::env_bool_words(&ON, "REVIVE_TWIN_TRIM", "depth twins: lazy plane twins, no copy back of a twin copy")
 }
 
-/// `VICTORYX_TWIN_SYNC` (on by default): a depth texture is not copied into
+/// `REVIVE_TWIN_SYNC` (on by default): a depth texture is not copied into
 /// its twin where the list last copied the twin into it and nothing could
 /// have written it since (`crate::host::TwinSync`). Read once.
 pub(crate) fn twin_sync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool_words(&ON, "VICTORYX_TWIN_SYNC", "depth twins: no copy into a twin that still matches")
+    crate::perf_flags::env_bool_words(&ON, "REVIVE_TWIN_SYNC", "depth twins: no copy into a twin that still matches")
 }
 
-/// `VICTORYX_TWIN_PREDICATE` (opt-in `1`/`on`/`true`/`yes`; off by default):
+/// `REVIVE_TWIN_PREDICATE` (opt-in `1`/`on`/`true`/`yes`; off by default):
 /// non-skipped copies of a depth texture into its twin record D3D12
 /// `SetPredication` over an upload-scratch `u64`, patched at `Host::submit`
 /// when an earlier list on the same queue already left the twin matching.
@@ -526,7 +526,7 @@ pub(crate) fn twin_predicate() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_TWIN_PREDICATE");
+        let on = vx_core::switch::on("REVIVE_TWIN_PREDICATE");
         if on {
             tracing::info!(
                 on,
@@ -537,7 +537,7 @@ pub(crate) fn twin_predicate() -> bool {
     })
 }
 
-/// `VICTORYX_TWIN_OVERWRITE_SKIP` (opt-in `1`/`on`/`true`/`yes`; off by default):
+/// `REVIVE_TWIN_OVERWRITE_SKIP` (opt-in `1`/`on`/`true`/`yes`; off by default):
 /// defers `depth -> twin` (`twin_in`) copies until first use and elides them
 /// when the depth subresource remained undefined since a non-zeroed
 /// `LAYOUT_UNDEFINED` / `DISCARD` barrier or is immediately overwritten by a
@@ -550,7 +550,7 @@ pub(crate) fn twin_overwrite_skip() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_TWIN_OVERWRITE_SKIP");
+        let on = vx_core::switch::on("REVIVE_TWIN_OVERWRITE_SKIP");
         if on {
             tracing::info!(
                 on,
@@ -601,23 +601,23 @@ pub(crate) const TRIM_COPIES_OUT: usize = 1;
 pub(crate) const TRIM_PLANE_PASSES: usize = 2;
 /// Copies back into a depth texture with a depth plane whose twin no
 /// unordered access view asked for: its plane drawn from a twin nothing
-/// wrote (`VICTORYX_TWIN_TRIM=0`), or not drawn as no twin was made.
+/// wrote (`REVIVE_TWIN_TRIM=0`), or not drawn as no twin was made.
 pub(crate) const TRIM_PLANE_UNASKED: usize = 3;
 /// Copies back into a depth texture right behind the copy the other way of
 /// the same texture, twin and range, with only barriers recorded between
 /// (counted with the switch off too).
 pub(crate) const TRIM_REPEATS: usize = 4;
-/// Of those, not recorded (`VICTORYX_TWIN_TRIM`).
+/// Of those, not recorded (`REVIVE_TWIN_TRIM`).
 pub(crate) const TRIM_SKIPPED: usize = 5;
 /// Copies into a twin that still held what the depth texture does.
 pub(crate) const TRIM_SYNCED: usize = 6;
-/// Of those, not recorded (`VICTORYX_TWIN_SYNC`).
+/// Of those, not recorded (`REVIVE_TWIN_SYNC`).
 pub(crate) const TRIM_SYNC_SKIPPED: usize = 7;
-/// Copies into a twin predicated away at submission across lists (`VICTORYX_TWIN_PREDICATE`).
+/// Copies into a twin predicated away at submission across lists (`REVIVE_TWIN_PREDICATE`).
 pub(crate) const TRIM_PRED_SKIPPED: usize = 8;
-/// Copies into a twin elided by a provably full-overwrite write-only compute dispatch (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+/// Copies into a twin elided by a provably full-overwrite write-only compute dispatch (`REVIVE_TWIN_OVERWRITE_SKIP`).
 pub(crate) const TRIM_OVERWRITE_SKIPPED: usize = 9;
-/// Copies into a twin elided because the subresource remained undefined since a prior discard (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+/// Copies into a twin elided because the subresource remained undefined since a prior discard (`REVIVE_TWIN_OVERWRITE_SKIP`).
 pub(crate) const TRIM_UNDEFINED_SKIPPED: usize = 10;
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -658,7 +658,7 @@ pub(crate) fn uav_barrier_twin(this: This) -> Option<std::sync::Arc<Twin>> {
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane:
-/// made here the first time with `VICTORYX_TWIN_TRIM` ([`Twin::plane`]),
+/// made here the first time with `REVIVE_TWIN_TRIM` ([`Twin::plane`]),
 /// in the state it is made in otherwise (unordered access), before any
 /// view, barrier or list can name it.
 pub(crate) fn twin_plane_resource<'a>(
@@ -779,7 +779,7 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    // Made here, or with `VICTORYX_TWIN_TRIM` when a view first asks for it
+    // Made here, or with `REVIVE_TWIN_TRIM` when a view first asks for it
     // ([`Twin::plane`]).
     let plane_desc = stencil.then(|| {
         let mut p = d;
@@ -1849,13 +1849,13 @@ pub(crate) fn host_waits(this: This) -> bool {
 fn place_title_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_PLACE_TITLE_TEXTURES");
+        let on = vx_core::switch::on_unless_off("REVIVE_PLACE_TITLE_TEXTURES");
         if on {
             tracing::info!(
-                "placed textures: eligible read-only title textures placed in D3D12MA heaps (VICTORYX_PLACE_TITLE_TEXTURES=0 disables)"
+                "placed textures: eligible read-only title textures placed in D3D12MA heaps (REVIVE_PLACE_TITLE_TEXTURES=0 disables)"
             );
         } else {
-            tracing::info!("placed textures: read-only title texture placement disabled (VICTORYX_PLACE_TITLE_TEXTURES=0)");
+            tracing::info!("placed textures: read-only title texture placement disabled (REVIVE_PLACE_TITLE_TEXTURES=0)");
         }
         on
     })
@@ -3683,9 +3683,9 @@ impl Drop for Held {
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
 ///
-/// When the pager unmaps the memory (`VICTORYX_PLACED_UNMAP_EVICT`, on unless
+/// When the pager unmaps the memory (`REVIVE_PLACED_UNMAP_EVICT`, on unless
 /// `0`/`off`/`false`/`no`) or the last title object at an address drops
-/// (`VICTORYX_PLACED_DROP_EVICT`, on unless `0`/`off`/`false`/`no`), the
+/// (`REVIVE_PLACED_DROP_EVICT`, on unless `0`/`off`/`false`/`no`), the
 /// entries leave the table in one batch: a reuse of the address makes a new
 /// resource (no stale texels), and the old one is released once running
 /// submissions and every holder of its host copy are done with it
@@ -3813,9 +3813,9 @@ fn parse_default_on(raw: Option<&str>) -> bool {
 fn unmap_evict() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_default_on(std::env::var("VICTORYX_PLACED_UNMAP_EVICT").ok().as_deref());
+        let on = parse_default_on(std::env::var("REVIVE_PLACED_UNMAP_EVICT").ok().as_deref());
         if !on {
-            tracing::info!("resource: VICTORYX_PLACED_UNMAP_EVICT=0, placed textures kept on unmap");
+            tracing::info!("resource: REVIVE_PLACED_UNMAP_EVICT=0, placed textures kept on unmap");
         }
         on
     })
@@ -3824,9 +3824,9 @@ fn unmap_evict() -> bool {
 fn drop_evict() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_default_on(std::env::var("VICTORYX_PLACED_DROP_EVICT").ok().as_deref());
+        let on = parse_default_on(std::env::var("REVIVE_PLACED_DROP_EVICT").ok().as_deref());
         if !on {
-            tracing::info!("resource: VICTORYX_PLACED_DROP_EVICT=0, placed textures kept on last owner drop");
+            tracing::info!("resource: REVIVE_PLACED_DROP_EVICT=0, placed textures kept on last owner drop");
         }
         on
     })
@@ -4009,14 +4009,14 @@ fn parse_texture_at_cache(raw: Option<&str>) -> bool {
     parse_default_on(raw)
 }
 
-/// Per-thread cache for [`texture_at`] (`VICTORYX_TEXTURE_AT_CACHE`, default
+/// Per-thread cache for [`texture_at`] (`REVIVE_TEXTURE_AT_CACHE`, default
 /// ON; `0`/`off`/`false`/`no` disables).
 fn texture_at_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("VICTORYX_TEXTURE_AT_CACHE").ok().as_deref());
+        let on = parse_texture_at_cache(std::env::var("REVIVE_TEXTURE_AT_CACHE").ok().as_deref());
         if !on {
-            tracing::info!("resource: VICTORYX_TEXTURE_AT_CACHE=0, per-thread texture_at cache disabled");
+            tracing::info!("resource: REVIVE_TEXTURE_AT_CACHE=0, per-thread texture_at cache disabled");
         }
         on
     })
@@ -4083,7 +4083,7 @@ fn texture_at_cache_handed_off(this: This) {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 ///
-/// With `VICTORYX_TEXTURE_AT_CACHE` (default ON), each recording thread caches
+/// With `REVIVE_TEXTURE_AT_CACHE` (default ON), each recording thread caches
 /// weak canonicalized `(address, placed_desc_key(desc)) -> Weak<Placed>`
 /// entries locally, rejecting dead or evicted entries on hit and pinning the
 /// returned raw pointer on the thread until `host_copy` or `host_side` hands

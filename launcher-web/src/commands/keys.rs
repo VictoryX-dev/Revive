@@ -1,6 +1,6 @@
 //! Key bindings: the runtime's mouse & keyboard file (`controls.ini`, see keys_file.rs) shown and
 //! edited: the profile, each control's keys, the mouse options. The mouse camera (direct or the
-//! emulated stick) is no line of the file but a variable of the run, `VICTORYX_MOUSE_CAMERA`:
+//! emulated stick) is no line of the file but a variable of the run, `REVIVE_MOUSE_CAMERA`:
 //! it goes through the launcher's own variables (Tools › Advanced › Test switches), as any
 //! variable the launcher has no option of its own for.
 
@@ -25,7 +25,7 @@ const OPTIONS: &[(&str, f64, &str)] = &[
     ("keyboard_driving", 1.0, "bool"),
 ];
 
-const CAMERA: &str = "VICTORYX_MOUSE_CAMERA";
+const CAMERA: &str = "REVIVE_MOUSE_CAMERA";
 
 fn on_off(v: &str) -> bool {
     let v = v.trim();
@@ -40,7 +40,7 @@ fn run_var(c: &Core, name: &str) -> Option<String> {
 
 /// Which file, and its text (none: there is no file yet; it is made at the first save).
 fn file(c: &Core) -> Option<(std::path::PathBuf, Option<String>)> {
-    let explicit = run_var(c, "VICTORYX_CONTROLS_INI");
+    let explicit = run_var(c, "REVIVE_CONTROLS_INI");
     let runtime = c.d.facts.paths.runtime_exe.as_deref();
     let title = crate::gamedata::title_dir(&c.d.facts.paths.data_dir);
     let places = controls::candidates(explicit.as_deref(), runtime, c.d.plan.workdir.as_deref(), &title);
@@ -191,12 +191,12 @@ mod tests {
 
     #[test]
     fn the_mouse_camera_variable_is_added_and_taken_out() {
-        let t = with_camera("VICTORYX_HDR=1\n", "stick");
+        let t = with_camera("REVIVE_HDR=1\n", "stick");
         assert_eq!(crate::extra::active(&t).get(CAMERA).map(String::as_str), Some("stick"));
-        assert!(t.contains("VICTORYX_HDR=1"));
+        assert!(t.contains("REVIVE_HDR=1"));
         let back = with_camera(&t, "direct");
         assert!(!crate::extra::active(&back).contains_key(CAMERA));
-        assert!(back.contains("VICTORYX_HDR=1"));
+        assert!(back.contains("REVIVE_HDR=1"));
     }
 
     #[test]

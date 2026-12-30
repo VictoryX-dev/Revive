@@ -15,7 +15,7 @@ This roadmap separates **achieved milestones** from **engineering targets**. Tar
 
 - 🟢 **Confirmed in gameplay:** measured on the reference system (Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on).
 - 🔵 **Synthetic fixtures:** verified by unit tests or isolated fixtures only.
-- 🟡 **Experimental:** behind an opt-in `VICTORYX_*` switch, or not validated beyond the reference system.
+- 🟡 **Experimental:** behind an opt-in `REVIVE_*` switch, or not validated beyond the reference system.
 - ⚪ **Engineering target:** a goal not yet achieved.
 
 ---
@@ -31,8 +31,8 @@ This roadmap separates **achieved milestones** from **engineering targets**. Tar
 ### Event-driven runtime core & performance
 - [x] 🟢 Event-driven graphics heap (`heapfeed.rs`), placed texture events (`texevents.rs`), custom pager (`pager.rs`), and alias-pool heap (`poolheap.rs`).
 - [x] 🟢 Hand-written replacement shaders (`runtime/shaders/replace/`) compiled with pinned DXC 1.8.2502.
-- [x] 🟢 Start-up pipeline warm-up (`VICTORYX_WARM_FROM_BLOBS`) with parallel compilation (~6.4 min cold start on 16 threads, zero in-world compile stalls) and packed LZ4 blob cache (`VICBLOB2`, `blobs/pack.rs`).
-- [x] 🟢 Smooth frame generation via a dedicated high-priority swap-chain present queue (`VICTORYX_PRESENT_QUEUE`): 1% lows raised from ~20 FPS to 28–43 FPS on reference RX 9070 XT (FSR FG 2×).
+- [x] 🟢 Start-up pipeline warm-up (`REVIVE_WARM_FROM_BLOBS`) with parallel compilation (~6.4 min cold start on 16 threads, zero in-world compile stalls) and packed LZ4 blob cache (`VICBLOB2`, `blobs/pack.rs`).
+- [x] 🟢 Smooth frame generation via a dedicated high-priority swap-chain present queue (`REVIVE_PRESENT_QUEUE`): 1% lows raised from ~20 FPS to 28–43 FPS on reference RX 9070 XT (FSR FG 2×).
 - [x] 🟢 3-level 64 KiB page-indexed metadata tables (`watch`/`titleviews`), `WaitOnAddress` atomic waits, `SmallVec` hot paths, `x86-64-v3` / AVX-512BW fast paths, `FxHashMap`, `XXH3-128`, Windows 11 `IoRing` DirectStorage, `libdeflate`, and texture-streaming pacing improvements.
 - [x] 🟢 Seven-scene 4K RT benchmark improved from 7–19 FPS (legacy core) to 35.2 FPS (r4) and **38.4 FPS** (r6) with halved worst-case driving/flying frame times.
 - [x] 🟡 Emulation of console AMD-only CPU instructions for Intel CPUs (`console_insn.rs`, `crash.rs`; wider validation needed).

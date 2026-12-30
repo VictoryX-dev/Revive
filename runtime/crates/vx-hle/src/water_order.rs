@@ -1,11 +1,11 @@
 //! Adapted for ReVIve, 2026-12-22, from skuza-oss/vodka#2671 (HombaGay420,
 //! c6f2994fcf92), a port of larpcity/larp#6825 by aptenstudio based on
 //! PixelFoundry2932's analysis in larpcity/larp#6799. GPL-3.0-or-later.
-//! This build opts in on the checked revision only. Set VICTORYX_WATER_DISTURBER_ORDER=0
+//! This build opts in on the checked revision only. Set REVIVE_WATER_DISTURBER_ORDER=0
 //! to keep the original behavior. Explicit unknown values leave it disabled.
 //!
 //! The order of the title's render-side water disturbers against their
-//! per-frame rotation, build 1.0.2.1 only: `VICTORYX_WATER_DISTURBER_ORDER`
+//! per-frame rotation, build 1.0.2.1 only: `REVIVE_WATER_DISTURBER_ORDER`
 //! (enabled in this local test build, read once at start). With it on, foam and ripples on
 //! small water bodies stop dropping out and doubling from frame to frame.
 //! Any other build, or any checked byte that differs, places nothing.
@@ -46,7 +46,7 @@
 //! get that count. Outside the pass, or before its locked read, the title's
 //! own count is returned.
 //!
-//! `VICTORYX_WATER_DISTURBER_ORDER=probe` changes nothing: it places the same
+//! `REVIVE_WATER_DISTURBER_ORDER=probe` changes nothing: it places the same
 //! hooks, lets every record and count take the title's path, and counts how
 //! passes fall around rotations (generations closed with no pass or more
 //! than one) and how often the unlocked count reads differ from the locked
@@ -80,7 +80,7 @@ use std::sync::{Mutex, MutexGuard};
 
 /// BLAKE3 of build 1.0.2.1's image, the only build the offsets below describe.
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-const SWITCH: &str = "VICTORYX_WATER_DISTURBER_ORDER";
+const SWITCH: &str = "REVIVE_WATER_DISTURBER_ORDER";
 /// The switch's words: the usual on and off words, and `probe`.
 const WORDS: [&str; 9] = ["1", "on", "true", "yes", "0", "off", "false", "no", "probe"];
 
@@ -1510,7 +1510,7 @@ unsafe fn place(base: usize) -> Result<(), vx_loader::DetourError> {
 }
 
 /// Hooks the water disturbers' writers and readers of the image (BLAKE3
-/// `blake3_hex`, `size` bytes at `base`) when `VICTORYX_WATER_DISTURBER_ORDER`
+/// `blake3_hex`, `size` bytes at `base`) when `REVIVE_WATER_DISTURBER_ORDER`
 /// asks (`1` or `probe`) and the image is build 1.0.2.1 with every checked
 /// byte as expected. One line in the log either way; on another build
 /// nothing is read or written.

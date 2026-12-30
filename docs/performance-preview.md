@@ -127,7 +127,7 @@ time estimate appears once there is enough progress and clears on a stall.
 Compilation can finish before the final cache writes.
 
 Preparation normally visits the driver even for existing entries. An
-explicit `VICTORYX_WARM_FROM_BLOBS=0` allows the runtime to bypass eligible
+explicit `REVIVE_WARM_FROM_BLOBS=0` allows the runtime to bypass eligible
 undrawn pipelines when the manifest and on-disk entry match. That option
 can reduce preparation time at the expense of driver work on first use.
 
@@ -190,7 +190,7 @@ or a cold pipeline cache.
 Use the [built-in benchmark](../runtime/docs/benchmark-harness.md) for a controlled scene.
 Run `builtin:cruise` against a fresh copy of the same data directory for each trial.
 The benchmark moves the player and the title can autosave during a glide. Point
-`VICTORYX_DATA_DIR` at that disposable copy before launching. Keep a separate warm
+`REVIVE_DATA_DIR` at that disposable copy before launching. Keep a separate warm
 pipeline cache between trials. Use the same high cap for headroom measurements.
 Read the `BENCH_FRAMES` line for the measured spot. The [frame report](../runtime/tools/frame-report/README.md)
 also compares complete runs with `--target-fps 60`. Whole-log comparisons can include menus.
@@ -250,7 +250,7 @@ They count intervals between title presents. They do not measure display scanout
   adapter, swap chain size and first dispatch dimensions were checked in each log.
 - Each run started from a separate copy of the same save. The pipeline cache was
   reused. The initial runs through S prepared 60, and the 4K run, used
-  `VICTORYX_WARM_FROM_BLOBS=1` and `VICTORYX_HOLD_ALL_PIPELINES=0`.
+  `REVIVE_WARM_FROM_BLOBS=1` and `REVIVE_HOLD_ALL_PIPELINES=0`.
   Later runs used the runtime defaults and saved settings.
   Previously unseen pipelines can still compile during play.
 - The 1440p cruise benchmark locks time and weather, measures ten seconds stationary,
@@ -301,10 +301,10 @@ differ only in the requested AA version.
 The two prepared Series S tests recorded zero hitches. The earlier capped
 run hit a 542.86 ms frame. The cache accumulated new records between runs,
 so this comparison cannot isolate the effect of offline preparation.
-The X profiled run enabled `VICTORYX_CARD_TIMES=1`. Its stationary graphics
+The X profiled run enabled `REVIVE_CARD_TIMES=1`. Its stationary graphics
 queue used about 18–19 ms per frame, above the 16.67 ms budget. The instrumented
 run included timestamp readback overhead. The X Wave32 + RT trial requested
-`VICTORYX_CS_WAVE32=1` and `VICTORYX_RT_FAST_TRACE=1`, with normal profiling
+`REVIVE_CS_WAVE32=1` and `REVIVE_RT_FAST_TRACE=1`, with normal profiling
 off. Its startup waited 48.3 seconds on changed pipelines. Neither option
 was enabled by default. Some of these exploratory runs overlapped compilation
 of the next build, which can affect low percentiles.
@@ -435,7 +435,7 @@ failure rate for the current source.
   rotate the logs.
 - **Black patches on clothing or terrain** — Record the build and driver, whether the
   patches move with the camera, and whether a second launch changes them. Compare one
-  run with the test switch `VICTORYX_SHADER_REPLACE=0`, then remove the switch.
+  run with the test switch `REVIVE_SHADER_REPLACE=0`, then remove the switch.
   This comparison helps isolate replacement shaders. It can affect rendering and startup time.
 - **Update failed** — Record the full error, package name and whether the game was still
   running. Close a program named in a file-lock warning before retrying. Keep saves and caches
@@ -455,7 +455,7 @@ It handles the Mochi post-processing step only. It cannot load the
 
 1. Use an absolute folder containing `vodka_nr.dll`, its required dependencies and
    `dlssnr-amd/CC_SMALL_FP8.bin` or `dlssnr-amd/CC_SILVER_AARDWOLD.bin`.
-2. Set `VICTORYX_MOCHI_PATH` to that folder in the launcher's Test switches and restart.
+2. Set `REVIVE_MOCHI_PATH` to that folder in the launcher's Test switches and restart.
 3. Check the log for `native Mochi recorded`. Normal upscaling continues while the model
    loads. Missing files, incompatible devices or a refused ABI leave ordinary upscaling active.
    The integration skips unsupported lists, image layouts or extents.

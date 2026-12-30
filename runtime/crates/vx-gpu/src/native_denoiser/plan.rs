@@ -1,11 +1,11 @@
-//! The pure parts of `VICTORYX_NATIVE_DENOISER` ([`super`]): the switch's
+//! The pure parts of `REVIVE_NATIVE_DENOISER` ([`super`]): the switch's
 //! words, the FidelityFX denoiser's description types, DXGI format names for
 //! the guide report, where the two vendors' denoiser libraries are looked
 //! for, and the report's lines. No D3D12 and no I/O: what the glue in
 //! [`super`] gathers comes here as plain values (`rustc --test plan.rs`).
 
 /// The switch's name.
-pub const SWITCH: &str = "VICTORYX_NATIVE_DENOISER";
+pub const SWITCH: &str = "REVIVE_NATIVE_DENOISER";
 
 /// NVIDIA's Ray Reconstruction library (`NVSDK_NGX_Feature_RayReconstruction`,
 /// `SuperSamplingDenoising` in the parameter names): NGX loads it from the
@@ -34,15 +34,15 @@ pub const FFX_DISPATCH_DENOISER: u64 = ffx_effect_sub_id(FFX_EFFECT_DENOISER, 0x
 /// `FFX_API_QUERY_DESC_TYPE_DENOISER_GPU_MEMORY_USAGE`.
 pub const FFX_QUERY_DENOISER_GPU_MEMORY: u64 = ffx_effect_sub_id(FFX_EFFECT_DENOISER, 0x82) as u64;
 
-/// What `VICTORYX_NATIVE_DENOISER` asks for.
+/// What `REVIVE_NATIVE_DENOISER` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// The default: nothing is read, reported or changed.
     Off,
     /// Report only: library presence, NGX's answer, the G-buffer guides.
     Probe,
-    /// The report, and DLSS Ray Reconstruction on where `VICTORYX_RR` names
-    /// nothing (an explicit `VICTORYX_RR` or the settings still win).
+    /// The report, and DLSS Ray Reconstruction on where `REVIVE_RR` names
+    /// nothing (an explicit `REVIVE_RR` or the settings still win).
     DlssRr,
     /// The report with the FidelityFX denoiser's versions on this device. No
     /// denoiser context is made and the title's own passes stay.
@@ -302,7 +302,7 @@ pub fn report(f: &Facts) -> Vec<String> {
         if f.view_captured { "captured" } else { "never captured (N.V for specular albedo is a constant)" }
     ));
     lines.push(
-        "GPU time per pass: VICTORYX_CARD_TIMES=1 sums the zones \"layer: DLSS Ray Reconstruction\" and \"layer: upscaler (DLSS)\" \
+        "GPU time per pass: REVIVE_CARD_TIMES=1 sums the zones \"layer: DLSS Ray Reconstruction\" and \"layer: upscaler (DLSS)\" \
          (FSR: its own upscaler zone) in the card-time lines"
             .to_owned(),
     );
@@ -315,12 +315,12 @@ fn verdict(f: &Facts) -> String {
         Mode::Off => "off".to_owned(),
         Mode::Probe => "probe: nothing changed".to_owned(),
         Mode::DlssRr if !f.ngx_rr_available => format!(
-            "dlss-rr: NGX offers no Ray Reconstruction here; put {NGX_RR_DLL} beside the DLSS models (VICTORYX_DLSS_PATH or dlss\\) on an RTX card"
+            "dlss-rr: NGX offers no Ray Reconstruction here; put {NGX_RR_DLL} beside the DLSS models (REVIVE_DLSS_PATH or dlss\\) on an RTX card"
         ),
         Mode::DlssRr if f.upscaler != "DLSS" => {
             format!("dlss-rr: the upscaler is {}, not DLSS; Ray Reconstruction runs only in place of DLSS SR", f.upscaler)
         }
-        Mode::DlssRr => "dlss-rr: Ray Reconstruction asked (as VICTORYX_RR=1)".to_owned(),
+        Mode::DlssRr => "dlss-rr: Ray Reconstruction asked (as REVIVE_RR=1)".to_owned(),
         Mode::Ffx if f.ffx_dll_found.is_none() => {
             format!("ffx: no {FFX_DENOISER_DLL} beside the FidelityFX loader; nothing to bridge")
         }
@@ -441,7 +441,7 @@ mod tests {
         assert!(text.contains("slot 1: view RGBA8_UNORM(28)") && text.contains("roughness -> GBuffer.Roughness"));
         assert!(text.contains("slot 3: view RGBA8_UNORM(28), target not held, no guide"), "{text}");
         assert!(text.contains("DLSSD.SpecularHitDistance is null"));
-        assert!(text.contains("VICTORYX_CARD_TIMES=1"));
+        assert!(text.contains("REVIVE_CARD_TIMES=1"));
         assert!(text.ends_with("probe: nothing changed"), "{text}");
     }
 
@@ -454,7 +454,7 @@ mod tests {
         ready.upscaler = "FSR";
         assert!(report(&ready).last().unwrap().contains("the upscaler is FSR, not DLSS"));
         ready.upscaler = "DLSS";
-        assert!(report(&ready).last().unwrap().contains("as VICTORYX_RR=1"));
+        assert!(report(&ready).last().unwrap().contains("as REVIVE_RR=1"));
         let mut ffx = facts(Mode::Ffx);
         assert!(report(&ffx).last().unwrap().contains("provider probed only"));
         ffx.ffx_dll_found = None;

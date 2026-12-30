@@ -57,7 +57,7 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-// Opt-in sun-tile nibble packing for 2f03a2df10503cef (`VICTORYX_SUN_TILE_PACK=1`).
+// Opt-in sun-tile nibble packing for 2f03a2df10503cef (`REVIVE_SUN_TILE_PACK=1`).
 // Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
 const SUN_TILE_PACK: &[Code] = &[
     Code {
@@ -81,7 +81,7 @@ const SUN_TILE_PACK: &[Code] = &[
 fn sun_tile_pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        sun_tile_requested(std::env::var("VICTORYX_SUN_TILE_PACK").ok().as_deref())
+        sun_tile_requested(std::env::var("REVIVE_SUN_TILE_PACK").ok().as_deref())
     })
 }
 
@@ -89,7 +89,7 @@ fn sun_tile_requested(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-// Opt-in A/B for CS_TemporalResolve2_Water (`VICTORYX_WATER_TAPS=1`): reuse s96
+// Opt-in A/B for CS_TemporalResolve2_Water (`REVIVE_WATER_TAPS=1`): reuse s96
 // (half = 1, full = 0) to skip unused projected taps while preserving s74 and
 // the loop back-edge. Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
 const WATER_TAPS: &[Code] = &[
@@ -113,7 +113,7 @@ const WATER_TAPS: &[Code] = &[
 
 fn water_taps_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORYX_WATER_TAPS").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("REVIVE_WATER_TAPS").ok().as_deref() == Some("1"))
 }
 
 fn water_tap_rules(
@@ -131,11 +131,11 @@ fn water_tap_rules(
 /// Ported from Xiaohu `3.10.1` (`fce8959`, GPL-3.0-or-later).
 const WIRE_SHADOWS: &[Code] = include!("by_hash/wire_shadows.rs");
 
-/// Whether [`WIRE_SHADOWS`] is applied: on by default unless `VICTORYX_WIRE_SHADOWS`
+/// Whether [`WIRE_SHADOWS`] is applied: on by default unless `REVIVE_WIRE_SHADOWS`
 /// is an off word (`0`, `off`, `false`, `no`, or empty). No other program depends on it.
 fn wire_shadows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_unless_off("VICTORYX_WIRE_SHADOWS"))
+    *ON.get_or_init(|| on_unless_off("REVIVE_WIRE_SHADOWS"))
 }
 
 fn on_unless_off(name: &str) -> bool {
@@ -394,7 +394,7 @@ pub(super) enum Rule {
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
 /// Optimization profile selected for a single program by hash (`PROFILES` or
-/// `VICTORYX_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
+/// `REVIVE_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
 /// rematerialization against Wave32/Wave64 register pressure and occupancy.
 /// Ported from `skuza-oss/vodka` (`60e4ffd`, GPL-3.0-or-later, adapted from
 /// nerofrizzy/Whiskey v0.1.1).
@@ -586,7 +586,7 @@ fn parse_profile_spec(spec: &str) -> EnvProfiles {
 fn env_profiles() -> &'static EnvProfiles {
     static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
     ENV.get_or_init(|| {
-        let Some(val) = std::env::var("VICTORYX_SHADER_PROFILES").ok() else {
+        let Some(val) = std::env::var("REVIVE_SHADER_PROFILES").ok() else {
             return EnvProfiles {
                 map: std::collections::HashMap::new(),
                 wildcard: None,
@@ -721,13 +721,13 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// (`lower`, `array_kind`). As a 2D array such a read gets nothing: the host gives a program
 /// an empty view where the bound one has another shape, and far streetlamps lose their light
 /// (from upstream vodka; PandaChanMan#1221). What each reads: with the entries. On unless
-/// `VICTORYX_CUBE_ARRAYS=0`.
+/// `REVIVE_CUBE_ARRAYS=0`.
 const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 
 fn cube_arrays_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORYX_CUBE_ARRAYS")
+        std::env::var("REVIVE_CUBE_ARRAYS")
             .ok()
             .as_deref()
             .map(str::trim)
@@ -767,14 +767,14 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
-/// `VICTORYX_CLASSIFIER_UINT`: emit the shadow and raster classifiers' packed tile-flag UAV
+/// `REVIVE_CLASSIFIER_UINT`: emit the shadow and raster classifiers' packed tile-flag UAV
 /// (`user_data 4, dword 480`) as scalar `R32_UINT` instead of the default `float4` view.
 /// Defaults to `true` on AMD hosts (where tiled shadows and shaded regions require it) and
 /// `false` on NVIDIA / other hosts (where `R32_UINT` breaks tiled shadows and produces coarse
 /// dark shadow blocks on RTX cards; ported from `skuza-oss/vodka` #1159 / `MiniXS` #691,
 /// GPL-3.0-or-later). Set `1`/`on` or `0`/`off` to override; covered by [`crate::SWITCHES`].
 pub fn classifier_uint() -> bool {
-    match std::env::var("VICTORYX_CLASSIFIER_UINT")
+    match std::env::var("REVIVE_CLASSIFIER_UINT")
         .ok()
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1044,7 +1044,7 @@ fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
     }
     // (tag 7)
     any |= super::sites::feed(h, f);
-    // (tag 12) per-shader optimization profile (`PROFILES` / `VICTORYX_SHADER_PROFILES`)
+    // (tag 12) per-shader optimization profile (`PROFILES` / `REVIVE_SHADER_PROFILES`)
     let prof = opt_profile_of(h);
     if prof != OptProfile::Auto {
         f.u64(12);
@@ -1187,8 +1187,8 @@ mod tests {
         assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, true).uint_buffer, None);
         assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, false).uint_buffer, None);
         assert!(
-            crate::SWITCHES.contains(&"VICTORYX_CLASSIFIER_UINT"),
-            "VICTORYX_CLASSIFIER_UINT must be in SWITCHES so cache keys stay isolated"
+            crate::SWITCHES.contains(&"REVIVE_CLASSIFIER_UINT"),
+            "REVIVE_CLASSIFIER_UINT must be in SWITCHES so cache keys stay isolated"
         );
     }
 
@@ -1235,7 +1235,7 @@ mod tests {
         assert_eq!(rule_of_with_paired_shadows(0xeb9a_057a_81d1_8c42, true), Some(Rule::WaveWide));
         assert_eq!(rule_of_with_paired_shadows(0x7168_dd78_1ca7_efb9, true), Some(Rule::WaveWide));
         assert_eq!(rule_of_with_paired_shadows(0xd2b1_69b8_2f67_ec5b, true), Some(Rule::WaveWide));
-        assert!(crate::SWITCHES.contains(&"VICTORYX_PAIRED_SHADOWS"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_PAIRED_SHADOWS"));
     }
 
     #[test]
@@ -1316,12 +1316,12 @@ mod tests {
         assert_eq!(code_rules_with(29632, 0x40c3_10aa_bce1_82f4, || false).count(), 2);
         assert_eq!(code_rules_with(32896, 0x342a_9848_c7dc_1377, || false).count(), 2);
         assert!(CODE.iter().filter(|r| r.len == 2112 && r.fnv == 0x377a_8d97_4fb8_631f).count() == 2);
-        assert!(crate::SWITCHES.contains(&"VICTORYX_SUN_TILE_PACK"));
-        assert!(crate::SWITCHES.contains(&"VICTORYX_WATER_TAPS"));
-        assert!(crate::SWITCHES.contains(&"VICTORYX_CUBE_ARRAYS"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_SUN_TILE_PACK"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_WATER_TAPS"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_CUBE_ARRAYS"));
     }
 
-    /// `VICTORYX_WIRE_SHADOWS` (default on) adds one rule to `MSNC_VS_Cable_Cascade`
+    /// `REVIVE_WIRE_SHADOWS` (default on) adds one rule to `MSNC_VS_Cable_Cascade`
     /// (`7eefb872d56bb1d8`) and nothing to any other program. What it leaves for the code
     /// after `0x4e8`: the cascade VP matrix in `s[4:19]`, and the moved position in `v3`,
     /// `v2` and `v1`, with `0x4c4..0x4e8` padded with `s_nop`.
@@ -1338,8 +1338,8 @@ mod tests {
             assert!(on_unless_off_value(Some(OsStr::new(on))), "{on:?} should enable");
         }
         assert!(
-            crate::SWITCHES.contains(&"VICTORYX_WIRE_SHADOWS"),
-            "VICTORYX_WIRE_SHADOWS must be in SWITCHES so cache keys stay isolated"
+            crate::SWITCHES.contains(&"REVIVE_WIRE_SHADOWS"),
+            "REVIVE_WIRE_SHADOWS must be in SWITCHES so cache keys stay isolated"
         );
 
         let [rule] = WIRE_SHADOWS else {
@@ -1443,7 +1443,7 @@ mod tests {
             &mut f_off,
             wire_shadow_rules(rule.len, rule.fnv, || false)
         ));
-        if std::env::var_os("VICTORYX_WIRE_SHADOWS").is_none() {
+        if std::env::var_os("REVIVE_WIRE_SHADOWS").is_none() {
             assert_ne!(code_rules_digest(rule.len, rule.fnv), NO_RULES);
         }
     }

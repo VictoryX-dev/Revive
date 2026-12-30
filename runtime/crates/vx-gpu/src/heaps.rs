@@ -55,7 +55,7 @@
 //! looks for room again, which the first heap almost always has. A heap the
 //! driver could not make for want of memory is tried again a second later
 //! ([`Refusal`]) instead of never; until then the buffers are committed, as
-//! before. With `VICTORYX_HEAP_GROW_ONE=1` a thread of its own
+//! before. With `REVIVE_HEAP_GROW_ONE=1` a thread of its own
 //! (`vx-upload-heaps`) makes the next upload heap while fewer than two free
 //! pieces of [`MOST`] are left ([`needs_room`]), so the burst's next miss
 //! finds it made. Ported from `skuza-oss/vodka` `da4549a` `heaps.rs` (growth
@@ -155,11 +155,11 @@ const UPLOAD_BURST_SPARES_UMA: usize = 1;
 fn upload_burst_spares(uma: bool) -> usize {
     if uma { UPLOAD_BURST_SPARES_UMA } else { UPLOAD_BURST_SPARES }
 }
-/// How long an extra empty upload spare stays (`VICTORYX_HEAP_HOLD_S`,
+/// How long an extra empty upload spare stays (`REVIVE_HEAP_HOLD_S`,
 /// [`upload_hold`]) unless that says otherwise.
 const UPLOAD_IDLE_RELEASE: Duration = Duration::from_secs(5);
 
-/// The seconds of `VICTORYX_HEAP_HOLD_S`: whole seconds, 0 to a day; unset
+/// The seconds of `REVIVE_HEAP_HOLD_S`: whole seconds, 0 to a day; unset
 /// or not a number is [`UPLOAD_IDLE_RELEASE`].
 fn hold_from(value: Option<&str>) -> Option<Duration> {
     let secs = value?.trim().parse::<u64>().ok()?;
@@ -171,17 +171,17 @@ fn hold_from(value: Option<&str>) -> Option<Duration> {
 /// between two streaming waves that come further apart, to be made again
 /// at the next on a recording thread; a longer hold keeps up to
 /// [`UPLOAD_BURST_SPARES`] heaps (384 MiB of system memory) for longer
-/// (`VICTORYX_HEAP_HOLD_S`, after VODKA's 10 s upload idle).
+/// (`REVIVE_HEAP_HOLD_S`, after VODKA's 10 s upload idle).
 fn upload_hold() -> Duration {
     static HOLD: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *HOLD.get_or_init(|| {
-        let asked = std::env::var("VICTORYX_HEAP_HOLD_S").ok();
+        let asked = std::env::var("REVIVE_HEAP_HOLD_S").ok();
         let hold = hold_from(asked.as_deref());
         match (&asked, hold) {
             (Some(v), None) if !v.trim().is_empty() => {
-                tracing::warn!("VICTORYX_HEAP_HOLD_S: {v:?} is not a number of seconds; 5 s");
+                tracing::warn!("REVIVE_HEAP_HOLD_S: {v:?} is not a number of seconds; 5 s");
             }
-            (_, Some(h)) => tracing::info!("heaps: empty upload spares held {} s (VICTORYX_HEAP_HOLD_S)", h.as_secs()),
+            (_, Some(h)) => tracing::info!("heaps: empty upload spares held {} s (REVIVE_HEAP_HOLD_S)", h.as_secs()),
             _ => {}
         }
         hold.unwrap_or(UPLOAD_IDLE_RELEASE)
@@ -534,13 +534,13 @@ fn release_heaps(kind: usize, released: Vec<Heap>, defer: bool) {
 /// existing burst cap and idle timeout still apply to extras.
 pub(crate) fn upload_heap_hold_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| vx_core::switch::on_unless_off("VICTORYX_UPLOAD_HEAP_HOLD"));
+        std::sync::LazyLock::new(|| vx_core::switch::on_unless_off("REVIVE_UPLOAD_HEAP_HOLD"));
     *ON
 }
 
 fn upload_room_wakes() -> bool {
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| vx_core::switch::on_unless_off("VICTORYX_HEAP_ROOM_WAKES"));
+        std::sync::LazyLock::new(|| vx_core::switch::on_unless_off("REVIVE_HEAP_ROOM_WAKES"));
     *ON
 }
 
@@ -605,14 +605,14 @@ pub(crate) fn trim_upload_spares(pressure: bool) {
     release_heaps(kind, released, !pressure);
 }
 
-/// Whether `VICTORYX_HEAP_GROW_ONE` (default on; `=0` disables): the next
+/// Whether `REVIVE_HEAP_GROW_ONE` (default on; `=0` disables): the next
 /// upload heap is made ahead ([`ask_ahead`]) when free RAM permits.
 fn grow_one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("VICTORYX_HEAP_GROW_ONE");
+        let on = vx_core::switch::on_unless_off("REVIVE_HEAP_GROW_ONE");
         if on {
-            tracing::info!("heaps: the next upload heap is made ahead (VICTORYX_HEAP_GROW_ONE=1)");
+            tracing::info!("heaps: the next upload heap is made ahead (REVIVE_HEAP_GROW_ONE=1)");
         }
         on
     })
