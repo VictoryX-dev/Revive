@@ -571,8 +571,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
-    // processor fetched the instruction from.
-    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    // processor fetched the instruction from. Volatile byte loads prevent the
+    // compiler from reordering any byte read past the post-read `0xE8` check.
+    for (i, dst) in bytes[..room].iter_mut().enumerate() {
+        *dst = unsafe { std::ptr::read_volatile((rip as *const u8).add(i)) };
+    }
+    // Re-check `rip` after reading `bytes[..room]`: under x86-64 TSO,
+    // `insertq_thunk::exchange` commits all 6–7 call/NOP bytes atomically via
+    // `LOCK CMPXCHG` after publishing `resumes(rip) == true`. If the patch
+    // committed between the initial fast check and the end of the window read,
+    // this ordered load observes `0xE8`, discarding any post-patch or torn
+    // window before decoding or caching and resuming straight at the `call`.
+    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+        return -1;
+    }
     // Cache only full same-page windows: no stale next-page readability assumption.
     // try_borrow avoids panicking if an exception re-enters this handler.
     let cache_enabled = room == WINDOW && DECODE_CACHE_ENABLED.load(Relaxed);

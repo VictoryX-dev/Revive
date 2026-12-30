@@ -909,12 +909,13 @@ mod tests {
     fn concurrent_faults_honor_the_switch_and_resume_at_registered_calls() {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, RtlLookupFunctionEntry};
 
-        // Private image code for an 8-byte and a 16-byte patch span. Never
-        // call the fixture: each thread supplies its own synthetic context.
+        // Private image code for four pairs of 8-byte and 16-byte patch spans.
+        // Never call the fixture: each thread supplies its own synthetic context.
         #[unsafe(naked)]
         extern "system" fn fixture() {
             core::arch::naked_asm!(
                 "int3",
+                ".rept 4",
                 ".p2align 4",
                 ".byte 0xf2,0x0f,0x78,0xca,8,24",
                 "ret",
@@ -924,6 +925,7 @@ mod tests {
                 "nop",
                 ".byte 0xf2,0x0f,0x78,0xca,8,24",
                 "ret",
+                ".endr",
             )
         }
 
@@ -931,9 +933,14 @@ mod tests {
         let enabled =
             std::env::var_os(super::SWITCH).is_none() || vx_core::switch::on(super::SWITCH);
         let first = (fixture as *const () as u64 + 1).next_multiple_of(16);
-        for at in [first, first + 19] {
+        let mut sites = [0u64; 8];
+        for pair in 0..4u64 {
+            sites[(pair * 2) as usize] = first + pair * 32;
+            sites[(pair * 2 + 1) as usize] = first + pair * 32 + 19;
+        }
+        for at in sites {
             let expected_patch =
-                enabled && (at == first || std::arch::is_x86_feature_detected!("cmpxchg16b"));
+                enabled && (at & 15 == 0 || std::arch::is_x86_feature_detected!("cmpxchg16b"));
             let fault = || {
                 let mut ctx = CONTEXT {
                     Rip: at,
@@ -953,9 +960,11 @@ mod tests {
                 }
                 ctx.Rip
             };
-            let start = std::sync::Barrier::new(8);
+            // Oversubscribe logical CPUs so threads are preempted between the
+            // entry `0xE8` check and the window read while the winner patches.
+            let start = std::sync::Barrier::new(24);
             std::thread::scope(|scope| {
-                for _ in 0..8 {
+                for _ in 0..24 {
                     scope.spawn(|| {
                         start.wait();
                         fault();
