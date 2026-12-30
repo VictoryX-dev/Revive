@@ -1,5 +1,5 @@
-//! The title's fence poll asleep on the fence (`REVIVE_FENCE_POLL_SLEEP=1`,
-//! off by default; for A/B only).
+//! The title's fence poll asleep on the fence (`REVIVE_FENCE_POLL_SLEEP`,
+//! on by default; `0` leaves the title's `Sleep(0)` spin).
 //!
 //! Where the title's render thread ends a frame it polls a fence's memory
 //! until the card has reached a value: the poll function at title+0x4fb0ad0
@@ -7,13 +7,15 @@
 //! the fence's value address in rdi, the target in rsi, r14 zero for a plain
 //! poll) and between tests calls `Sleep(0)` (the call at title+0x4fb0c22 to
 //! the title's `Sleep(0)` thunk at title+0x4fb0e90). On a PC whose card is
-//! the bottleneck that thread spins on `Sleep(0)` for milliseconds a frame,
-//! holding a hardware thread whose SMT sibling could run something else.
+//! the bottleneck that thread spins on `Sleep(0)` tens of thousands of times
+//! a frame, holding a hardware thread and flooding the kernel scheduler.
 //!
-//! With the switch the call goes to a stub of ours instead. For a plain poll
-//! with that comparison it asks a routine of ours ([`Wait`]) to sleep until
-//! the fence reaches the target (`vx_gpu::fence::wait_polled`: only if a
-//! signal of that value was already submitted, for at most about 2 ms).
+//! With the switch on, the call goes to a stub of ours instead. For a plain
+//! poll with that comparison it asks a routine of ours ([`Wait`]) to spin
+//! briefly in user mode and then sleep on the fence until it reaches the
+//! target (`vx_gpu::fence::wait_polled`: only if a signal of that value was
+//! already submitted, woken directly by `WakeByAddressAll` with a 1 ms
+//! safety re-poll slice, for at most 8 ms per pass).
 //! When the routine says the value was reached, the stub returns to the
 //! poll, which tests the value again and goes on as it would; otherwise it
 //! goes on to the title's `Sleep(0)` as before. The poll still makes every
@@ -148,7 +150,7 @@ pub unsafe fn install(base: usize, size: usize, wait: Wait) {
     });
     match placed {
         Ok(()) => tracing::info!(
-            "fence poll (REVIVE_FENCE_POLL_SLEEP=1): the title's render thread sleeps on the fence instead of spinning Sleep(0)"
+            "fence poll (REVIVE_FENCE_POLL_SLEEP): the title's render thread sleeps on the fence instead of spinning Sleep(0) (REVIVE_FENCE_POLL_SLEEP=0 disables)"
         ),
         Err(e) => tracing::warn!("fence poll (REVIVE_FENCE_POLL_SLEEP): not placed, the poll spins as before: {e}"),
     }
@@ -216,5 +218,101 @@ mod tests {
         assert!(unsafe { known(image.as_ptr() as usize, image.len()) }.is_err());
         // SAFETY: as above.
         assert!(unsafe { known(image.as_ptr() as usize, POLL) }.is_err(), "too small");
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn the_stub_calls_wait_only_for_a_plain_poll_and_falls_back_to_sleep_otherwise() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
+        static LAST_ADDR: AtomicU64 = AtomicU64::new(0);
+        static LAST_TARGET: AtomicU64 = AtomicU64::new(0);
+        static SLEEP_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        extern "C" fn wait_true(addr: u64, target: u64) -> bool {
+            WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST_ADDR.store(addr, Ordering::Relaxed);
+            LAST_TARGET.store(target, Ordering::Relaxed);
+            true
+        }
+
+        extern "C" fn wait_false(addr: u64, target: u64) -> bool {
+            WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST_ADDR.store(addr, Ordering::Relaxed);
+            LAST_TARGET.store(target, Ordering::Relaxed);
+            false
+        }
+
+        extern "C" fn fake_sleep() {
+            SLEEP_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Build a tiny executable page holding `[stub]` at +0x00 and a
+        // stand-in `SLEEP_0` (`mov rax, fake_sleep; jmp rax`) at +0x100,
+        // pretending `base` is such that `base + SLEEP_0` lands at `page + 0x100`.
+        // SAFETY: fresh RWX page freed before returning.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let fake_base = (page + 0x100).wrapping_sub(SLEEP_0);
+            let mut sleep_thunk = mov_rax(fake_sleep as *const () as usize as u64).to_vec();
+            sleep_thunk.extend([0xff, 0xe0]);
+            std::ptr::copy_nonoverlapping(sleep_thunk.as_ptr(), (page + 0x100) as *mut u8, sleep_thunk.len());
+
+            let run_stub = |wait: Wait, rdi: u64, rsi: u64, r12: u64, r14: u64| {
+                let code = stub(fake_base, wait);
+                assert!(code.len() < 0x100);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                std::arch::asm!(
+                    "sub rsp, 0x20",
+                    "call {stub}",
+                    "add rsp, 0x20",
+                    stub = in(reg) page,
+                    in("rdi") rdi,
+                    in("rsi") rsi,
+                    in("r12") r12,
+                    in("r14") r14,
+                    clobber_abi("C"),
+                );
+            };
+
+            let reached_fn = (fake_base.wrapping_add(REACHED)) as u64;
+
+            // 1. Plain poll (`r14 == 0`, `r12 == base + REACHED`), `wait` returns true -> no Sleep(0).
+            WAIT_CALLS.store(0, Ordering::Relaxed);
+            SLEEP_CALLS.store(0, Ordering::Relaxed);
+            run_stub(wait_true, 0xABCD_0008, 42, reached_fn, 0);
+            assert_eq!(WAIT_CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(SLEEP_CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!(LAST_ADDR.load(Ordering::Relaxed), 0xABCD_0008);
+            assert_eq!(LAST_TARGET.load(Ordering::Relaxed), 42);
+
+            // 2. Plain poll, `wait` returns false -> falls back to Sleep(0).
+            WAIT_CALLS.store(0, Ordering::Relaxed);
+            SLEEP_CALLS.store(0, Ordering::Relaxed);
+            run_stub(wait_false, 0xABCD_0008, 99, reached_fn, 0);
+            assert_eq!(WAIT_CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(SLEEP_CALLS.load(Ordering::Relaxed), 1);
+
+            // 3. Non-zero `r14` -> skips `wait`, goes straight to Sleep(0).
+            WAIT_CALLS.store(0, Ordering::Relaxed);
+            SLEEP_CALLS.store(0, Ordering::Relaxed);
+            run_stub(wait_true, 0xABCD_0008, 42, reached_fn, 1);
+            assert_eq!(WAIT_CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!(SLEEP_CALLS.load(Ordering::Relaxed), 1);
+
+            // 4. Different comparison in `r12` -> skips `wait`, goes straight to Sleep(0).
+            WAIT_CALLS.store(0, Ordering::Relaxed);
+            SLEEP_CALLS.store(0, Ordering::Relaxed);
+            run_stub(wait_true, 0xABCD_0008, 42, reached_fn ^ 0x10, 0);
+            assert_eq!(WAIT_CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!(SLEEP_CALLS.load(Ordering::Relaxed), 1);
+
+            assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+        }
     }
 }

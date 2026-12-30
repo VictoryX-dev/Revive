@@ -237,18 +237,38 @@ macro_rules! promotion_contract {
             ],
         )
     };
+    ($stem:literal, $cbvs:expr, $srvs:expr, $tsrvs:expr, $uavs:expr) => {
+        ($stem, [$cbvs, $srvs, $tsrvs, $uavs])
+    };
 }
 
 const PROMOTIONS: &[(&str, [&str; 4])] = &[
     promotion_contract!("19acd330dacc8f32.pixel", ""),
     promotion_contract!("2dc364df5d3278b8.compute"),
+    promotion_contract!(
+        "2edbd011d7110758.pixel",
+        include_str!("../../../shaders/replace/2edbd011d7110758.pixel.cbvs"),
+        "",
+        "",
+        ""
+    ),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("43e24028d4a1faef.pixel", ""),
     promotion_contract!("59b1ba494f18c894.pixel", ""),
     promotion_contract!("5d31643ffcd84085.compute"),
     promotion_contract!("60aa3af524b8e3d4.pixel", ""),
+    promotion_contract!("64ea0f3428db6a24.pixel", ""),
+    promotion_contract!("6539386abadf88c7.pixel", ""),
     promotion_contract!("659fe9cae59dbd88.pixel", ""),
     promotion_contract!("8cb27ccf2d50c606.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!(
+        "9f14b72117e2abec.pixel",
+        include_str!("../../../shaders/replace/9f14b72117e2abec.pixel.cbvs"),
+        "",
+        "",
+        ""
+    ),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
 
@@ -354,12 +374,22 @@ impl File {
         let Some((_, [cbvs, srvs, tsrvs, tuavs])) = PROMOTIONS.iter().find(|(name, _)| *name == stem) else {
             return Ok(());
         };
-        let (shift, roots) = srvs_of(srvs)?;
-        let (table_shift, tables) = tsrvs_of(tsrvs)?;
+        let expected_cbvs = if cbvs.is_empty() { Vec::new() } else { cbvs_of(cbvs)? };
+        let (shift, roots) = if srvs.is_empty() {
+            (None, Vec::new())
+        } else {
+            let (s, r) = srvs_of(srvs)?;
+            (Some(s), r)
+        };
+        let (table_shift, tables) = if tsrvs.is_empty() {
+            (None, Vec::new())
+        } else {
+            tsrvs_of(tsrvs)?
+        };
         let uavs = if tuavs.is_empty() { Vec::new() } else { tuavs_of(tuavs)? };
-        if self.cbvs != cbvs_of(cbvs)?
+        if self.cbvs != expected_cbvs
             || self.srvs != roots
-            || self.srv_shift_dword != Some(shift)
+            || self.srv_shift_dword != shift
             || self.tsrvs != tables
             || self.tsrv_shift_dword != table_shift
             || self.tuavs != uavs
@@ -825,12 +855,10 @@ const RETIRED: &[&str] = &[
     "89a622617919c92a.mesh",
     "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
-    // VODKA issues #109, #123, #31, #63, #80: the foliage pixel replacements paired with the
-    // mesh ones above, and hand-written graphics replacements whose user-data constant reads
-    // went wrong on another vendor (black objects, red foliage flicker, swapping tree models).
-    "64ea0f3428db6a24.pixel",
-    "6539386abadf88c7.pixel",
-    "43e24028d4a1faef.pixel",
+    // VODKA issues #109, #123, #31, #63, #80: unpromoted graphics replacements whose
+    // user-data constant reads went wrong on another vendor. (`43e24028d4a1faef.pixel`,
+    // `64ea0f3428db6a24.pixel`, and `6539386abadf88c7.pixel` now ship promoted SM 6.6
+    // bindings in `PROMOTIONS`.)
     "43fc2af1f70920f1.pixel",
     "456f02b52910aabc.pixel",
     "2d0cace65bc05bb2.pixel",
@@ -2492,17 +2520,27 @@ mod tests {
         for &(stem, [cbvs, srvs, tsrvs, tuavs]) in PROMOTIONS {
             let mut file = make_file(&format!("{stem}.dxil"));
             assert!(file.validate_contract().is_err());
-            file.cbvs = cbvs_of(cbvs).unwrap();
-            let (shift, roots) = srvs_of(srvs).unwrap();
-            file.srv_shift_dword = Some(shift);
-            file.srvs = roots;
-            (file.tsrv_shift_dword, file.tsrvs) = tsrvs_of(tsrvs).unwrap();
+            if !cbvs.is_empty() {
+                file.cbvs = cbvs_of(cbvs).unwrap();
+            }
+            if !srvs.is_empty() {
+                let (shift, roots) = srvs_of(srvs).unwrap();
+                file.srv_shift_dword = Some(shift);
+                file.srvs = roots;
+            }
+            if !tsrvs.is_empty() {
+                (file.tsrv_shift_dword, file.tsrvs) = tsrvs_of(tsrvs).unwrap();
+            }
             if !tuavs.is_empty() {
                 file.tuavs = tuavs_of(tuavs).unwrap();
             }
             assert!(file.validate_contract().is_ok());
             assert!(file.uses_promoted_bindings());
-            file.tsrvs[0].2 += 1;
+            if !file.tsrvs.is_empty() {
+                file.tsrvs[0].2 += 1;
+            } else {
+                file.cbvs[0].2 += 1;
+            }
             assert!(file.validate_contract().is_err());
             assert!(file.validate_sidecars(false).is_ok());
         }
@@ -2815,7 +2853,8 @@ mod env_tests {
             assert!(!retired(&format!("{hash}.pixel.dxil")));
         }
         // Its declarations and sidecars go with it.
-        assert!(retired("43e24028d4a1faef.pixel.cbvs"));
+        assert!(retired("43fc2af1f70920f1.pixel.cbvs"));
+        assert!(!retired("43e24028d4a1faef.pixel.cbvs"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
         // Another stage of the hash, a longer stage name, or another program are kept.
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));

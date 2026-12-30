@@ -209,7 +209,7 @@ fn uav_desc_info(planar: bool, total_slices: u32, desc: Option<[u32; 10]>) -> Op
         }
         _ => return None,
     };
-    let targets_colour_twin = if planar { plane == 1 || matches!(fmt, 22 | 47) } else { true };
+    let targets_colour_twin = if planar { plane == 1 || matches!(fmt, 22 | 47) } else { plane == 0 };
     Some(UavDescInfo {
         targets_colour_twin,
         mip_slice: mip,
@@ -654,20 +654,69 @@ fn expand_vgpr_operands(ops: &[Operand]) -> Option<Vec<Reg>> {
     Some(out)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AxisGuard {
+    stride: u32,
+    local: LocalVals,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InBoundsInfo {
+    binding: (u8, u32),
+    guards: [Option<AxisGuard>; 2],
+}
+
+impl InBoundsInfo {
+    fn single(binding: (u8, u32), axis: u8, stride: u32, local: LocalVals) -> Self {
+        let mut guards = [None, None];
+        guards[usize::from(axis)] = Some(AxisGuard { stride, local });
+        Self { binding, guards }
+    }
+
+    fn merge(&self, other: &Self) -> Option<Self> {
+        if self.binding != other.binding {
+            return None;
+        }
+        let merge_axis = |a: &Option<AxisGuard>, b: &Option<AxisGuard>| match (a, b) {
+            (None, None) => Some(None),
+            (Some(g), None) | (None, Some(g)) => Some(Some(g.clone())),
+            (Some(ga), Some(gb)) if ga == gb => Some(Some(ga.clone())),
+            _ => None,
+        };
+        Some(Self {
+            binding: self.binding,
+            guards: [
+                merge_axis(&self.guards[0], &other.guards[0])?,
+                merge_axis(&self.guards[1], &other.guards[1])?,
+            ],
+        })
+    }
+
+    fn matches_store(&self, binding: (u8, u32), tw: u32, lx: &LocalVals, th: u32, ly: &LocalVals) -> bool {
+        self.binding == binding
+            && self.guards[0].as_ref().is_none_or(|g| g.stride == tw && &g.local == lx)
+            && self.guards[1].as_ref().is_none_or(|g| g.stride == th && &g.local == ly)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ExecState {
     Top,
     Full,
-    InBounds((u8, u32)),
+    InBounds(Box<InBoundsInfo>),
     Narrowed,
 }
 
-fn join_exec(a: ExecState, b: ExecState) -> ExecState {
+fn join_exec(a: &ExecState, b: &ExecState) -> ExecState {
     match (a, b) {
-        (ExecState::Top, x) | (x, ExecState::Top) => x,
+        (ExecState::Top, x) | (x, ExecState::Top) => x.clone(),
         (ExecState::Full, ExecState::Full) => ExecState::Full,
-        (ExecState::InBounds(x), ExecState::InBounds(y)) if x == y => ExecState::InBounds(x),
-        (ExecState::Full, ExecState::InBounds(x)) | (ExecState::InBounds(x), ExecState::Full) => ExecState::InBounds(x),
+        (ExecState::InBounds(x), ExecState::InBounds(y)) => {
+            x.merge(y).map_or(ExecState::Narrowed, |m| ExecState::InBounds(Box::new(m)))
+        }
+        (ExecState::Full, ExecState::InBounds(x)) | (ExecState::InBounds(x), ExecState::Full) => {
+            ExecState::InBounds(x.clone())
+        }
         _ => ExecState::Narrowed,
     }
 }
@@ -806,10 +855,14 @@ fn analyze_program(
     let mut exit_exec = vec![ExecState::Top; nb];
     entry_exec[0] = ExecState::Full;
     let mut resinfo_vals: FxHashMap<Value, ((u8, u32), u8)> = FxHashMap::default();
-    let mut inbounds_mask_vals: FxHashMap<Value, (u8, u32)> = FxHashMap::default();
+    let mut inbounds_mask_vals: FxHashMap<Value, InBoundsInfo> = FxHashMap::default();
     let mut saved_full_exec: FxHashSet<Value> = FxHashSet::default();
     let mut inst_exec: Vec<Vec<ExecState>> = p.blocks.iter().map(|b| vec![ExecState::Top; b.insts.len()]).collect();
     let mut converged = false;
+
+    let def_exec_for_binding = |e: &ExecState, bind: (u8, u32)| -> bool {
+        matches!(e, ExecState::Full) || matches!(e, ExecState::InBounds(info) if info.binding == bind)
+    };
 
     for _ in 0..(nb * 8 + 8) {
         let mut changed = false;
@@ -817,15 +870,26 @@ fn analyze_program(
             if entry_exec[b] == ExecState::Top {
                 continue;
             }
-            let mut cur = entry_exec[b];
+            let mut cur = entry_exec[b].clone();
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                inst_exec[b][i] = cur;
+                inst_exec[b][i] = cur.clone();
                 let name = inst.name();
                 let writes_exec = inst.writes.iter().any(|(r, _)| *r == Reg::S(EXEC));
 
                 // Update EXEC-gated SSA value facts defined by this instruction.
                 match &inst.fields {
-                    Fields::Image { data, dmask, .. } if name == "image_get_resinfo" => {
+                    Fields::Image { data, addr, dmask, unorm, a16, tfe, lwe, .. }
+                        if name == "image_get_resinfo" =>
+                    {
+                        let lod_zero = !*unorm
+                            && !*a16
+                            && !*tfe
+                            && !*lwe
+                            && addr.len() == 1
+                            && matches!(
+                                resolve_op(inst, &addr[0], &coords),
+                                (SymCoord::Local(LocalVals::Const(0)), ExecState::Full)
+                            );
                         if let Some(&binding) = resinfo_sites.get(&(b, i))
                             && let Operand::Vector { reg, .. } = *data
                         {
@@ -835,7 +899,7 @@ fn analyze_program(
                                     if let Some(r) = reg.checked_add(vidx)
                                         && let Some(dv) = inst.write(Reg::V(r))
                                     {
-                                        let next = (cur == ExecState::Full).then_some((binding, ch));
+                                        let next = (cur == ExecState::Full && lod_zero).then_some((binding, ch));
                                         let prev = match next {
                                             Some(val) => resinfo_vals.insert(dv, val),
                                             None => resinfo_vals.remove(&dv),
@@ -863,7 +927,7 @@ fn analyze_program(
                             && let Some(dv) = inst.write(dr)
                         {
                             if matches!(name, "v_cmp_lt_u32" | "v_cmp_gt_u32") && v.src.len() >= 2 {
-                                let check_lt = |lhs: &Operand, rhs: &Operand| -> Option<(u8, u32)> {
+                                let check_lt = |lhs: &Operand, rhs: &Operand| -> Option<InBoundsInfo> {
                                     let (c, c_exec) = resolve_op(inst, lhs, &coords);
                                     let SymCoord::Affine { axis, stride, local } = c else { return None };
                                     if axis > 1 || stride == 0 || !local.all_lt(stride) {
@@ -875,17 +939,17 @@ fn analyze_program(
                                     if ch != axis {
                                         return None;
                                     }
-                                    let def_ok = matches!(c_exec, ExecState::Full) || c_exec == ExecState::InBounds(binding);
-                                    let cur_ok = matches!(cur, ExecState::Full) || cur == ExecState::InBounds(binding);
-                                    (def_ok && cur_ok).then_some(binding)
+                                    let def_ok = def_exec_for_binding(&c_exec, binding);
+                                    let cur_ok = def_exec_for_binding(&cur, binding);
+                                    (def_ok && cur_ok).then(|| InBoundsInfo::single(binding, axis, stride, local))
                                 };
                                 let next = match name {
                                     "v_cmp_lt_u32" => check_lt(&v.src[0], &v.src[1]),
                                     "v_cmp_gt_u32" => check_lt(&v.src[1], &v.src[0]),
                                     _ => None,
                                 };
-                                let prev = match next {
-                                    Some(bind) => inbounds_mask_vals.insert(dv, bind),
+                                let prev = match next.clone() {
+                                    Some(info) => inbounds_mask_vals.insert(dv, info),
                                     None => inbounds_mask_vals.remove(&dv),
                                 };
                                 if prev != next {
@@ -894,7 +958,7 @@ fn analyze_program(
                             } else {
                                 let pairs: Vec<(SymCoord, ExecState)> =
                                     v.src.iter().map(|op| resolve_op(inst, op, &coords)).collect();
-                                let eff = pairs.iter().fold(cur, |acc, (_, e)| join_exec(acc, *e));
+                                let eff = pairs.iter().fold(cur.clone(), |acc, (_, e)| join_exec(&acc, e));
                                 let svals: Vec<SymCoord> = pairs.into_iter().map(|(s, _)| s).collect();
                                 let out = if matches!(eff, ExecState::Full | ExecState::InBounds(_)) {
                                     eval_alu_coord(name, &svals, n)
@@ -920,16 +984,16 @@ fn analyze_program(
                             if matches!(name, "s_and_b32" | "s_and_b64") && src.len() >= 2 {
                                 let m0 = operand_reg(&src[0])
                                     .and_then(|r| inst.read(r))
-                                    .and_then(|v| inbounds_mask_vals.get(&v).copied());
+                                    .and_then(|v| inbounds_mask_vals.get(&v));
                                 let m1 = operand_reg(&src[1])
                                     .and_then(|r| inst.read(r))
-                                    .and_then(|v| inbounds_mask_vals.get(&v).copied());
+                                    .and_then(|v| inbounds_mask_vals.get(&v));
                                 let next = match (m0, m1) {
-                                    (Some(b0), Some(b1)) if b0 == b1 => Some(b0),
+                                    (Some(i0), Some(i1)) => i0.merge(i1),
                                     _ => None,
                                 };
-                                let prev = match next {
-                                    Some(bind) => inbounds_mask_vals.insert(dv, bind),
+                                let prev = match next.clone() {
+                                    Some(info) => inbounds_mask_vals.insert(dv, info),
                                     None => inbounds_mask_vals.remove(&dv),
                                 };
                                 if prev != next {
@@ -939,7 +1003,7 @@ fn analyze_program(
                             // SALU executes regardless of EXEC; propagate operand ExecState join.
                             let pairs: Vec<(SymCoord, ExecState)> =
                                 src.iter().map(|op| resolve_op(inst, op, &coords)).collect();
-                            let eff = pairs.iter().fold(ExecState::Full, |acc, (_, e)| join_exec(acc, *e));
+                            let eff = pairs.iter().fold(ExecState::Full, |acc, (_, e)| join_exec(&acc, e));
                             let svals: Vec<SymCoord> = pairs.into_iter().map(|(s, _)| s).collect();
                             let out = if matches!(eff, ExecState::Full | ExecState::InBounds(_)) {
                                 eval_alu_coord(name, &svals, n)
@@ -981,10 +1045,12 @@ fn analyze_program(
                             .first()
                             .and_then(operand_reg)
                             .and_then(|r| inst.read(r))
-                            .and_then(|v| inbounds_mask_vals.get(&v).copied());
-                        cur = match (cur, ib) {
-                            (ExecState::Full, Some(bind)) => ExecState::InBounds(bind),
-                            (ExecState::InBounds(b0), Some(bind)) if b0 == bind => ExecState::InBounds(bind),
+                            .and_then(|v| inbounds_mask_vals.get(&v).cloned());
+                        cur = match (&cur, ib) {
+                            (ExecState::Full, Some(info)) => ExecState::InBounds(Box::new(info)),
+                            (ExecState::InBounds(prev), Some(info)) => {
+                                prev.merge(&info).map_or(ExecState::Narrowed, |m| ExecState::InBounds(Box::new(m)))
+                            }
                             _ => ExecState::Narrowed,
                         };
                     }
@@ -1023,7 +1089,7 @@ fn analyze_program(
                             && matches!(name, "v_cmpx_lt_u32" | "v_cmpx_gt_u32")
                             && v.src.len() >= 2 =>
                     {
-                        let check_lt = |lhs: &Operand, rhs: &Operand| -> Option<(u8, u32)> {
+                        let check_lt = |lhs: &Operand, rhs: &Operand| -> Option<InBoundsInfo> {
                             let (c, c_exec) = resolve_op(inst, lhs, &coords);
                             let SymCoord::Affine { axis, stride, local } = c else { return None };
                             if axis > 1 || stride == 0 || !local.all_lt(stride) {
@@ -1035,17 +1101,19 @@ fn analyze_program(
                             if ch != axis {
                                 return None;
                             }
-                            let def_ok = matches!(c_exec, ExecState::Full) || c_exec == ExecState::InBounds(binding);
-                            def_ok.then_some(binding)
+                            def_exec_for_binding(&c_exec, binding)
+                                .then(|| InBoundsInfo::single(binding, axis, stride, local))
                         };
                         let ib = match name {
                             "v_cmpx_lt_u32" => check_lt(&v.src[0], &v.src[1]),
                             "v_cmpx_gt_u32" => check_lt(&v.src[1], &v.src[0]),
                             _ => None,
                         };
-                        cur = match (cur, ib) {
-                            (ExecState::Full, Some(bind)) => ExecState::InBounds(bind),
-                            (ExecState::InBounds(b0), Some(bind)) if b0 == bind => ExecState::InBounds(bind),
+                        cur = match (&cur, ib) {
+                            (ExecState::Full, Some(info)) => ExecState::InBounds(Box::new(info)),
+                            (ExecState::InBounds(prev), Some(info)) => {
+                                prev.merge(&info).map_or(ExecState::Narrowed, |m| ExecState::InBounds(Box::new(m)))
+                            }
                             _ => ExecState::Narrowed,
                         };
                     }
@@ -1056,11 +1124,11 @@ fn analyze_program(
                 }
             }
             if exit_exec[b] != cur {
-                exit_exec[b] = cur;
+                exit_exec[b] = cur.clone();
                 changed = true;
             }
             for &s in p.blocks[b].exit.successors().iter() {
-                let merged = join_exec(entry_exec[s], cur);
+                let merged = join_exec(&entry_exec[s], &cur);
                 if merged != entry_exec[s] {
                     entry_exec[s] = merged;
                     changed = true;
@@ -1076,36 +1144,49 @@ fn analyze_program(
         return conservative();
     }
 
-    let post_dominates = |target_block: usize, binding: (u8, u32)| -> bool {
-        if target_block == 0 {
-            return true;
-        }
-        let mut visited = vec![false; nb];
-        let mut stack = vec![0usize];
-        while let Some(b) = stack.pop() {
-            if b == target_block || visited[b] {
-                continue;
+    let exec_matches_store =
+        |e: &ExecState, binding: (u8, u32), tw: u32, lx: &LocalVals, th: u32, ly: &LocalVals| -> bool {
+            match e {
+                ExecState::Full => true,
+                ExecState::InBounds(info) => info.matches_store(binding, tw, lx, th, ly),
+                _ => false,
             }
-            visited[b] = true;
-            match p.blocks[b].exit {
-                Exit::End | Exit::Indirect => return false,
-                Exit::Jump(next) => stack.push(next),
-                Exit::Branch { taken, not_taken } => {
-                    let term = p.blocks[b].insts.last().map(Inst::name);
-                    let skip_taken = term == Some("s_cbranch_execz") && exit_exec[b] == ExecState::InBounds(binding);
-                    let skip_not_taken =
-                        term == Some("s_cbranch_execnz") && exit_exec[b] == ExecState::InBounds(binding);
-                    if !skip_taken {
-                        stack.push(taken);
-                    }
-                    if !skip_not_taken {
-                        stack.push(not_taken);
+        };
+
+    let post_dominates =
+        |target_block: usize, binding: (u8, u32), tw: u32, lx: &LocalVals, th: u32, ly: &LocalVals| -> bool {
+            if target_block == 0 {
+                return true;
+            }
+            let mut visited = vec![false; nb];
+            let mut stack = vec![0usize];
+            while let Some(b) = stack.pop() {
+                if b == target_block || visited[b] {
+                    continue;
+                }
+                visited[b] = true;
+                match p.blocks[b].exit {
+                    Exit::End | Exit::Indirect => return false,
+                    Exit::Jump(next) => stack.push(next),
+                    Exit::Branch { taken, not_taken } => {
+                        let term = p.blocks[b].insts.last().map(Inst::name);
+                        let ib_match = matches!(
+                            &exit_exec[b],
+                            ExecState::InBounds(info) if info.matches_store(binding, tw, lx, th, ly)
+                        );
+                        let skip_taken = term == Some("s_cbranch_execz") && ib_match;
+                        let skip_not_taken = term == Some("s_cbranch_execnz") && ib_match;
+                        if !skip_taken {
+                            stack.push(taken);
+                        }
+                        if !skip_not_taken {
+                            stack.push(not_taken);
+                        }
                     }
                 }
             }
-        }
-        true
-    };
+            true
+        };
 
     // Step 4: Union concrete tile coverage across all post-dominating full/in-bounds
     // stores per `(binding, tile)` and require 100% tile surjection.
@@ -1121,10 +1202,10 @@ fn analyze_program(
             continue;
         }
         let inst = &p.blocks[b].insts[i];
-        let Fields::Image { addr, dim, dmask, unorm, tfe, lwe, .. } = &inst.fields else {
+        let Fields::Image { addr, dim, dmask, unorm, a16, tfe, lwe, .. } = &inst.fields else {
             continue;
         };
-        if *unorm || *tfe || *lwe || (dmask & 1) == 0 {
+        if *unorm || *a16 || *tfe || *lwe || (dmask & 1) == 0 {
             continue;
         }
         let target_dim = match *dim {
@@ -1137,26 +1218,33 @@ fn analyze_program(
         if addr_regs.len() < need_addr {
             continue;
         }
-        let exec_ok = matches!(inst_exec[b][i], ExecState::Full) || inst_exec[b][i] == ExecState::InBounds(binding);
-        if !exec_ok || !post_dominates(b, binding) {
+        let coord_of = |reg: Reg| -> Option<(&SymCoord, &ExecState)> {
+            let (sym, def_exec) = inst.read(reg).and_then(|v| coords.get(&v))?;
+            def_exec_for_binding(def_exec, binding).then_some((sym, def_exec))
+        };
+        let Some((SymCoord::Affine { axis: 0, stride: tw, local: lx }, dx_exec)) = coord_of(addr_regs[0]) else {
+            continue;
+        };
+        let Some((SymCoord::Affine { axis: 1, stride: th, local: ly }, dy_exec)) = coord_of(addr_regs[1]) else {
+            continue;
+        };
+        if *tw == 0 || *th == 0 {
             continue;
         }
-        let coord_of = |reg: Reg| -> Option<&SymCoord> {
-            let (sym, def_exec) = inst.read(reg).and_then(|v| coords.get(&v))?;
-            if matches!(def_exec, ExecState::Full) || *def_exec == ExecState::InBounds(binding) {
-                Some(sym)
-            } else {
-                None
-            }
-        };
-        let Some(SymCoord::Affine { axis: 0, stride: tw, local: lx }) = coord_of(addr_regs[0]) else { continue };
-        let Some(SymCoord::Affine { axis: 1, stride: th, local: ly }) = coord_of(addr_regs[1]) else { continue };
-        if *tw == 0 || *th == 0 {
+        if !exec_matches_store(&inst_exec[b][i], binding, *tw, lx, *th, ly)
+            || !exec_matches_store(dx_exec, binding, *tw, lx, *th, ly)
+            || !exec_matches_store(dy_exec, binding, *tw, lx, *th, ly)
+            || !post_dominates(b, binding, *tw, lx, *th, ly)
+        {
             continue;
         }
         let (td, lz_opt) = if target_dim == TargetDim::Tex2DArray {
             match coord_of(addr_regs[2]) {
-                Some(SymCoord::Affine { axis: 2, stride: td, local: lz }) if *td > 0 => (*td, Some(lz)),
+                Some((SymCoord::Affine { axis: 2, stride: td, local: lz }, dz_exec))
+                    if *td > 0 && exec_matches_store(dz_exec, binding, *tw, lx, *th, ly) =>
+                {
+                    (*td, Some(lz))
+                }
                 _ => continue,
             }
         } else {
@@ -1268,5 +1356,42 @@ mod tests {
             evaluate_pending_for_dispatch(100, [3840, 2160], [1, 1, 2], true, false, WHOLE, &profile, [480, 270, 1], &depth_only, false, false),
             DispatchDecision::FlushNow,
         );
+        // Malformed non-zero plane slice on a single-plane depth texture is rejected.
+        let bad_plane = [BoundView {
+            table_slot: 0,
+            table_entry: 2,
+            is_uav: true,
+            is_placed: false,
+            depth_id: 100,
+            desc: Some([41, 4, 0, 1, 0, 0, 0, 0, 0, 0]),
+        }];
+        assert_eq!(
+            evaluate_pending_for_dispatch(100, [2560, 1440], [1, 1, 1], false, false, WHOLE, &profile, [320, 180, 1], &bad_plane, false, false),
+            DispatchDecision::FlushNow,
+        );
+    }
+
+    #[test]
+    fn inbounds_exec_guard_requires_exact_store_coordinate_stride_and_local_match() {
+        let local_0_8 = || LocalVals::PerThread((0..8u32).collect::<Vec<_>>().into_boxed_slice());
+        let local_shifted = || LocalVals::PerThread((1..9u32).collect::<Vec<_>>().into_boxed_slice());
+        let gx = InBoundsInfo::single((0, 2), 0, 8, local_0_8());
+        let gy = InBoundsInfo::single((0, 2), 1, 8, local_0_8());
+        let merged = gx.merge(&gy).expect("disjoint X and Y guards merge");
+
+        // Exact coordinate match passes.
+        assert!(merged.matches_store((0, 2), 8, &local_0_8(), 8, &local_0_8()));
+
+        // Stride mismatch (e.g. compare gid.x * 16 + tid.x < width, store gid.x * 8 + tid.x) MUST fail!
+        let gx_wide = InBoundsInfo::single((0, 2), 0, 16, local_0_8());
+        assert!(!gx_wide.matches_store((0, 2), 8, &local_0_8(), 8, &local_0_8()));
+        assert!(gx.merge(&gx_wide).is_none(), "conflicting X guards degrade to Narrowed");
+
+        // Per-thread local offset mismatch MUST fail!
+        assert!(!merged.matches_store((0, 2), 8, &local_shifted(), 8, &local_0_8()));
+        assert!(!merged.matches_store((0, 2), 8, &local_0_8(), 8, &local_shifted()));
+
+        // Binding mismatch MUST fail!
+        assert!(!merged.matches_store((0, 3), 8, &local_0_8(), 8, &local_0_8()));
     }
 }

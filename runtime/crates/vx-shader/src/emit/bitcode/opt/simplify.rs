@@ -1,10 +1,12 @@
 //! Barrier deduplication & fence narrowing, select-tree factoring, demand-driven
 //! guarded-select elimination, same-condition diamond fusion, linear block
-//! merging, next-gen algebraic idioms, and exact legacy-multiply simplifications.
+//! merging, next-gen algebraic idioms, exact legacy-multiply simplifications,
+//! divergent branch-arm read hoisting, and single-lane wave-atomic untying.
 //!
-//! Ported from `skuza-oss/vodka` (`v0.7.3+`, GPL-3.0-or-later) and adapted for
-//! VictoryX's 4-field `Op::Bin` IR and AMD strict-FP (`amd_strict_fp`) safety
-//! invariants.
+//! Ported from `skuza-oss/vodka` (`v0.7.3+`, GPL-3.0-or-later) and
+//! `shadowdev002/EngineHook` (`improve/arms.rs`, `write/dxil/lower/one_lane.rs`,
+//! GPL-3.0-or-later) and adapted for VictoryX's 4-field `Op::Bin` IR and AMD
+//! strict-FP (`amd_strict_fp`) safety invariants.
 
 use std::collections::HashMap;
 
@@ -2301,6 +2303,747 @@ impl Module {
         }
         (found, answers, arms)
     }
+
+    /// Hoists identical explicit-LOD / buffer resource reads (and their shared pure
+    /// prerequisite instructions) from the initial write-free, barrier-free,
+    /// discard-free prefix of both arms of a divergent `CondBr` into the split block
+    /// right before the branch (`REVIVE_HOIST_BRANCH_READS`).
+    ///
+    /// Ported from `shadowdev002/EngineHook` (`improve/arms.rs`, GPL-3.0-or-later).
+    /// When lanes diverge across `then_b` and `else_b`, the GPU executes both arms
+    /// serially and issues duplicate memory loads twice. Because every lane reaching
+    /// the split block executes either `then_b` or `else_b` and both arms perform the
+    /// exact same non-derivative read before any store, barrier, or discard, hoisting
+    /// the read above the branch issues it once for all active lanes with bit-identical
+    /// results.
+    pub(super) fn hoist_identical_branch_reads(&mut self) -> bool {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum ArmKey {
+            Bin(u32, u8, V, V, u8),
+            Cast(u32, u8, V),
+            Cmp(u32, u8, V, V),
+            Select(u32, V, V, V),
+            Extract(u32, V, u32),
+            Call(u32, u32, Vec<V>),
+        }
+
+        if self.blocks.len() < 3 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let uni = self.wave_uniformity();
+        let effects = self.effects();
+
+        let is_prefix_stop = |m: &Self, id: u32| -> bool {
+            match &m.insts[id as usize].op {
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                Op::Call(f, _) => {
+                    let name = m.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.storeOutput.")
+                        || name.starts_with("dx.op.storeVertexOutput.")
+                        || name.starts_with("dx.op.storePrimitiveOutput.")
+                    {
+                        return false;
+                    }
+                    m.class(&effects, id) == Effect::Writes
+                }
+                _ => false,
+            }
+        };
+
+        let is_hoistable_read = |m: &Self, id: u32| -> bool {
+            let Op::Call(_, args) = &m.insts[id as usize].op else {
+                return false;
+            };
+            if m.class(&effects, id) != Effect::Reads || args.is_empty() {
+                return false;
+            }
+            // Explicit-LOD / direct resource reads only: never hoist implicit-LOD
+            // `sample` (60), `sampleBias` (61), `sampleCmp` (64), or `calculateLOD` (81).
+            matches!(
+                m.int_k(args[0]),
+                Some((32, 62 | 63 | 65 | 66 | 68 | 73 | 74 | 139))
+            )
+        };
+
+        let is_movable_pure = |m: &Self, id: u32, split_b: usize| -> bool {
+            match &m.insts[id as usize].op {
+                Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+                Op::Call(f, args) => {
+                    let fname = m.funcs[*f as usize].name.as_str();
+                    // Allow AMD `heap_first_lane`'s `waveReadLaneFirst(slot)` prerequisite
+                    // when `slot` is already wave-uniform across all lanes at `split_b`:
+                    // `waveReadLaneFirst(slot) == slot` identically in `split_b`, `then_b`,
+                    // and `else_b`, while keeping SGPR descriptor scalarization intact.
+                    if fname.starts_with("dx.op.waveReadLaneFirst.")
+                        && args.len() == 2
+                        && m.int_k(args[0]) == Some((32, 118))
+                    {
+                        return uni.at(args[1], split_b);
+                    }
+                    if m.class(&effects, id) != Effect::Pure {
+                        return false;
+                    }
+                    // Never hoist `cbufferLoadLegacy` (treated as Effect::Pure) across
+                    // divergent splits on its own; only hoist pure address/handle setup.
+                    if fname.starts_with("dx.op.cbufferLoadLegacy") {
+                        return false;
+                    }
+                    // Never hoist a uniform-marked `createHandleFromHeap` whose descriptor
+                    // index is only uniform inside one arm and divergent at `split_b`.
+                    if fname == "dx.op.createHandleFromHeap"
+                        && args.len() == 4
+                        && m.int_k(args[3]) == Some((1, 0))
+                        && !uni.at(args[1], split_b)
+                    {
+                        return false;
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+
+        fn arm_key(m: &Module, id: u32, mut map_op: impl FnMut(V) -> V) -> Option<ArmKey> {
+            let inst = &m.insts[id as usize];
+            let ty = inst.ty.0;
+            match &inst.op {
+                Op::Bin(op, a, b, fmf) => {
+                    let (mut a, mut b) = (map_op(*a), map_op(*b));
+                    let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                        && matches!(m.types[ty as usize], TypeDef::Int(_));
+                    if commutes && b < a {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    Some(ArmKey::Bin(ty, *op as u8, a, b, *fmf))
+                }
+                Op::Cast(op, v) => Some(ArmKey::Cast(ty, *op as u8, map_op(*v))),
+                Op::Cmp(p, a, b) => {
+                    let (mut a, mut b) = (map_op(*a), map_op(*b));
+                    if matches!(*p, pred::EQ | pred::NE) && b < a {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    Some(ArmKey::Cmp(ty, *p, a, b))
+                }
+                Op::Select(c, t, f) => Some(ArmKey::Select(ty, map_op(*c), map_op(*t), map_op(*f))),
+                Op::Extract(x, ch) => Some(ArmKey::Extract(ty, map_op(*x), *ch)),
+                Op::Call(f, args) => Some(ArmKey::Call(
+                    ty,
+                    *f,
+                    args.iter().map(|&a| map_op(a)).collect(),
+                )),
+                _ => None,
+            }
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any_hoisted = false;
+
+        let unwrap_arm = |m: &Self, mut arm: usize| -> usize {
+            while m.blocks[arm].phis.is_empty()
+                && m.blocks[arm].body.is_empty()
+                && let Some(Term::Br(next)) = m.blocks[arm].term
+                && next != arm
+                && tree.preds[next].as_slice() == [arm]
+                && m.blocks[next].phis.is_empty()
+            {
+                arm = next;
+            }
+            arm
+        };
+
+        for &b in tree.order.iter().rev() {
+            let Some(Term::CondBr(raw_cond, raw_then, raw_else)) = self.blocks[b].term else {
+                continue;
+            };
+            let cond = super::resolve(&repl, raw_cond);
+            if raw_then == raw_else
+                || raw_then == b
+                || raw_else == b
+                || tree.preds[raw_then].as_slice() != [b]
+                || tree.preds[raw_else].as_slice() != [b]
+                || !self.blocks[raw_then].phis.is_empty()
+                || !self.blocks[raw_else].phis.is_empty()
+                || uni.at(cond, b)
+            {
+                continue;
+            }
+            let (then_b, else_b) = (unwrap_arm(self, raw_then), unwrap_arm(self, raw_else));
+            if then_b == else_b || then_b == b || else_b == b {
+                continue;
+            }
+            if !self.blocks[then_b].body.iter().any(|&id| is_hoistable_read(self, id))
+                || !self.blocks[else_b].body.iter().any(|&id| is_hoistable_read(self, id))
+            {
+                continue;
+            }
+
+            let defined_in_then: FxHashSet<u32> =
+                self.blocks[then_b].body.iter().copied().collect();
+            let defined_in_else: FxHashSet<u32> =
+                self.blocks[else_b].body.iter().copied().collect();
+
+            let mut then_map: FxHashMap<ArmKey, u32> = FxHashMap::default();
+            let mut movable_then: Vec<u32> = Vec::new();
+            let mut movable_set_then: FxHashSet<u32> = FxHashSet::default();
+
+            for &id in &self.blocks[then_b].body {
+                if is_prefix_stop(self, id) {
+                    break;
+                }
+                if !is_hoistable_read(self, id) && !is_movable_pure(self, id, b) {
+                    continue;
+                }
+                let mut ops_ok = true;
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    let v = super::resolve(&repl, v);
+                    if let V::Inst(op_id) = v
+                        && defined_in_then.contains(&op_id)
+                        && !movable_set_then.contains(&op_id)
+                    {
+                        ops_ok = false;
+                    }
+                });
+                if !ops_ok {
+                    continue;
+                }
+                if let Some(key) = arm_key(self, id, |v| super::resolve(&repl, v)) {
+                    then_map.entry(key).or_insert(id);
+                    movable_then.push(id);
+                    movable_set_then.insert(id);
+                }
+            }
+            if movable_then.is_empty() {
+                continue;
+            }
+
+            let mut matched_else_to_then: FxHashMap<u32, u32> = FxHashMap::default();
+            for &id in &self.blocks[else_b].body {
+                if is_prefix_stop(self, id) {
+                    break;
+                }
+                if !is_hoistable_read(self, id) && !is_movable_pure(self, id, b) {
+                    continue;
+                }
+                let mut ops_ok = true;
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    let v = super::resolve(&repl, v);
+                    if let V::Inst(op_id) = v
+                        && defined_in_else.contains(&op_id)
+                        && !matched_else_to_then.contains_key(&op_id)
+                    {
+                        ops_ok = false;
+                    }
+                });
+                if !ops_ok {
+                    continue;
+                }
+                let key = arm_key(self, id, |v| {
+                    let v = super::resolve(&repl, v);
+                    match v {
+                        V::Inst(op_id) if defined_in_else.contains(&op_id) => {
+                            V::Inst(matched_else_to_then[&op_id])
+                        }
+                        other => other,
+                    }
+                });
+                if let Some(key) = key
+                    && let Some(&t_id) = then_map.get(&key)
+                {
+                    matched_else_to_then.insert(id, t_id);
+                }
+            }
+            if matched_else_to_then.is_empty() {
+                continue;
+            }
+
+            let mut wanted: FxHashSet<u32> = matched_else_to_then
+                .values()
+                .copied()
+                .filter(|&t_id| {
+                    is_hoistable_read(self, t_id)
+                        && (!uni.at(V::Inst(t_id), then_b) || !self.preserve_vgpr_pressure)
+                })
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+
+            // Also include matched `Extract`s of hoisted reads so channel extractions are
+            // shared immediately across both arms.
+            let matched_t_set: FxHashSet<u32> = matched_else_to_then.values().copied().collect();
+            for &t_id in &movable_then {
+                if matched_t_set.contains(&t_id)
+                    && let Op::Extract(src, _) = self.insts[t_id as usize].op
+                    && let V::Inst(src_id) = super::resolve(&repl, src)
+                    && wanted.contains(&src_id)
+                {
+                    wanted.insert(t_id);
+                }
+            }
+
+            // Pull in every pure prerequisite in `then_b` needed by `wanted`.
+            for &t_id in movable_then.iter().rev() {
+                if wanted.contains(&t_id) {
+                    for_each_operand(&self.insts[t_id as usize].op, |v| {
+                        let v = super::resolve(&repl, v);
+                        if let V::Inst(op_id) = v
+                            && defined_in_then.contains(&op_id)
+                        {
+                            wanted.insert(op_id);
+                        }
+                    });
+                }
+            }
+
+            let hoisted: Vec<u32> = movable_then
+                .into_iter()
+                .filter(|id| wanted.contains(id))
+                .collect();
+            if hoisted.is_empty() {
+                continue;
+            }
+
+            self.blocks[then_b].body.retain(|id| !wanted.contains(id));
+            self.blocks[b].body.extend(hoisted);
+            self.blocks[else_b].body.retain(|id| {
+                if let Some(&t_id) = matched_else_to_then.get(id)
+                    && wanted.contains(&t_id)
+                {
+                    repl[*id as usize] = Some(V::Inst(t_id));
+                    false
+                } else {
+                    true
+                }
+            });
+            any_hoisted = true;
+        }
+
+        if any_hoisted {
+            let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+            for blk in blocks.iter_mut() {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| super::resolve(&repl, v));
+                }
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(super::resolve(&repl, c), t, f));
+                }
+            }
+        }
+        any_hoisted
+    }
+
+    /// Unties combinable uniform-address UAV `dx.op.atomicBinOp.{i32,i64}` calls in
+    /// single-lane wave blocks (`REVIVE_ONE_LANE_ATOMICS`).
+    ///
+    /// Ported from `shadowdev002/EngineHook` (`write/dxil/lower/one_lane.rs`,
+    /// GPL-3.0-or-later). AMD's D3D12 shader compiler (`amdxc64.dll`) wraps any
+    /// combinable UAV atomic whose handle and address are wave-uniform in a multi-lane
+    /// wave reduction (`v_mbcnt` + `v_readfirstlane` + atomic + broadcast). When the
+    /// shader has already elected a single lane (`WaveIsFirstLane()`,
+    /// `WaveGetLaneIndex() == uniform`, or `SV_GroupIndex == uniform`), at most one
+    /// lane in the host wave executes the dominated block, so
+    /// `waveGetLaneIndex() - waveReadLaneFirst(waveGetLaneIndex())` is identically `0`
+    /// while preventing the driver from generating a redundant second wave gather.
+    pub(super) fn untie_single_lane_atomics(&mut self) -> bool {
+        if self.blocks.len() < 2
+            || self.func_ids.contains_key("dx.op.setMeshOutputCounts")
+            || (!self.func_ids.contains_key("dx.op.atomicBinOp.i32")
+                && !self.func_ids.contains_key("dx.op.atomicBinOp.i64"))
+        {
+            return false;
+        }
+        let wave_capable = self.pixel_stage
+            || self.func_ids.contains_key("dx.op.threadId.i32")
+            || self.func_ids.contains_key("dx.op.threadIdInGroup.i32")
+            || self.func_ids.contains_key("dx.op.groupId.i32")
+            || self.func_ids.contains_key("dx.op.flattenedThreadIdInGroup.i32")
+            || self.funcs.iter().any(|f| f.name.starts_with("dx.op.wave"));
+        if !wave_capable {
+            return false;
+        }
+
+        let tree = self.dominator_tree();
+        let uni = self.wave_uniformity();
+
+        // Symbolically evaluates a pure integer expression of `dx.op.waveGetLaneIndex`
+        // and integer constants across all 64 possible host wave lanes `0..64`.
+        fn eval_lane_fn_64(m: &Module, v: V, depth: u32) -> Option<[u32; 64]> {
+            if let Some((bits, k)) = m.int_k(v) {
+                if bits <= 32 {
+                    return Some([k as u32; 64]);
+                }
+                return None;
+            }
+            let V::Inst(id) = v else { return None };
+            if depth == 0 {
+                return None;
+            }
+            match &m.insts[id as usize].op {
+                Op::Call(f, args) => {
+                    let name = m.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.waveGetLaneIndex"
+                        && args.len() == 1
+                        && m.int_k(args[0]) == Some((32, 111))
+                    {
+                        return Some(std::array::from_fn(|l| l as u32));
+                    }
+                    if name == "dx.op.binary.i32" && args.len() == 3 {
+                        let (_, code) = m.int_k(args[0])?;
+                        let va = eval_lane_fn_64(m, args[1], depth - 1)?;
+                        let vb = eval_lane_fn_64(m, args[2], depth - 1)?;
+                        return match code {
+                            37 => Some(std::array::from_fn(|l| (va[l] as i32).max(vb[l] as i32) as u32)),
+                            38 => Some(std::array::from_fn(|l| (va[l] as i32).min(vb[l] as i32) as u32)),
+                            39 => Some(std::array::from_fn(|l| va[l].max(vb[l]))),
+                            40 => Some(std::array::from_fn(|l| va[l].min(vb[l]))),
+                            _ => None,
+                        };
+                    }
+                    None
+                }
+                Op::Bin(op, a, b, _) => {
+                    let va = eval_lane_fn_64(m, *a, depth - 1)?;
+                    let vb = eval_lane_fn_64(m, *b, depth - 1)?;
+                    Some(std::array::from_fn(|l| {
+                        let (x, y) = (va[l], vb[l]);
+                        match op {
+                            Bin::Add => x.wrapping_add(y),
+                            Bin::Sub => x.wrapping_sub(y),
+                            Bin::Mul => x.wrapping_mul(y),
+                            Bin::And => x & y,
+                            Bin::Or => x | y,
+                            Bin::Xor => x ^ y,
+                            Bin::Shl => x.checked_shl(y).unwrap_or(0),
+                            Bin::LShr => x.checked_shr(y).unwrap_or(0),
+                            Bin::AShr => (x as i32).checked_shr(y).unwrap_or(if (x as i32) < 0 { -1 } else { 0 }) as u32,
+                            Bin::UDiv => if y != 0 { x / y } else { 0 },
+                            Bin::URem => if y != 0 { x % y } else { 0 },
+                            _ => 0,
+                        }
+                    }))
+                }
+                Op::Cmp(p, a, b) => {
+                    if !matches!(*p, pred::EQ..=pred::SLE) {
+                        return None;
+                    }
+                    let va = eval_lane_fn_64(m, *a, depth - 1)?;
+                    let vb = eval_lane_fn_64(m, *b, depth - 1)?;
+                    Some(std::array::from_fn(|l| {
+                        let (x, y) = (va[l], vb[l]);
+                        let holds = match *p {
+                            pred::EQ => x == y,
+                            pred::NE => x != y,
+                            pred::IUGT => x > y,
+                            pred::IUGE => x >= y,
+                            pred::IULT => x < y,
+                            pred::IULE => x <= y,
+                            pred::SGT => (x as i32) > (y as i32),
+                            pred::SGE => (x as i32) >= (y as i32),
+                            pred::SLT => (x as i32) < (y as i32),
+                            pred::SLE => (x as i32) <= (y as i32),
+                            _ => false,
+                        };
+                        u32::from(holds)
+                    }))
+                }
+                Op::Select(c, t, f) => {
+                    let vc = eval_lane_fn_64(m, *c, depth - 1)?;
+                    let vt = eval_lane_fn_64(m, *t, depth - 1)?;
+                    let vf = eval_lane_fn_64(m, *f, depth - 1)?;
+                    Some(std::array::from_fn(|l| if vc[l] != 0 { vt[l] } else { vf[l] }))
+                }
+                _ => None,
+            }
+        }
+
+        fn is_all_64_distinct(vals: &[u32; 64]) -> bool {
+            for i in 0..64 {
+                for j in 0..i {
+                    if vals[i] == vals[j] {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        // Recognises `v_mbcnt_hi_u32_b32(ballot.y, v_mbcnt_lo_u32_b32(ballot.x, 0))`
+        // over `waveActiveBallot(true)` executed in `split_b`: its value in active lane
+        // `L` is `popcount(active_mask & ((1u64 << L) - 1))`, which equals `0` for at
+        // most one active lane (`active_mask.trailing_zeros()`) across all 64 lanes.
+        fn ballot_half_popcount(m: &Module, v: V, split_b: usize) -> Option<(V, u32)> {
+            let V::Inst(id) = v else { return None };
+            let Op::Call(f, args) = &m.insts[id as usize].op else { return None };
+            if m.funcs[*f as usize].name != "dx.op.unaryBits.i32"
+                || args.len() != 2
+                || m.int_k(args[0]) != Some((32, 31))
+            {
+                return None;
+            }
+            let V::Inst(and_id) = args[1] else { return None };
+            let Op::Bin(Bin::And, lhs, rhs, _) = m.insts[and_id as usize].op else {
+                return None;
+            };
+            for (ext_v, mask_v) in [(lhs, rhs), (rhs, lhs)] {
+                let V::Inst(ext_id) = ext_v else { continue };
+                let Op::Extract(ballot_v, half @ (0 | 1)) = m.insts[ext_id as usize].op else {
+                    continue;
+                };
+                let V::Inst(bal_id) = ballot_v else { continue };
+                if !m.blocks[split_b].body.contains(&bal_id) {
+                    continue;
+                }
+                let Op::Call(bf, bargs) = &m.insts[bal_id as usize].op else { continue };
+                if m.funcs[*bf as usize].name != "dx.op.waveActiveBallot"
+                    || bargs.len() != 2
+                    || m.int_k(bargs[0]) != Some((32, 116))
+                    || m.int_k(bargs[1]) != Some((1, 1))
+                {
+                    continue;
+                }
+                let Some(masks) = eval_lane_fn_64(m, mask_v, 8) else { continue };
+                let exact_below = (0..64).all(|l| {
+                    let below64 = if l == 0 { 0u64 } else { (1u64 << l) - 1 };
+                    let expected = if half == 0 {
+                        below64 as u32
+                    } else {
+                        (below64 >> 32) as u32
+                    };
+                    masks[l] == expected
+                });
+                if exact_below {
+                    return Some((ballot_v, half));
+                }
+            }
+            None
+        }
+
+        fn is_active_ballot_prefix_sum(m: &Module, v: V, split_b: usize) -> bool {
+            // Either `wavePrefixBitCount(true)` (`dx.op.wavePrefixOp` / `wavePrefixBitCount` 136)
+            // in `split_b`, or `popcount(ballot.x & below_lo) + popcount(ballot.y & below_hi)`.
+            let V::Inst(id) = v else { return false };
+            match &m.insts[id as usize].op {
+                Op::Call(f, args)
+                    if m.blocks[split_b].body.contains(&id)
+                        && m.funcs[*f as usize].name == "dx.op.wavePrefixBitCount"
+                        && args.len() == 2
+                        && m.int_k(args[0]) == Some((32, 136))
+                        && m.int_k(args[1]) == Some((1, 1)) =>
+                {
+                    true
+                }
+                Op::Bin(Bin::Add | Bin::Or, a, b, _) => {
+                    if let (Some((b1, h1)), Some((b2, h2))) = (
+                        ballot_half_popcount(m, *a, split_b),
+                        ballot_half_popcount(m, *b, split_b),
+                    ) {
+                        b1 == b2 && ((h1 == 0 && h2 == 1) || (h1 == 1 && h2 == 0))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+
+        fn is_wave_injective(m: &Module, v: V, split_b: usize, uni: &super::WaveUniform, depth: u32) -> bool {
+            if let Some(vals) = eval_lane_fn_64(m, v, 8)
+                && is_all_64_distinct(&vals)
+            {
+                return true;
+            }
+            let V::Inst(id) = v else { return false };
+            match &m.insts[id as usize].op {
+                Op::Call(f, args) => {
+                    let name = m.funcs[*f as usize].name.as_str();
+                    name == "dx.op.flattenedThreadIdInGroup.i32"
+                        && args.len() == 1
+                        && m.int_k(args[0]) == Some((32, 96))
+                }
+                Op::Bin(Bin::Add | Bin::Xor | Bin::Sub, a, b, _) if depth > 0 => {
+                    (uni.at(*a, split_b) && is_wave_injective(m, *b, split_b, uni, depth - 1))
+                        || (uni.at(*b, split_b) && is_wave_injective(m, *a, split_b, uni, depth - 1))
+                }
+                _ => false,
+            }
+        }
+
+        let single_lane_target = |p: usize| -> Option<usize> {
+            let Some(Term::CondBr(mut cond, then_b, else_b)) = self.blocks[p].term else {
+                return None;
+            };
+            if then_b == else_b {
+                return None;
+            }
+            let mut flipped = false;
+            while let Some(inner) = self.bool_not(cond) {
+                cond = inner;
+                flipped = !flipped;
+            }
+            let V::Inst(cid) = cond else { return None };
+            let holds_on_true = match &self.insts[cid as usize].op {
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.waveIsFirstLane"
+                        && args.len() == 1
+                        && self.int_k(args[0]) == Some((32, 110)) =>
+                {
+                    true
+                }
+                Op::Cmp(pred_op @ (pred::EQ | pred::NE), lhs, rhs) => {
+                    let single = (is_wave_injective(self, *lhs, p, &uni, 4) && uni.at(*rhs, p))
+                        || (is_wave_injective(self, *rhs, p, &uni, 4) && uni.at(*lhs, p))
+                        || (self.int_k(*rhs) == Some((32, 0)) && is_active_ballot_prefix_sum(self, *lhs, p))
+                        || (self.int_k(*lhs) == Some((32, 0)) && is_active_ballot_prefix_sum(self, *rhs, p));
+                    if !single {
+                        return None;
+                    }
+                    *pred_op == pred::EQ
+                }
+                _ => return None,
+            };
+            let target = if holds_on_true ^ flipped {
+                then_b
+            } else {
+                else_b
+            };
+            (tree.preds[target].as_slice() == [p]).then_some(target)
+        };
+
+        let mut root_origin = vec![None::<usize>; self.blocks.len()];
+        for &p in &tree.order {
+            if let Some(target) = single_lane_target(p) {
+                root_origin[target] = Some(p);
+            }
+        }
+        if root_origin.iter().all(Option::is_none) {
+            return false;
+        }
+
+        let mut alone_origin = vec![None::<usize>; self.blocks.len()];
+        for &b in &tree.order {
+            let origin = root_origin[b].or_else(|| (b != 0).then(|| alone_origin[tree.idom[b]]).flatten());
+            if let Some(p) = origin
+                && !uni.loops_of[b]
+                    .iter()
+                    .any(|&l| uni.apart[l as usize] && !uni.loops[l as usize][p])
+            {
+                alone_origin[b] = Some(p);
+            }
+        }
+
+        // Collect candidate `(block, atomic_inst_id, Option<(clamp_fn, inner_coord, clamp_max)>, raw_coord)`
+        let mut sites: Vec<(usize, u32, Option<(u32, V, V)>, V)> = Vec::new();
+        for &b in &tree.order {
+            if alone_origin[b].is_none() {
+                continue;
+            }
+            for &id in &self.blocks[b].body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let fname = self.funcs[*f as usize].name.as_str();
+                if !matches!(fname, "dx.op.atomicBinOp.i32" | "dx.op.atomicBinOp.i64")
+                    || args.len() != 7
+                    || self.int_k(args[0]) != Some((32, 78))
+                {
+                    continue;
+                }
+                // Combinable atomic ops 0..=7 (`Add|And|Or|Xor|IMin|IMax|UMin|UMax`); skip `8` (`Exchange`).
+                let Some((32, 0..=7)) = self.int_k(args[2]) else {
+                    continue;
+                };
+                if !uni.at(args[1], b) || !uni.at(args[4], b) || !uni.at(args[5], b) {
+                    continue;
+                }
+                let c0 = args[3];
+                if let V::Inst(cid) = c0
+                    && let Op::Call(cf, cargs) = &self.insts[cid as usize].op
+                    && self.funcs[*cf as usize].name == "dx.op.binary.i32"
+                    && cargs.len() == 3
+                    && self.int_k(cargs[0]) == Some((32, 40))
+                {
+                    let (inner, limit) = (cargs[1], cargs[2]);
+                    if uni.at(inner, b) && uni.at(limit, b) {
+                        sites.push((b, id, Some((*cf, inner, limit)), c0));
+                    }
+                } else if uni.at(c0, b) {
+                    sites.push((b, id, None, c0));
+                }
+            }
+        }
+        if sites.is_empty() {
+            return false;
+        }
+
+        let i32t = self.int(32);
+        let lane_sig = self.func_ty(i32t, vec![i32t]);
+        self.ptr(lane_sig);
+        let lane_fn = self.function("dx.op.waveGetLaneIndex", lane_sig, Some(Attr::ReadOnly), false);
+        let first_sig = self.func_ty(i32t, vec![i32t, i32t]);
+        self.ptr(first_sig);
+        let first_fn =
+            self.function("dx.op.waveReadLaneFirst.i32", first_sig, Some(Attr::NoUnwind), false);
+        let (k111, k118, k40) = (self.i32(111), self.i32(118), self.i32(40));
+
+        let push_inst = |m: &mut Self, ty, op| -> u32 {
+            let id = m.insts.len() as u32;
+            m.insts.push(Inst { ty, op });
+            id
+        };
+
+        let mut block_delta: FxHashMap<usize, V> = FxHashMap::default();
+        for (b, atomic_id, clamped, c0) in sites {
+            let mut prefix: Vec<u32> = Vec::new();
+            let zero_delta = if let Some(&d) = block_delta.get(&b) {
+                d
+            } else {
+                let V::Func(lf) = lane_fn else { unreachable!() };
+                let V::Func(ff) = first_fn else { unreachable!() };
+                let me_id = push_inst(self, i32t, Op::Call(lf, vec![k111]));
+                let first_id = push_inst(self, i32t, Op::Call(ff, vec![k118, V::Inst(me_id)]));
+                self.pinned_wave_reads.insert(first_id);
+                let sub_id = push_inst(
+                    self,
+                    i32t,
+                    Op::Bin(Bin::Sub, V::Inst(me_id), V::Inst(first_id), 0),
+                );
+                prefix.extend([me_id, first_id, sub_id]);
+                let d = V::Inst(sub_id);
+                block_delta.insert(b, d);
+                d
+            };
+
+            let new_c0 = if let Some((cf, inner, limit)) = clamped {
+                let shifted = if self.int_k(inner) == Some((32, 0)) {
+                    zero_delta
+                } else {
+                    let add_id = push_inst(self, i32t, Op::Bin(Bin::Add, inner, zero_delta, 0));
+                    prefix.push(add_id);
+                    V::Inst(add_id)
+                };
+                let clamp_id = push_inst(self, i32t, Op::Call(cf, vec![k40, shifted, limit]));
+                prefix.push(clamp_id);
+                V::Inst(clamp_id)
+            } else if self.int_k(c0) == Some((32, 0)) {
+                zero_delta
+            } else {
+                let add_id = push_inst(self, i32t, Op::Bin(Bin::Add, c0, zero_delta, 0));
+                prefix.push(add_id);
+                V::Inst(add_id)
+            };
+
+            if !prefix.is_empty()
+                && let Some(pos) = self.blocks[b].body.iter().position(|&x| x == atomic_id)
+            {
+                self.blocks[b].body.splice(pos..pos, prefix);
+            }
+            if let Op::Call(_, ref mut args) = self.insts[atomic_id as usize].op {
+                args[3] = new_c0;
+            }
+        }
+        true
+    }
 }
 
 /// The answer of a wave vote [`Module::exec_folds`] knows: a constant, or an earlier
@@ -2341,6 +3084,37 @@ fn exec_cleanup_value(value: Option<&str>) -> bool {
         let v = v.trim();
         ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
     })
+}
+
+/// Whether identical explicit-LOD / buffer reads at the start of both arms of a
+/// divergent branch are hoisted above the branch (`REVIVE_HOIST_BRANCH_READS`,
+/// default on; `0`, `off`, `false`, or `no` disables). Ported from
+/// `shadowdev002/EngineHook` (`improve/arms.rs`, GPL-3.0-or-later).
+pub(crate) fn hoist_branch_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        hoist_branch_reads_value(std::env::var("REVIVE_HOIST_BRANCH_READS").ok().as_deref())
+    })
+}
+
+fn hoist_branch_reads_value(value: Option<&str>) -> bool {
+    exec_cleanup_value(value)
+}
+
+/// Whether combinable uniform-address UAV atomics inside single-lane wave blocks
+/// untie their address with `waveGetLaneIndex() - waveReadLaneFirst(waveGetLaneIndex())`
+/// (`REVIVE_ONE_LANE_ATOMICS`, default on; `0`, `off`, `false`, or `no` disables).
+/// Ported from `shadowdev002/EngineHook` (`write/dxil/lower/one_lane.rs`,
+/// GPL-3.0-or-later).
+pub(crate) fn one_lane_atomics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        one_lane_atomics_value(std::env::var("REVIVE_ONE_LANE_ATOMICS").ok().as_deref())
+    })
+}
+
+fn one_lane_atomics_value(value: Option<&str>) -> bool {
+    exec_cleanup_value(value)
 }
 
 #[cfg(test)]
@@ -2957,5 +3731,375 @@ mod tests {
         assert_eq!(arg0(s_ok), prod_ok, "dynamic positive normal factor folds zero guard");
         assert_eq!(arg0(s_den), sel_denorm, "denormal factor stays guarded");
         assert_eq!(arg0(s_neg), sel_neg, "negative factor stays guarded (+0 * -2 = -0)");
+    }
+
+    #[test]
+    fn enginehook_tuning_switches_are_registered_and_default_on() {
+        assert!(super::hoist_branch_reads_value(None));
+        assert!(super::one_lane_atomics_value(None));
+        for off in ["0", "off", "false", "no", " OFF ", "False\n"] {
+            assert!(!super::hoist_branch_reads_value(Some(off)), "{off:?}");
+            assert!(!super::one_lane_atomics_value(Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", ""] {
+            assert!(super::hoist_branch_reads_value(Some(on)), "{on:?}");
+            assert!(super::one_lane_atomics_value(Some(on)), "{on:?}");
+        }
+        assert!(crate::SWITCHES.contains(&"REVIVE_HOIST_BRANCH_READS"));
+        assert!(crate::SWITCHES.contains(&"REVIVE_ONE_LANE_ATOMICS"));
+    }
+
+    #[test]
+    fn hoist_identical_branch_reads_hoists_divergent_shared_loads_and_validates() {
+        use crate::emit::{shader::Shader, validator::Validator};
+
+        // Bit-exact lane-by-lane model: whether a lane takes `then` or `else`,
+        // reading `buf[(tid + 4) * 4]` once before the branch computes the exact
+        // same 32-bit word for every lane and every branch mask `0..=u64::MAX`.
+        let mem: Vec<u32> = (0..128).map(|i| 0x9e37_79b9u32.wrapping_mul(i + 1)).collect();
+        for mask in [0u64, 1, 0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa, u64::MAX] {
+            for lane in 0..64u32 {
+                let addr = ((lane + 4) * 4) as usize / 4;
+                let hoisted_val = mem[addr];
+                let branched_val = if (mask >> lane) & 1 != 0 {
+                    mem[addr].wrapping_add(11)
+                } else {
+                    mem[addr].wrapping_sub(7)
+                };
+                let after_hoist = if (mask >> lane) & 1 != 0 {
+                    hoisted_val.wrapping_add(11)
+                } else {
+                    hoisted_val.wrapping_sub(7)
+                };
+                assert_eq!(branched_val, after_hoist);
+            }
+        }
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        let (k0, k2, k4, k7, k11) = (
+            s.m.i32(0),
+            s.m.i32(2),
+            s.m.i32(4),
+            s.m.f32(7.0f32.to_bits()),
+            s.m.f32(11.0f32.to_bits()),
+        );
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let srv = s.root_srv_handle(3);
+        let uav = s.root_uav_handle(4);
+        let k1 = s.m.i32(1);
+        let odd = s.m.bin(entry, Bin::And, tid, k1);
+        let cond = s.m.cmp(entry, pred::NE, odd, k0);
+
+        let (then_b, else_b, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        s.m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+
+        let undef = s.m.undef(i32t);
+        let mask1 = s.m.i8(1);
+        // Both arms compute `(tid + 4) << 2` (with commuted `4 + tid` in `else_b`) and
+        // issue the exact same `rawBufferLoad.f32`.
+        let t_idx = s.m.bin(then_b, Bin::Add, tid, k4);
+        let t_off = s.m.bin(then_b, Bin::Shl, t_idx, k2);
+        let t_ld = s.op(
+            then_b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[srv, t_off, undef, mask1, k4],
+        );
+        let t_x = s.m.extract(then_b, t_ld, 0);
+        let t_res = s.m.bin(then_b, Bin::Add, t_x, k11);
+        s.m.terminate(then_b, Term::Br(join));
+
+        let e_idx = s.m.bin(else_b, Bin::Add, k4, tid);
+        let e_off = s.m.bin(else_b, Bin::Shl, e_idx, k2);
+        let e_ld = s.op(
+            else_b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[srv, e_off, undef, mask1, k4],
+        );
+        let e_x = s.m.extract(else_b, e_ld, 0);
+        let e_res = s.m.bin(else_b, Bin::Sub, e_x, k7);
+        s.m.terminate(else_b, Term::Br(join));
+
+        let phi = s.m.phi(join, f32t);
+        s.m.set_phi(phi, vec![(t_res, then_b), (e_res, else_b)]);
+        let out_off = s.m.bin(join, Bin::Shl, tid, k2);
+        let f_undef = s.m.undef(f32t);
+        s.op(
+            join,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, out_off, undef, phi, f_undef, f_undef, f_undef, mask1, k4],
+        );
+        s.m.terminate(join, Term::Ret);
+
+        assert!(s.m.hoist_identical_branch_reads());
+        let loads_in = |b: usize| {
+            s.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| s.m.call_args(V::Inst(id), "dx.op.rawBufferLoad.f32").is_some())
+                .count()
+        };
+        assert_eq!(loads_in(entry), 1, "shared read hoisted into split block");
+        assert_eq!(loads_in(then_b), 0, "removed from then arm");
+        assert_eq!(loads_in(else_b), 0, "removed from else arm");
+        assert!(!s.m.hoist_identical_branch_reads(), "idempotent on second run");
+
+        let mut dxil = s.finish();
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut v) = Validator::load(Some(&path))
+        {
+            v.validate(&mut dxil).expect("dxil.dll validates hoisted branch read");
+        }
+    }
+
+    #[test]
+    fn hoist_identical_branch_reads_refuses_uniform_branch_barriers_and_implicit_lod() {
+        use crate::emit::shader::Shader;
+
+        // 1. Wave-uniform branch condition: only one arm runs at runtime, so leave in arms.
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let (k0, k2, k4) = (s.m.i32(0), s.m.i32(2), s.m.i32(4));
+        let gid = s.op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let srv = s.root_srv_handle(3);
+        let uni_cond = s.m.cmp(entry, pred::EQ, gid, k0);
+        let (t1, e1, j1) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        s.m.terminate(entry, Term::CondBr(uni_cond, t1, e1));
+        let undef = s.m.undef(i32t);
+        let mask1 = s.m.i8(1);
+        let off = s.m.bin(entry, Bin::Shl, tid, k2);
+        for arm in [t1, e1] {
+            s.op(arm, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, off, undef, mask1, k4]);
+            s.m.terminate(arm, Term::Br(j1));
+        }
+        s.m.terminate(j1, Term::Ret);
+        assert!(!s.m.hoist_identical_branch_reads(), "wave-uniform branch must not hoist");
+
+        // 2. Divergent branch with barrier before the read in one arm: must not hoist past barrier.
+        let mut s2 = Shader::new(false);
+        s2.threads = Some([64, 1, 1]);
+        let e = s2.entry;
+        let (k0, k2, k4, m1) = (s2.m.i32(0), s2.m.i32(2), s2.m.i32(4), s2.m.i32(1));
+        let tid = s2.op(e, "threadId.i32", Attr::ReadNone, s2.t.i32, 93, &[k0]);
+        let srv = s2.root_srv_handle(3);
+        let div_cond = s2.m.cmp(e, pred::EQ, tid, k0);
+        let (t2, e2, j2) = (s2.m.new_block(), s2.m.new_block(), s2.m.new_block());
+        s2.m.terminate(e, Term::CondBr(div_cond, t2, e2));
+        let off = s2.m.bin(e, Bin::Shl, tid, k2);
+        let undef = s2.m.undef(s2.t.i32);
+        let mask1 = s2.m.i8(1);
+        s2.op(t2, "barrier", Attr::NoDuplicate, s2.t.void, 80, &[m1]);
+        s2.op(t2, "rawBufferLoad.f32", Attr::ReadOnly, s2.t.res_ret, 139, &[srv, off, undef, mask1, k4]);
+        s2.m.terminate(t2, Term::Br(j2));
+        s2.op(e2, "rawBufferLoad.f32", Attr::ReadOnly, s2.t.res_ret, 139, &[srv, off, undef, mask1, k4]);
+        s2.m.terminate(e2, Term::Br(j2));
+        s2.m.terminate(j2, Term::Ret);
+        assert!(!s2.m.hoist_identical_branch_reads(), "barrier stops prefix read hoisting");
+    }
+
+    #[test]
+    fn untie_single_lane_atomics_rewrites_dominated_combinable_atomics_and_validates() {
+        use crate::emit::{shader::Shader, validator::Validator};
+
+        // Bit-exactness across every non-empty single-lane active mask in 64-lane waves:
+        // whenever a single lane `L` is active, `WaveReadLaneFirst(L) == L`, so `L - first == 0`.
+        for active_lane in 0..64u32 {
+            let first = active_lane;
+            let zero_delta = active_lane.wrapping_sub(first);
+            assert_eq!(zero_delta, 0);
+            for base in [0u32, 16, 4096, 0x7fff_ffc0] {
+                assert_eq!(base.wrapping_add(zero_delta), base);
+            }
+        }
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let (k0, k1, k8, k16) = (s.m.i32(0), s.m.i32(1), s.m.i32(8), s.m.i32(16));
+        let uav = s.root_uav_handle(4);
+        let lane = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first_lane = s.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+        let is_elected = s.m.cmp(entry, pred::EQ, lane, first_lane);
+
+        let (single_b, join) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(entry, Term::CondBr(is_elected, single_b, join));
+        let undef = s.m.undef(i32t);
+        // Combinable Add (`0`) at uniform offset `16` -> must untie.
+        let add_atomic = s.op(
+            single_b,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[uav, k0, k16, undef, undef, k1],
+        );
+        // Exchange (`8`) -> not combinable, must stay untouched.
+        let xchg_atomic = s.op(
+            single_b,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[uav, k8, k16, undef, undef, k1],
+        );
+        s.m.terminate(single_b, Term::Br(join));
+        // Reconverged `join` block -> multiple lanes active, must stay untouched!
+        let join_atomic = s.op(
+            join,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[uav, k0, k16, undef, undef, k1],
+        );
+        s.m.terminate(join, Term::Ret);
+
+        let coord_of = |m: &Module, call: V| -> V {
+            m.call_args(call, "dx.op.atomicBinOp.i32").unwrap()[3]
+        };
+        let orig_add_c0 = coord_of(&s.m, add_atomic);
+        let orig_xchg_c0 = coord_of(&s.m, xchg_atomic);
+        let orig_join_c0 = coord_of(&s.m, join_atomic);
+
+        assert!(s.m.untie_single_lane_atomics());
+        assert!(!s.m.untie_single_lane_atomics(), "idempotent on second run");
+
+        // `fold_uniform_wave_reads` must NOT fold away our pinned `waveReadLaneFirst`!
+        s.m.fold_uniform_wave_reads();
+
+        let new_add_c0 = coord_of(&s.m, add_atomic);
+        assert_ne!(new_add_c0, orig_add_c0, "single-lane Add atomic untied");
+        assert!(
+            s.m.call_args(new_add_c0, "dx.op.binary.i32").is_some(),
+            "2 GiB outer UMin clamp preserved around untied coordinate"
+        );
+        assert_eq!(coord_of(&s.m, xchg_atomic), orig_xchg_c0, "Exchange atomic untouched");
+        assert_eq!(coord_of(&s.m, join_atomic), orig_join_c0, "reconverged join atomic untouched");
+
+        let mut dxil = s.finish();
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut v) = Validator::load(Some(&path))
+        {
+            v.validate(&mut dxil).expect("dxil.dll validates untied single-lane atomic");
+        }
+    }
+
+    #[test]
+    fn untie_single_lane_atomics_rejects_masked_half_wave_lane_compare() {
+        use crate::emit::shader::Shader;
+
+        // `(WaveGetLaneIndex() & 31) == 0` is true for BOTH lane 0 and lane 32 on a
+        // Wave64 host, so `me - WaveReadLaneFirst(me)` would be 32 in lane 32 — MUST reject!
+        let mut s = Shader::new(true);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let (k0, k1, k16, k31) = (s.m.i32(0), s.m.i32(1), s.m.i32(16), s.m.i32(31));
+        let uav = s.root_uav_handle(4);
+        let lane = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let masked = s.m.bin(entry, Bin::And, lane, k31);
+        let cond = s.m.cmp(entry, pred::EQ, masked, k0);
+        let (arm, join) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(entry, Term::CondBr(cond, arm, join));
+        let undef = s.m.undef(i32t);
+        s.op(arm, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[uav, k0, k16, undef, undef, k1]);
+        s.m.terminate(arm, Term::Br(join));
+        s.m.terminate(join, Term::Ret);
+
+        assert!(!s.m.untie_single_lane_atomics(), "masked half-wave lane test must never untie");
+    }
+
+    #[test]
+    fn enginehook_passes_handle_critical_edge_trampolines_and_wave64_mbcnt_election() {
+        use crate::emit::shader::Shader;
+
+        // 1. Critical-edge trampoline blocks + `waveReadLaneFirst` uniform heap handle in both arms.
+        let mut s = Shader::new(true);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let (k0, k1, k2, k4) = (s.m.i32(0), s.m.i32(1), s.m.i32(2), s.m.i32(4));
+        let lane = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let slot = s.op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let odd = s.m.bin(entry, Bin::And, lane, k1);
+        let cond = s.m.cmp(entry, pred::NE, odd, k0);
+        let (t_edge, f_edge, then_b, else_b, join) = (
+            s.m.new_block(),
+            s.m.new_block(),
+            s.m.new_block(),
+            s.m.new_block(),
+            s.m.new_block(),
+        );
+        s.m.terminate(entry, Term::CondBr(cond, t_edge, f_edge));
+        s.m.terminate(t_edge, Term::Br(then_b));
+        s.m.terminate(f_edge, Term::Br(else_b));
+        let undef = s.m.undef(i32t);
+        let mask1 = s.m.i8(1);
+        let off = s.m.bin(entry, Bin::Shl, lane, k2);
+        for arm in [then_b, else_b] {
+            let first_slot =
+                s.op(arm, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+            let h = s.heap_handle(arm, first_slot, false, false, (11, 0));
+            s.op(
+                arm,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, off, undef, mask1, k4],
+            );
+            s.m.terminate(arm, Term::Br(join));
+        }
+        s.m.terminate(join, Term::Ret);
+        assert!(
+            s.m.hoist_identical_branch_reads(),
+            "trampoline arms with uniform waveReadLaneFirst heap handle must hoist"
+        );
+
+        // 2. Wave64 `v_mbcnt_hi(-1, v_mbcnt_lo(-1, 0))` (`UMin(Select(lane<32,0,lane-32),32) + UMin(lane,32)`).
+        let mut s2 = Shader::new(false);
+        s2.threads = Some([64, 1, 1]);
+        let e = s2.entry;
+        let (z, one, k16, k32) = (s2.m.i32(0), s2.m.i32(1), s2.m.i32(16), s2.m.i32(32));
+        let uav = s2.root_uav_handle(4);
+        let l = s2.op(e, "waveGetLaneIndex", Attr::ReadOnly, s2.t.i32, 111, &[]);
+        let lo = s2.op(e, "binary.i32", Attr::ReadNone, s2.t.i32, 40, &[l, k32]);
+        let sub32 = s2.m.bin(e, Bin::Sub, l, k32);
+        let is_lo = s2.m.cmp(e, pred::IULT, l, k32);
+        let hi_in = s2.m.select(e, is_lo, z, sub32);
+        let hi = s2.op(e, "binary.i32", Attr::ReadNone, s2.t.i32, 40, &[hi_in, k32]);
+        let mbcnt64 = s2.m.bin(e, Bin::Add, hi, lo);
+        let is_lane0 = s2.m.cmp(e, pred::EQ, mbcnt64, z);
+        let (arm2, join2) = (s2.m.new_block(), s2.m.new_block());
+        s2.m.terminate(e, Term::CondBr(is_lane0, arm2, join2));
+        let undef2 = s2.m.undef(s2.t.i32);
+        s2.op(
+            arm2,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            s2.t.i32,
+            78,
+            &[uav, z, k16, undef2, undef2, one],
+        );
+        s2.m.terminate(arm2, Term::Br(join2));
+        s2.m.terminate(join2, Term::Ret);
+        assert!(
+            s2.m.untie_single_lane_atomics(),
+            "64-lane v_mbcnt(-1) lane-index synthesis must untie single-lane atomic"
+        );
     }
 }

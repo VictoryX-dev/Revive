@@ -60,6 +60,7 @@ export function mount(el, api) {
   let v = null;
   let outputOpen = false;
   let fixingNvHeap = false;
+  let buildingShaderPack = false;
   let lines = [];
   const report = sessionReport(api);
   let revision = 0;
@@ -154,12 +155,44 @@ export function mount(el, api) {
     </section>`;
   };
 
+  const shaderPackNudgeBanner = () => {
+    const nudge = v.shader_pack_nudge;
+    if (!nudge?.show) return '';
+    const dxcReady = nudge.dxc_ready !== false;
+    const subText = dxcReady
+      ? t('AOT DXC Shader Pack not built yet — recorded gameplay shaders are ready to compile with dxc -O3 for lower GPU register pressure and higher FPS.')
+      : t('AOT DXC Shader Pack not built yet — recorded gameplay shaders are ready to compile with dxc -O3 for lower GPU register pressure and higher FPS (automatically fetches verified DXC 1.8.2502 first).');
+    const buildBtn = ui.btn(
+      buildingShaderPack ? t('Starting…') : t('Build shader pack'),
+      {
+        kind: 'slant',
+        act: 'build-shader-pack',
+        icon: 'bolt',
+        disabled: buildingShaderPack || v.preparing || v.copying || v.running,
+        title: dxcReady
+          ? t('Compile shader-pack.bin from recorded shaders in Warm-up.')
+          : t('Fetches and SHA-256-verifies Microsoft DirectXShaderCompiler v1.8.2502, then builds shader-pack.bin.'),
+      },
+    );
+    return `<section class="glass card nv-heap-banner shader-pack-nudge" data-key="shader-pack-nudge">
+      <div class="nv-heap-head">
+        <div class="icon-tile warn">${icon('cube', 18)}</div>
+        <div class="grow">
+          <div class="hstack"><span class="h2">${esc(t('AOT DXC Shader Pack not built yet'))}</span>${ui.badge(t(dxcReady ? 'DXC ready' : 'Action advised'), 'yellow')}</div>
+          <div class="sub">${esc(subText)}</div>
+        </div>
+        <div class="hstack nv-heap-actions">${buildBtn}</div>
+      </div>
+    </section>`;
+  };
+
   const shaderPackItem = (sp) => {
     if (!sp || typeof sp !== 'object') return '';
-    const action = !sp.valid && !v.preparing
+    const hasEntries = sp.valid && (!Number.isInteger(sp.entries) || sp.entries > 0);
+    const action = !hasEntries && !v.preparing
       ? `<span class="spacer"></span>${ui.link(t('Warm-up'), { act: 'warmup' })}`
       : '';
-    if (sp.valid) {
+    if (hasEntries) {
       const n = Number.isInteger(sp.entries) && sp.entries > 0 ? sp.entries : null;
       const primary = n && sp.size_text
         ? t('Ready · {n} shaders ({size})', { n: n.toLocaleString(), size: sp.size_text })
@@ -169,7 +202,7 @@ export function mount(el, api) {
       const sub = sp.dxc_available ? t('shader-pack.bin active · DXC ready') : t('shader-pack.bin active');
       return optItem(t('AOT DXC Shader Pack'), primary, sub, 'ok', action);
     }
-    if (sp.present) {
+    if (sp.present && !sp.valid) {
       return optItem(t('AOT DXC Shader Pack'), t('Rebuild needed'), t('Open Warm-up to replace shader-pack.bin'), 'warn', action);
     }
     const sub = sp.dxc_available
@@ -178,10 +211,42 @@ export function mount(el, api) {
     return optItem(t('AOT DXC Shader Pack'), t('Not built yet'), sub, 'warn', action);
   };
 
+  const amdAgsItem = () => {
+    if (v.sdk_downloads?.gpu_vendor !== 'amd') return '';
+    const agsBundle = (v.sdk_downloads?.bundles || []).find((b) => b.kind === 'ags');
+    if (!agsBundle) return '';
+    if (agsBundle.installed) {
+      return optItem(
+        t('AMD GPU Services (AGS)'),
+        t('Ready · v6.3.1'),
+        t('amd_ags_x64.dll active · native Radeon DX12 device & intrinsics'),
+        'ok',
+        '',
+        agsBundle.active_dir || agsBundle.source || '',
+      );
+    }
+    const sdkJob = v.sdk_downloads?.job;
+    const active = !!(sdkJob?.active && sdkJob.kind === 'ags');
+    const action = active
+      ? `<span class="spacer"></span>${ui.btn(t('Cancel'), { kind: 'sm danger', act: 'sdk-cancel' })}`
+      : `<span class="spacer"></span>${ui.btn(t('Install AMD AGS'), {
+          kind: 'sm primary',
+          act: 'sdk-install',
+          disabled: !agsBundle.can_install || !!sdkJob?.active,
+          data: { kind: 'ags' },
+          title: agsBundle.blocked_reason || agsBundle.source || '',
+        })}`;
+    const sub = active
+      ? (sdkJob.step_label || t('Downloading…'))
+      : t('Optional · native Radeon DX12 device & shader intrinsics');
+    return optItem(t('AMD GPU Services (AGS)'), t('Optional'), sub, 'ok', action, agsBundle.source || '');
+  };
+
   const hardwareCard = () => {
     const h = v.hardware;
     if (!h) return '';
-    const spBad = h.shader_pack?.present && !h.shader_pack.valid ? 'warn' : 'ok';
+    const spEmpty = h.shader_pack?.valid && h.shader_pack.entries === 0 && v.shader_pack_nudge?.show;
+    const spBad = (h.shader_pack?.present && !h.shader_pack.valid) || spEmpty ? 'warn' : 'ok';
     const allOk = [h.vram_tone, h.upscaler?.tone, h.cache?.tone, spBad, h.nv_profile?.tone, h.power?.tone, h.vram_usage?.tone]
       .every((x) => !x || x === 'ok');
     const headBadge = ui.badge(t(allOk ? 'Ready' : 'Action advised'), allOk ? 'green' : 'yellow');
@@ -247,6 +312,7 @@ export function mount(el, api) {
         ${optItem(t('Active upscaler'), h.upscaler.active, upscalerSub, h.upscaler.tone || 'ok', upscalerAction, h.upscaler.fg || '')}
         ${optItem(t('Pipeline cache'), h.cache.status, h.cache.detail, h.cache.tone || 'ok', cacheAction)}
         ${shaderPackItem(h.shader_pack)}
+        ${amdAgsItem()}
         ${optItem(t('NVIDIA shader heap & DXCache'), h.nv_profile.label, h.nv_profile.detail, h.nv_profile.tone || 'ok', nvAction)}
         ${h.power ? optItem(t('Windows power mode'), h.power.label, h.power.detail, h.power.tone || 'ok', powerAction) : ''}
         ${h.vram_usage ? optItem(t('Pre-flight GPU memory'), h.vram_usage.label, h.vram_usage.detail, h.vram_usage.tone || 'ok', '', '', vramChips) : ''}
@@ -309,6 +375,7 @@ export function mount(el, api) {
     api.render(el, `
       ${header(warn)}
       ${nvHeapBanner()}
+      ${shaderPackNudgeBanner()}
       ${v.stats.last?.crash ? ui.card(`<div class="hstack">${icon('warn', 16)}<b>${esc(v.stats.last.hover)}</b><span class="spacer"></span>${ui.btn(t('Review crash and logs'), { act: 'logs' })}</div>`, { key: 'last-crash' }) : ''}
       ${v.setup_done ? allSet() : steps()}
       ${stats()}
@@ -336,6 +403,22 @@ export function mount(el, api) {
       case 'pick': await api.call('pick_game_exe'); break;
       case 'detect': await api.call('detect_settings'); break;
       case 'warmup': api.go('warmup'); return;
+      case 'build-shader-pack': {
+        if (buildingShaderPack) return;
+        buildingShaderPack = true;
+        el.querySelectorAll('[data-act="build-shader-pack"]').forEach((b) => { b.disabled = true; });
+        try {
+          if (v?.shader_pack_nudge?.dxc_ready === false) {
+            await api.call('warmup_install_dxc', { buildAfter: true });
+          } else {
+            await api.call('warmup_compile_shader_pack');
+          }
+          api.go('warmup');
+          return;
+        } finally {
+          buildingShaderPack = false;
+        }
+      }
       case 'setup': api.go('settings', { quick: true }); return;
       case 'report-pin': report.toggleReference(); return;
       case 'retry-report': report.retry(); return;
@@ -361,10 +444,12 @@ export function mount(el, api) {
         await api.call('open_power_settings');
         return;
       case 'sdk-install':
-        if (d.kind) await api.call('settings_install_sdk', { kind: d.kind });
+        if (d.kind === 'ags') await api.call('set_launch_option', { what: 'sdk_install', value: 'ags' });
+        else if (d.kind) await api.call('settings_install_sdk', { kind: d.kind });
         break;
       case 'sdk-cancel':
-        await api.call('settings_cancel_sdk');
+        if (v?.sdk_downloads?.job?.kind === 'ags') await api.call('set_launch_option', { what: 'sdk_cancel', value: 'ags' });
+        else await api.call('settings_cancel_sdk');
         break;
       case 'shortcut': await api.call('create_shortcut'); break;
       case 'rec': await api.call('set_launch_option', { what: d.what, value: d.value }); break;

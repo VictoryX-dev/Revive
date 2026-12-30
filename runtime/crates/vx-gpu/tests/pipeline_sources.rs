@@ -110,6 +110,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("wcheap", "write-combined GPU upload heap"),
     ("writers", "diagnostics-only writer tracking"),
     // batch B7
+    ("ags", "runtime AMD AGS 6.3.1 D3D12 device creation wrapper"),
     ("bufahead", "runtime worker making buffer host copies ahead of their draws"),
     ("d3dbg", "runtime gameplay-only D3D12 background thread EcoQoS watcher"),
     ("finer_textures", "runtime VRAM-guarded upscaler texture streaming factor"),

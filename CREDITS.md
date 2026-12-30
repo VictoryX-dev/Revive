@@ -621,6 +621,16 @@ retains its attribution comment):
   depth-plane view slot leasing with fence-retired overflow heap spill (`af3b826`,
   `REVIVE_DEPTH_PLANE_LEASE`), and copy-queue resident-before-tiles + `texture_send` overlap
   (`5fd1990`, `b34bfb9`).
+- **EngineHook** (`https://codefloe.com/shadowdev002/EngineHook`, by **shadowdev002**,
+  `GPL-3.0-or-later`): bit-exact AVX-512 / AVX2 software occlusion tile depth rasterizer
+  (`runtime/apps/victory/src/occlusion_raster.rs`, `REVIVE_OCCLUSION_RASTER`), unmasked SIMD
+  batch-list sentinel fill hook (`runtime/apps/victory/src/batch_list_fill.rs`,
+  `REVIVE_BATCH_LIST_FILL`), process-lifetime AMD AGS 6.3.1 `agsDriverExtensionsDX12_CreateDevice`
+  integration (`runtime/crates/vx-gpu/src/ags.rs`, `REVIVE_AMD_AGS`, with C ABI layouts from
+  AMD GPU Services SDK v6.3.1, `https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/tree/v6.3.1`,
+  MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc.), and two lossless DXIL bitcode
+  passes in `vx-shader` (`REVIVE_HOIST_BRANCH_READS` single-predecessor diamond pure read-only
+  load hoisting and `REVIVE_ONE_LANE_ATOMICS` wave-coalesced 1-increment UAV counter atomics).
 
 This combined runtime is distributed under GPL version 3, including the
 GPL-3.0-only contributions listed above. ReVIve’s own contributions remain

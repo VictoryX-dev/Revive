@@ -15,7 +15,8 @@
 //! Every switch is read once. `REVIVE_BUDGET_ZERO_AT_CLOSE`,
 //! `REVIVE_THIN_EMPTY_ELIDE`,
 //! `REVIVE_MERGE_PRELUDES`, `REVIVE_FOLD_PRELUDES`,
-//! `REVIVE_GROUP_MARK_REUSE`, `REVIVE_QUERY_CHUNK_POOL` and the card's
+//! `REVIVE_GROUP_MARK_REUSE`, `REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS`,
+//! `REVIVE_QUERY_CHUNK_POOL` and the card's
 //! clock without its own signal per title submission
 //! (`REVIVE_CARD_CLOCK_OWN_FENCES=0`, `REVIVE_CARD_CLOCK=auto`) are on
 //! by default after a review of what each changes (fewer lists and calls,
@@ -215,8 +216,8 @@ pub(crate) fn group_mark_reuse() -> bool {
     read_once(&ON, "REVIVE_GROUP_MARK_REUSE", true)
 }
 
-/// `REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS` (off by default; `1`/`on`/`true`/`yes`
-/// enables): advances monotonic per-queue host fence watermarks on
+/// `REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS` (on by default; `0`/`off`/`false`/`no`
+/// disables): advances monotonic per-queue host fence watermarks on
 /// already-completed fences, coalesces adjacent same-queue same-fence waits
 /// inside `Host::submit` / `sparse_unmaps_send`, elides already-completed
 /// present-queue waits, coalesces held queue runs across already-met waits
@@ -228,7 +229,7 @@ pub(crate) fn elide_redundant_queue_waits() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS", false)
+    read_once(&ON, "REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS", true)
 }
 
 /// `REVIVE_QUERY_CHUNK_POOL`: the host occlusion query heaps and their
@@ -455,7 +456,7 @@ pub(crate) fn line(frames: f64) {
         per(lists[EXECUTED_LISTS]),
     );
     // At info while a switch whose A/B reads it is on.
-    if fold_preludes() || group_mark_reuse() || crate::list::thin_prefix_send() {
+    if fold_preludes() || group_mark_reuse() || elide_redundant_queue_waits() || crate::list::thin_prefix_send() {
         tracing::info!("{text}");
     } else {
         tracing::debug!("{text}");
@@ -595,9 +596,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn elide_redundant_queue_waits_is_off_by_default_and_honors_override() {
-        if !on_word(std::env::var("REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS").ok().as_deref()) {
-            assert!(!elide_redundant_queue_waits());
+    fn elide_redundant_queue_waits_is_on_by_default_and_honors_override() {
+        if !off_word(std::env::var("REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS").ok().as_deref()) {
+            assert!(elide_redundant_queue_waits());
         }
         assert!(!with_elide_redundant_queue_waits(false, elide_redundant_queue_waits));
         assert!(with_elide_redundant_queue_waits(true, elide_redundant_queue_waits));

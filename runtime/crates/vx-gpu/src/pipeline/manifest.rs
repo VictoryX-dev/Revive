@@ -502,6 +502,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "REVIVE_PATCH_MWAITX",
     "REVIVE_DSTORAGE_IORING_REG",
     "REVIVE_INFLATE_ADMISSION",
+    // Native CPU seams & AMD AGS D3D12 device creation (Wave 4): SIMD occlusion
+    // tile rasterizer, unmasked batch-list sentinel fill, and AMD AGS 6.3.1
+    // library discovery/device creation. None alters DXIL or PSO descriptions.
+    "REVIVE_OCCLUSION_RASTER",
+    "REVIVE_BATCH_LIST_FILL",
+    "REVIVE_AGS_PATH",
+    "REVIVE_AMD_AGS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

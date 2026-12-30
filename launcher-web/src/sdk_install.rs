@@ -29,13 +29,7 @@ pub enum SdkKind {
 }
 
 impl SdkKind {
-    pub const ALL: [SdkKind; 5] = [
-        Self::Dlss,
-        Self::Xess,
-        Self::FidelityFx,
-        Self::Agility,
-        Self::Sdl3,
-    ];
+    pub const ALL: [SdkKind; 5] = [Self::Dlss, Self::Xess, Self::FidelityFx, Self::Agility, Self::Sdl3];
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -359,22 +353,66 @@ static SDL3_BUNDLE: BundleSpec = BundleSpec {
 };
 
 // ---------------------------------------------------------------------------
+// Optional one-click official AMD GPU Services (AGS 6.3.1, MIT) bundle.
+//
+// Official public release archive:
+// https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/archive/refs/tags/v6.3.1.zip
+// (verified archive SHA-256: 46d5390997144516a919f63925c4584e2160305e81ee6fb3007149b7926daa75).
+
+pub const AGS_ID: &str = "ags";
+pub const AGS_NAME: &str = "AMD GPU Services (AGS)";
+pub const AGS_VERSION: &str = "v6.3.1";
+pub const AGS_TOAST_NAME: &str = "AMD GPU Services (AGS) (v6.3.1)";
+pub const AGS_FEATURES: &str = "Native Radeon DX12 device & shader intrinsics";
+pub const AGS_INSTALL_LABEL: &str = "Install AMD AGS";
+pub const AGS_VENDOR: &str = "amd";
+pub const AGS_SUBDIR: &str = "ags";
+pub const AGS_SOURCE_LABEL: &str = "GPUOpen AGS_SDK (v6.3.1)";
+pub const AGS_SOURCE_URL: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/releases/tag/v6.3.1";
+pub const AGS_REQUIRED_DLLS: &[&str] = &["amd_ags_x64.dll"];
+
+pub static AGS_BUNDLE_SOURCE: BundleSource = BundleSource::ZipArchive {
+    url: "https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/archive/refs/tags/v6.3.1.zip",
+    label: "AGS_SDK-6.3.1.zip",
+    files: &[
+        ArchiveFile {
+            archive_name: "amd_ags_x64.dll",
+            target_name: "amd_ags_x64.dll",
+            size: Some(179_472),
+            sha256: "482b241ea855fdd59aaa7687c385ce4165b5340857e6a0e6d15ba27ecb65ee70",
+        },
+        ArchiveFile {
+            archive_name: "LICENSE.txt",
+            target_name: "LICENSE-AMD-AGS.txt",
+            size: Some(1_094),
+            sha256: "23a6e8fc35de67d8c703134a6539736317438a5d9f90ab9ca9d04236ebf6ac81",
+        },
+    ],
+};
+
+pub fn is_ags_id(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "ags" | "amd-ags" | "amd_ags" | "ags6"
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Self-contained FIPS 180-4 SHA-256 implementation.
 
 const SHA256_H0: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
 const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+    0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+    0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+    0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
 ];
 
 #[derive(Clone)]
@@ -459,10 +497,7 @@ impl Sha256 {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
@@ -552,9 +587,7 @@ fn retry_locked<T>(waits: &[u64], mut op: impl FnMut() -> std::io::Result<T>) ->
 }
 
 fn unique_suffix(prefix: &str, suffix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!("{prefix}-{}-{nanos}{suffix}", std::process::id())
 }
 
@@ -681,9 +714,16 @@ pub fn resolve_target_dir(
 
 /// Inspects which required DLLs of `kind` are currently present in `active_dir`.
 pub fn inspect_installed(kind: SdkKind, active_dir: Option<&Path>) -> (Vec<&'static str>, Vec<&'static str>) {
+    inspect_dll_list(kind.required_dlls(), active_dir)
+}
+
+fn inspect_dll_list(
+    required: &'static [&'static str],
+    active_dir: Option<&Path>,
+) -> (Vec<&'static str>, Vec<&'static str>) {
     let mut present = Vec::new();
     let mut missing = Vec::new();
-    for &dll in kind.required_dlls() {
+    for &dll in required {
         if active_dir.is_some_and(|d| d.join(dll).is_file()) {
             present.push(dll);
         } else {
@@ -693,6 +733,139 @@ pub fn inspect_installed(kind: SdkKind, active_dir: Option<&Path>) -> (Vec<&'sta
     (present, missing)
 }
 
+/// `%LOCALAPPDATA%\ReVIve\sdk\ags` fallback folder for AMD GPU Services (AGS 6.3.1).
+pub fn fallback_ags_dir(local_appdata: &Path) -> PathBuf {
+    local_appdata.join("ReVIve").join("sdk").join(AGS_SUBDIR)
+}
+
+/// Discovers the folder containing an installed `amd_ags_x64.dll` along the runtime's search order:
+/// `configured_dir` -> `<runtime_dir>` -> `<runtime_dir>\ags` -> `<runtime_dir>\fidelityfx` ->
+/// `%LOCALAPPDATA%\ReVIve\sdk\ags`.
+pub fn discover_ags_dir(
+    runtime_dir: Option<&Path>,
+    local_appdata: &Path,
+    configured_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(custom) = configured_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if custom.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) && custom.is_file() {
+            return custom.parent().map(Path::to_path_buf);
+        }
+        if custom.join("amd_ags_x64.dll").is_file() {
+            return Some(custom.to_path_buf());
+        }
+    }
+    if let Some(rt) = runtime_dir.filter(|d| d.is_dir()) {
+        for candidate in [rt.to_path_buf(), rt.join(AGS_SUBDIR), rt.join("fidelityfx")] {
+            if candidate.join("amd_ags_x64.dll").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let fb = fallback_ags_dir(local_appdata);
+    fb.join("amd_ags_x64.dll").is_file().then_some(fb)
+}
+
+/// Resolves the destination folder for AMD GPU Services (AGS 6.3.1):
+/// prefers `<runtime_dir>\ags` when writable (or an explicit custom directory override),
+/// falling back to `%LOCALAPPDATA%\ReVIve\sdk\ags`.
+pub fn resolve_ags_target_dir(
+    runtime_dir: Option<&Path>,
+    local_appdata: &Path,
+    configured_dir: Option<&Path>,
+) -> Result<TargetResolution, String> {
+    let valid_runtime = runtime_dir.filter(|d| d.is_dir());
+    let fallback = fallback_ags_dir(local_appdata);
+    if let Some(custom) = configured_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let dir = if custom.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+            custom.parent().unwrap_or(custom)
+        } else {
+            custom
+        };
+        if dir != fallback.as_path() && can_write_dir(dir) {
+            return Ok(TargetResolution {
+                dir: dir.to_path_buf(),
+                used_fallback: false,
+            });
+        }
+    }
+    if let Some(rt) = valid_runtime {
+        let primary = rt.join(AGS_SUBDIR);
+        if can_write_dir(&primary) {
+            return Ok(TargetResolution {
+                dir: primary,
+                used_fallback: false,
+            });
+        }
+    }
+    if can_write_dir(&fallback) {
+        Ok(TargetResolution {
+            dir: fallback,
+            used_fallback: true,
+        })
+    } else {
+        Err(format!(
+            "Cannot write to {} or fallback folder {}.",
+            valid_runtime
+                .map(|r| r.join(AGS_SUBDIR).display().to_string())
+                .unwrap_or_else(|| "the runtime folder".to_owned()),
+            fallback.display()
+        ))
+    }
+}
+
+pub fn inspect_ags_installed(active_dir: Option<&Path>) -> (Vec<&'static str>, Vec<&'static str>) {
+    inspect_dll_list(AGS_REQUIRED_DLLS, active_dir)
+}
+
+pub fn ags_bundle_view(
+    runtime_dir: Option<&Path>,
+    local_appdata: &Path,
+    configured_dir: Option<&Path>,
+    vendor_id: u32,
+    all_cards: bool,
+    global_blocked: Option<&str>,
+) -> Value {
+    let active_dir = discover_ags_dir(runtime_dir, local_appdata, configured_dir);
+    let (present, missing) = inspect_ags_installed(active_dir.as_deref());
+    let installed = missing.is_empty();
+    let partial = !installed && !present.is_empty();
+    let target_res = resolve_ags_target_dir(runtime_dir, local_appdata, configured_dir);
+    let (target_dir, uses_fallback, target_err) = match target_res {
+        Ok(res) => (Some(res.dir.display().to_string()), res.used_fallback, None),
+        Err(err) => (None, false, Some(err)),
+    };
+    let installed_in_fallback = active_dir
+        .as_ref()
+        .is_some_and(|d| *d == fallback_ags_dir(local_appdata));
+    let relevant = vendor_id == 0x1002 || vendor_id == 0 || all_cards;
+    let recommended = vendor_id == 0x1002;
+    let blocked_reason = global_blocked.map(str::to_owned).or_else(|| target_err.clone());
+    json!({
+        "kind": AGS_ID,
+        "name": AGS_NAME,
+        "version": AGS_VERSION,
+        "title": format!("{AGS_NAME} {AGS_VERSION}"),
+        "features": AGS_FEATURES,
+        "install_label": AGS_INSTALL_LABEL,
+        "vendor": AGS_VENDOR,
+        "source": AGS_SOURCE_LABEL,
+        "source_url": AGS_SOURCE_URL,
+        "upscaler": false,
+        "relevant": relevant,
+        "recommended": recommended,
+        "installed": installed,
+        "partial": partial,
+        "can_install": blocked_reason.is_none(),
+        "blocked_reason": blocked_reason,
+        "active_dir": active_dir.as_ref().map(|p| p.display().to_string()),
+        "target_dir": target_dir,
+        "uses_fallback": if installed { installed_in_fallback } else { uses_fallback },
+        "required_dlls": AGS_REQUIRED_DLLS,
+        "present_dlls": present,
+        "missing_dlls": missing,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Background downloader, archive extractor, and verifier.
 
@@ -700,6 +873,7 @@ pub fn inspect_installed(kind: SdkKind, active_dir: Option<&Path>) -> (Vec<&'sta
 pub struct SdkJobSnapshot {
     pub active: bool,
     pub kind: Option<SdkKind>,
+    pub kind_id: Option<&'static str>,
     pub phase: &'static str,
     pub bytes_done: u64,
     pub bytes_total: u64,
@@ -715,6 +889,7 @@ impl Default for SdkJobSnapshot {
         Self {
             active: false,
             kind: None,
+            kind_id: None,
             phase: "idle",
             bytes_done: 0,
             bytes_total: 0,
@@ -731,7 +906,7 @@ impl SdkJobSnapshot {
     pub fn to_json(&self) -> Value {
         json!({
             "active": self.active,
-            "kind": self.kind.map(SdkKind::id),
+            "kind": self.kind_id.or_else(|| self.kind.map(SdkKind::id)),
             "phase": self.phase,
             "bytes_done": self.bytes_done,
             "bytes_total": self.bytes_total,
@@ -760,10 +935,18 @@ pub enum SdkOutcome {
     },
 }
 
+#[derive(Clone, Debug)]
+pub enum AgsOutcome {
+    Installed { target_dir: PathBuf, used_fallback: bool },
+    Cancelled,
+    Failed { error: String },
+}
+
 #[derive(Default)]
 struct SharedState {
     job: SdkJobSnapshot,
     completed: Option<SdkOutcome>,
+    ags_completed: Option<AgsOutcome>,
     active_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -780,35 +963,28 @@ impl Drop for SdkInstaller {
 
 impl SdkInstaller {
     pub fn is_active(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .job
-            .active
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).job.active
     }
 
     pub fn snapshot(&self) -> SdkJobSnapshot {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .job
-            .clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).job.clone()
     }
 
     pub fn poll_completed(&self) -> Option<SdkOutcome> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).completed.take()
+    }
+
+    pub fn poll_ags_completed(&self) -> Option<AgsOutcome> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .completed
+            .ags_completed
             .take()
     }
 
     #[cfg(test)]
     pub(crate) fn inject_completed_for_test(&self, outcome: SdkOutcome) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .completed = Some(outcome);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).completed = Some(outcome);
     }
 
     pub fn cancel(&self) {
@@ -828,7 +1004,7 @@ impl SdkInstaller {
             if guard.job.active {
                 return Err("Another SDK download is already in progress.".into());
             }
-            check_unlocked_targets(&target.dir, kind)?;
+            check_unlocked_dlls(&target.dir, kind.required_dlls())?;
             let files_total = match kind.bundle().source {
                 BundleSource::DirectFiles(files) => files.len(),
                 BundleSource::ZipArchive { files, .. } => files.len(),
@@ -844,6 +1020,7 @@ impl SdkInstaller {
             guard.job = SdkJobSnapshot {
                 active: true,
                 kind: Some(kind),
+                kind_id: Some(kind.id()),
                 phase: "downloading",
                 bytes_done: 0,
                 bytes_total,
@@ -858,7 +1035,7 @@ impl SdkInstaller {
         let inner = self.inner.clone();
         let thread_wake = wake.clone();
         std::thread::spawn(move || {
-            let res = run_install_job(kind, &target, &inner, &cancel, &thread_wake);
+            let res = run_source_job(kind.id(), kind.bundle().source, &target, &inner, &cancel, &thread_wake);
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.active_cancel = None;
             match res {
@@ -898,6 +1075,79 @@ impl SdkInstaller {
         wake();
         Ok(())
     }
+
+    /// Starts a one-click SHA-256-verified installation of official AMD GPU Services (AGS 6.3.1).
+    pub fn start_ags(&self, target: TargetResolution, wake: Wake) -> Result<(), String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.job.active {
+                return Err("Another SDK download is already in progress.".into());
+            }
+            check_unlocked_dlls(&target.dir, AGS_REQUIRED_DLLS)?;
+            let files_total = match AGS_BUNDLE_SOURCE {
+                BundleSource::DirectFiles(files) => files.len(),
+                BundleSource::ZipArchive { files, .. } => files.len(),
+            };
+            guard.ags_completed = None;
+            guard.active_cancel = Some(cancel.clone());
+            guard.job = SdkJobSnapshot {
+                active: true,
+                kind: None,
+                kind_id: Some(AGS_ID),
+                phase: "downloading",
+                bytes_done: 0,
+                bytes_total: 0,
+                pct: Some(0.0),
+                files_done: 0,
+                files_total,
+                step_label: format!("Connecting to {AGS_SOURCE_LABEL}…"),
+                error: None,
+            };
+        }
+
+        let inner = self.inner.clone();
+        let thread_wake = wake.clone();
+        std::thread::spawn(move || {
+            let res = run_source_job(AGS_ID, AGS_BUNDLE_SOURCE, &target, &inner, &cancel, &thread_wake);
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_cancel = None;
+            match res {
+                Ok(()) => {
+                    guard.job.active = false;
+                    guard.job.phase = "done";
+                    guard.job.pct = Some(100.0);
+                    guard.job.step_label = format!("Installed {AGS_TOAST_NAME}");
+                    guard.job.error = None;
+                    guard.ags_completed = Some(AgsOutcome::Installed {
+                        target_dir: target.dir,
+                        used_fallback: target.used_fallback,
+                    });
+                }
+                Err(JobError::Cancelled) => {
+                    guard.job.active = false;
+                    guard.job.phase = "cancelled";
+                    guard.job.pct = None;
+                    guard.job.step_label = "Download cancelled.".into();
+                    guard.job.error = None;
+                    guard.ags_completed = Some(AgsOutcome::Cancelled);
+                }
+                Err(JobError::Failed(err)) => {
+                    guard.job.active = false;
+                    guard.job.phase = "failed";
+                    guard.job.pct = None;
+                    guard.job.step_label = "Installation failed.".into();
+                    guard.job.error = Some(err.clone());
+                    guard.ags_completed = Some(AgsOutcome::Failed { error: err });
+                }
+            }
+            drop(guard);
+            thread_wake();
+        });
+
+        wake();
+        Ok(())
+    }
 }
 
 enum JobError {
@@ -915,8 +1165,8 @@ impl From<String> for JobError {
 struct StagingDir(PathBuf);
 
 impl StagingDir {
-    fn create(kind: SdkKind) -> Result<Self, JobError> {
-        let dir = std::env::temp_dir().join(unique_suffix(&format!("ReVIve-sdk-{}", kind.id()), ""));
+    fn create(bundle_id: &str) -> Result<Self, JobError> {
+        let dir = std::env::temp_dir().join(unique_suffix(&format!("ReVIve-sdk-{bundle_id}"), ""));
         std::fs::create_dir_all(&dir)
             .map_err(|e| JobError::Failed(format!("Could not create temp staging folder {}: {e}", dir.display())))?;
         Ok(Self(dir))
@@ -930,11 +1180,11 @@ impl Drop for StagingDir {
 }
 
 /// Ensures no existing target DLL is locked open by another process before starting a download.
-fn check_unlocked_targets(target_dir: &Path, kind: SdkKind) -> Result<(), String> {
+fn check_unlocked_dlls(target_dir: &Path, dlls: &[&str]) -> Result<(), String> {
     if !target_dir.is_dir() {
         return Ok(());
     }
-    for &dll in kind.required_dlls() {
+    for &dll in dlls {
         let p = target_dir.join(dll);
         if !p.is_file() {
             continue;
@@ -964,22 +1214,23 @@ fn update_job(inner: &Arc<Mutex<SharedState>>, f: impl FnOnce(&mut SdkJobSnapsho
     f(&mut guard.job);
 }
 
-fn run_install_job(
-    kind: SdkKind,
+fn run_source_job(
+    bundle_id: &str,
+    source: BundleSource,
     target: &TargetResolution,
     inner: &Arc<Mutex<SharedState>>,
     cancel: &AtomicBool,
     wake: &Wake,
 ) -> Result<(), JobError> {
     check_cancel(cancel)?;
-    let staging = StagingDir::create(kind)?;
+    let staging = StagingDir::create(bundle_id)?;
     let verified_dir = staging.0.join("verified");
     std::fs::create_dir_all(&verified_dir)
         .map_err(|e| JobError::Failed(format!("Could not create staging folder: {e}")))?;
 
     let mut staged_files: Vec<(&'static str, PathBuf)> = Vec::new();
 
-    match kind.bundle().source {
+    match source {
         BundleSource::DirectFiles(files) => {
             let total_files = files.len();
             let preknown_total: Option<u64> = files
@@ -1000,43 +1251,38 @@ fn run_install_job(
                 wake();
 
                 let mut last_wake = Instant::now();
-                let downloaded_len = download_https_to_file(
-                    spec.url,
-                    &dest,
-                    cancel,
-                    |file_done, server_total| {
-                        let done = completed_bytes + file_done;
-                        let (bytes_total, pct) = if let Some(sum) = preknown_total {
-                            let p = if sum > 0 {
-                                (done as f64 / sum as f64 * 100.0).clamp(0.0, 100.0)
-                            } else {
-                                0.0
-                            };
-                            (sum, Some(p))
-                        } else if let Some(ft) = server_total.filter(|&n| n > 0) {
-                            let file_frac = (file_done as f64 / ft as f64).clamp(0.0, 1.0);
-                            let overall = ((idx as f64 + file_frac) / total_files as f64 * 100.0).clamp(0.0, 100.0);
-                            let total = if idx + 1 == total_files {
-                                completed_bytes + ft
-                            } else {
-                                0
-                            };
-                            (total, Some(overall))
+                let downloaded_len = download_https_to_file(spec.url, &dest, cancel, |file_done, server_total| {
+                    let done = completed_bytes + file_done;
+                    let (bytes_total, pct) = if let Some(sum) = preknown_total {
+                        let p = if sum > 0 {
+                            (done as f64 / sum as f64 * 100.0).clamp(0.0, 100.0)
                         } else {
-                            let overall = (idx as f64 / total_files as f64 * 100.0).clamp(0.0, 100.0);
-                            (0, Some(overall))
+                            0.0
                         };
-                        update_job(inner, |j| {
-                            j.bytes_done = done;
-                            j.bytes_total = bytes_total;
-                            j.pct = pct;
-                        });
-                        if last_wake.elapsed() >= Duration::from_millis(110) {
-                            last_wake = Instant::now();
-                            wake();
-                        }
-                    },
-                )?;
+                        (sum, Some(p))
+                    } else if let Some(ft) = server_total.filter(|&n| n > 0) {
+                        let file_frac = (file_done as f64 / ft as f64).clamp(0.0, 1.0);
+                        let overall = ((idx as f64 + file_frac) / total_files as f64 * 100.0).clamp(0.0, 100.0);
+                        let total = if idx + 1 == total_files {
+                            completed_bytes + ft
+                        } else {
+                            0
+                        };
+                        (total, Some(overall))
+                    } else {
+                        let overall = (idx as f64 / total_files as f64 * 100.0).clamp(0.0, 100.0);
+                        (0, Some(overall))
+                    };
+                    update_job(inner, |j| {
+                        j.bytes_done = done;
+                        j.bytes_total = bytes_total;
+                        j.pct = pct;
+                    });
+                    if last_wake.elapsed() >= Duration::from_millis(110) {
+                        last_wake = Instant::now();
+                        wake();
+                    }
+                })?;
 
                 check_cancel(cancel)?;
                 update_job(inner, |j| {
@@ -1106,9 +1352,8 @@ fn run_install_job(
 
                 let found = find_verified_in_tree(&extract_dir, spec.archive_name, spec.size, spec.sha256)?;
                 let staged = verified_dir.join(spec.target_name);
-                std::fs::copy(&found, &staged).map_err(|e| {
-                    JobError::Failed(format!("Could not stage verified {}: {e}", spec.target_name))
-                })?;
+                std::fs::copy(&found, &staged)
+                    .map_err(|e| JobError::Failed(format!("Could not stage verified {}: {e}", spec.target_name)))?;
                 verify_staged_file(&staged, spec.target_name, spec.size, spec.sha256)?;
                 update_job(inner, |j| {
                     j.files_done = idx + 1;
@@ -1166,8 +1411,8 @@ pub fn find_verified_in_tree(
     let mut stack = vec![root.to_path_buf()];
     let mut candidates = Vec::new();
     while let Some(dir) = stack.pop() {
-        let rd = std::fs::read_dir(&dir)
-            .map_err(|e| format!("Could not read extracted folder {}: {e}", dir.display()))?;
+        let rd =
+            std::fs::read_dir(&dir).map_err(|e| format!("Could not read extracted folder {}: {e}", dir.display()))?;
         for entry in rd {
             let entry = entry.map_err(|e| format!("Could not inspect extracted entry: {e}"))?;
             let ft = entry
@@ -1196,8 +1441,8 @@ pub fn find_verified_in_tree(
 
     let mut last_mismatch = String::new();
     for candidate in candidates {
-        let (hash, len) = sha256_file(&candidate)
-            .map_err(|e| format!("Could not hash extracted {}: {e}", candidate.display()))?;
+        let (hash, len) =
+            sha256_file(&candidate).map_err(|e| format!("Could not hash extracted {}: {e}", candidate.display()))?;
         if let Some(exp_len) = expected_size
             && len != exp_len
         {
@@ -1272,9 +1517,7 @@ fn extract_zip_archive(zip_path: &Path, dest_dir: &Path, cancel: &AtomicBool) ->
 }
 
 fn configure_headless(cmd: &mut Command) {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1414,9 +1657,9 @@ mod http {
 
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows::core::PCWSTR;
 
@@ -1521,9 +1764,7 @@ mod http {
                 return Err(HttpError::Cancelled);
             }
 
-            let headers: Vec<u16> = "Accept: application/octet-stream, */*\r\n"
-                .encode_utf16()
-                .collect();
+            let headers: Vec<u16> = "Accept: application/octet-stream, */*\r\n".encode_utf16().collect();
             WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)
                 .map_err(|e| HttpError::Failed(format!("{host} did not answer: {e}")))?;
             if cancel.load(Ordering::Acquire) {
@@ -1545,9 +1786,7 @@ mod http {
             .map_err(|e| HttpError::Failed(format!("Could not read HTTP status from {host}: {e}")))?;
 
             if status != 200 {
-                return Err(HttpError::Failed(format!(
-                    "{host} returned HTTP {status} for {path}"
-                )));
+                return Err(HttpError::Failed(format!("{host} returned HTTP {status} for {path}")));
             }
 
             let total = query_content_length_u64(request.0);
@@ -1557,13 +1796,8 @@ mod http {
                     return Err(HttpError::Cancelled);
                 }
                 let mut read = 0u32;
-                WinHttpReadData(
-                    request.0,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut read,
-                )
-                .map_err(|e| HttpError::Failed(format!("Download from {host} interrupted: {e}")))?;
+                WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
+                    .map_err(|e| HttpError::Failed(format!("Download from {host} interrupted: {e}")))?;
                 if cancel.load(Ordering::Acquire) {
                     return Err(HttpError::Cancelled);
                 }
@@ -1727,19 +1961,77 @@ mod tests {
         assert_eq!(SdkKind::parse("sdl"), Some(SdkKind::Sdl3));
         assert_eq!(SdkKind::parse(""), None);
         assert_eq!(SdkKind::parse("unknown"), None);
+        assert!(is_ags_id("ags") && is_ags_id("AMD-AGS") && is_ags_id(" amd_ags "));
+        assert!(!is_ags_id("fidelityfx") && !is_ags_id(""));
+    }
+
+    #[test]
+    fn ags_bundle_manifest_and_target_resolution_are_verified() {
+        assert!(AGS_SOURCE_URL.starts_with("https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/"));
+        let BundleSource::ZipArchive { url, label, files } = AGS_BUNDLE_SOURCE else {
+            panic!("expected ZipArchive for AGS 6.3.1");
+        };
+        assert_eq!(
+            url,
+            "https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/archive/refs/tags/v6.3.1.zip"
+        );
+        assert_eq!(label, "AGS_SDK-6.3.1.zip");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].target_name, "amd_ags_x64.dll");
+        assert_eq!(files[0].size, Some(179_472));
+        assert_eq!(
+            files[0].sha256,
+            "482b241ea855fdd59aaa7687c385ce4165b5340857e6a0e6d15ba27ecb65ee70"
+        );
+        assert_eq!(files[1].target_name, "LICENSE-AMD-AGS.txt");
+        assert_eq!(files[1].size, Some(1_094));
+        assert_eq!(
+            files[1].sha256,
+            "23a6e8fc35de67d8c703134a6539736317438a5d9f90ab9ca9d04236ebf6ac81"
+        );
+
+        let root = TempDir::new("ags-resolve");
+        let rt = root.0.join("runtime-pkg");
+        let appdata = root.0.join("LocalAppData");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&appdata).unwrap();
+
+        let primary = resolve_ags_target_dir(Some(&rt), &appdata, None).unwrap();
+        assert_eq!(
+            primary,
+            TargetResolution {
+                dir: rt.join("ags"),
+                used_fallback: false
+            }
+        );
+        let fb = resolve_ags_target_dir(None, &appdata, None).unwrap();
+        assert_eq!(
+            fb,
+            TargetResolution {
+                dir: appdata.join("ReVIve").join("sdk").join("ags"),
+                used_fallback: true
+            }
+        );
+
+        let view_uninstalled = ags_bundle_view(Some(&rt), &appdata, None, 0x1002, false, None);
+        assert_eq!(view_uninstalled["kind"], "ags");
+        assert_eq!(view_uninstalled["vendor"], "amd");
+        assert_eq!(view_uninstalled["installed"], false);
+        assert_eq!(view_uninstalled["recommended"], true);
+        assert_eq!(view_uninstalled["can_install"], true);
+
+        std::fs::create_dir_all(rt.join("ags")).unwrap();
+        std::fs::write(rt.join("ags").join("amd_ags_x64.dll"), b"dll").unwrap();
+        let view_installed = ags_bundle_view(Some(&rt), &appdata, None, 0x1002, false, None);
+        assert_eq!(view_installed["installed"], true);
+        assert_eq!(view_installed["uses_fallback"], false);
     }
 
     #[test]
     fn bundle_manifests_have_64_lowercase_hex_hashes_and_first_party_https_urls() {
-        let valid_sha256 = |h: &str| {
-            h.len() == 64 && h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-        };
-        let valid_target_name = |name: &str| {
-            !name.is_empty()
-                && !name.contains('/')
-                && !name.contains('\\')
-                && !name.contains("..")
-        };
+        let valid_sha256 = |h: &str| h.len() == 64 && h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        let valid_target_name =
+            |name: &str| !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..");
 
         for kind in SdkKind::ALL {
             let bundle = kind.bundle();
@@ -1797,20 +2089,50 @@ mod tests {
 
         // Writable runtime_dir: all 5 resolve inside runtime_dir without creating subfolders prematurely.
         let dlss = resolve_target_dir(SdkKind::Dlss, Some(&rt), &appdata, None).unwrap();
-        assert_eq!(dlss, TargetResolution { dir: rt.join("dlss"), used_fallback: false });
+        assert_eq!(
+            dlss,
+            TargetResolution {
+                dir: rt.join("dlss"),
+                used_fallback: false
+            }
+        );
         assert!(!rt.join("dlss").exists(), "probing must not create empty dlss folder");
 
         let xess = resolve_target_dir(SdkKind::Xess, Some(&rt), &appdata, None).unwrap();
-        assert_eq!(xess, TargetResolution { dir: rt.join("xess"), used_fallback: false });
+        assert_eq!(
+            xess,
+            TargetResolution {
+                dir: rt.join("xess"),
+                used_fallback: false
+            }
+        );
 
         let ffx = resolve_target_dir(SdkKind::FidelityFx, Some(&rt), &appdata, None).unwrap();
-        assert_eq!(ffx, TargetResolution { dir: rt.join("fidelityfx"), used_fallback: false });
+        assert_eq!(
+            ffx,
+            TargetResolution {
+                dir: rt.join("fidelityfx"),
+                used_fallback: false
+            }
+        );
 
         let agility = resolve_target_dir(SdkKind::Agility, Some(&rt), &appdata, None).unwrap();
-        assert_eq!(agility, TargetResolution { dir: rt.join("D3D12"), used_fallback: false });
+        assert_eq!(
+            agility,
+            TargetResolution {
+                dir: rt.join("D3D12"),
+                used_fallback: false
+            }
+        );
 
         let sdl = resolve_target_dir(SdkKind::Sdl3, Some(&rt), &appdata, None).unwrap();
-        assert_eq!(sdl, TargetResolution { dir: rt.clone(), used_fallback: false });
+        assert_eq!(
+            sdl,
+            TargetResolution {
+                dir: rt.clone(),
+                used_fallback: false
+            }
+        );
 
         // Missing runtime_dir: upscaler SDKs fall back to %LOCALAPPDATA%\ReVIve\sdk\<sub_dir>;
         // Agility and SDL3 require runtime_dir.
@@ -1870,13 +2192,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         extract_zip_archive(&zip_path, &extract_dir, &cancel).ok().unwrap();
 
-        let matched = find_verified_in_tree(
-            &extract_dir,
-            "D3D12Core.dll",
-            Some(x64_bytes.len() as u64),
-            &x64_sha,
-        )
-        .unwrap();
+        let matched =
+            find_verified_in_tree(&extract_dir, "D3D12Core.dll", Some(x64_bytes.len() as u64), &x64_sha).unwrap();
         assert_eq!(std::fs::read(&matched).unwrap(), x64_bytes);
 
         // Wrong expected hash is rejected even when filename exists.

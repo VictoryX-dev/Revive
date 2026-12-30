@@ -1,29 +1,27 @@
-// Shared HLSL 6.6 implementation for PS_PropFoliageDeferredTo_GBuffer:
+// Shared SM 6.6 promoted implementation for prop foliage deferred G-buffer:
 // Adapted from skuza-oss/vodka (GPL-3.0-or-later).
-//   - 6539386abadf88c7.pixel.hlsl (FOLIAGE_JITTER_TABLE_B_OFF = 224u, FOLIAGE_CAM_CBV_TABLE_B_OFF = 384u)
-//   - 64ea0f3428db6a24.pixel.hlsl (FOLIAGE_JITTER_TABLE_B_OFF = 192u, FOLIAGE_CAM_CBV_TABLE_B_OFF = 320u)
+//   - 64ea0f3428db6a24.pixel.hlsl (table 1: camera CBV entry 10, jitter raw SRV entry 6)
+//   - 6539386abadf88c7.pixel.hlsl (table 1: camera CBV entry 12, jitter raw SRV entry 7)
 //
-// Interface (matches translation 1:1):
+// Promoted SM 6.6 interface (eliminates t252/t253 descriptor-table and shift buffer indirections):
 // - b0, space0: UserData (16 dwords):
-//     ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B), ud[2].z = slot 2 table (C),
-//     ud[3].z = slot 4 Constants dword 1 (matByteOff).
-// - t252, space1: descriptor table slot lists
-// - t253, space1: per-slot raw buffer view byte shifts
+//     ud[0].x = host zero, ud[3 + zero].z = matByteOff,
+//     ud[3 + zero].w = packed 2-bit raw SRV byte biases (shift 15).
+// - b128, space1: material constant buffer (table 2, entry 0)
+// - b129, space1: camera constant buffer (table 1, entry 10 / 12)
+// - t128, space1: voxel global configuration buffer (table 0, entry 9, 44 B)
+// - t129, space1: frame / fade / temporal buffer (table 0, entry 55, 1572 B)
+// - t130, space1: dither fade configuration buffer (table 0, entry 50, 624 B)
+// - t131, space1: per-object dither invert buffer (table 1, entry 1, 36 B)
+// - t132, space1: prop instance index buffer (table 1, entry 3, 24 B)
+// - t0, space2:   material texture table & voxel bitfield pool (table 0, entry 86, raw)
+// - t1, space2:   voxel volume descriptor table (table 0, entry 71, raw)
+// - t2, space2:   per-object voxel volume list (table 0, entry 25, raw)
+// - t3, space2:   object metadata table (table 0, entry 89, raw)
+// - t4, space2:   camera jitter delta buffer (table 1, entry 6 / 7, raw)
 // - No static samplers (uses SamplerDescriptorHeap[82, 75, 67]).
-// - ISG1 matches paired Mesh Shaders (89a62261 / adc5c689) registers 0..9 identically.
+// - ISG1 matches paired mesh shaders (89a62261 / adc5c689) registers 0..9 identically.
 // - OSG1: SV_Target0 (xyzw), SV_Target1 (xyzw), SV_Target2 (xy).
-//
-// Optimizations vs translated DXIL (1,762 IR insts, live_quad_kills=2, 31 quadReadLaneAt):
-// - Native HLSL `discard` eliminates software live_quad_kills tracking and lets hardware kill
-//   all-dead foliage quads immediately at Kill #1 before voxel occlusion & normal/spec samples.
-// - `if (!IsHelperLane())` skips the voxel volume loop and 27-tap bitfield reads for helper/killed
-//   lanes while keeping helper lanes alive for valid normal/spec Sample() and ddx/ddy derivatives.
-// - Native `ddx_coarse`/`ddy_coarse` eliminates all 31 manual `quadReadLaneAt` swizzles.
-// - Skips grazing-angle derivative/cross/normalize/pow completely when `grazingExp == 0`.
-// - Hoists voxel volume descriptor handle + `maxDist` out of the volume loop and vectorizes the
-//   84-byte volume struct from 20 scalar loads into 4x Load4 + Load3 + Load.
-// - Skips ~48% of the 27 voxel taps (`d2 >= 2.25f` when `falloffExp > 0`, where weight == 0 exactly).
-// - Eliminates all 67 v_mul_legacy_f32 5-inst sequences and 3 bogus WaveReadLaneFirst calls.
 
 #include "view_heap_layout.hlsli"
 
@@ -32,35 +30,34 @@ cbuffer UserData : register(b0, space0)
     uint4 ud[4];
 };
 
-ByteAddressBuffer t_tables : register(t252, space1);
-ByteAddressBuffer t_shifts : register(t253, space1);
-
-static const uint SHIFT_MAX_SLOT   = 2097151u;
-static const uint RAW_MAX_OFFSET   = 2147483584u;
-
-uint table_word(uint table_base, uint byte_off)
+cbuffer cbMatConstants : register(b128, space1)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
-}
+    uint4 cbC[11];
+};
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
+cbuffer cbCamConstants : register(b129, space1)
 {
-    uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
-}
+    uint4 camCb[13];
+};
 
-ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
+ByteAddressBuffer voxCfgBuf    : register(t128, space1);
+ByteAddressBuffer frmBuf       : register(t129, space1);
+ByteAddressBuffer ditherCfgBuf : register(t130, space1);
+ByteAddressBuffer ditherInvBuf : register(t131, space1);
+ByteAddressBuffer propBuf      : register(t132, space1);
+
+ByteAddressBuffer matBuf     : register(t0, space2);
+ByteAddressBuffer voxDescBuf : register(t1, space2);
+ByteAddressBuffer objVoxBuf  : register(t2, space2);
+ByteAddressBuffer objTblBuf  : register(t3, space2);
+ByteAddressBuffer jitterBuf  : register(t4, space2);
+
+static const uint RAW_MAX_OFFSET = 2147483584u;
+
+// Two bits per 4-byte bias: root t128.. grow up from bit 0, table t0.. grow down from bit 30.
+uint raw_bias(uint shifts, uint field)
 {
-    uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
+    return ((shifts >> (field * 2u)) & 3u) << 2u;
 }
 
 uint raw_off(uint base_off, uint off)
@@ -111,17 +108,16 @@ struct PSOutput
 
 PSOutput main(PSInput inp)
 {
-    const uint tabA       = ud[2].x;
-    const uint tabB       = ud[2].y;
-    const uint tabC       = ud[2].z;
-    const uint matByteOff = ud[3].z;
+    // Index root constants through the host zero dword for multi-vendor mesh+pixel compatibility.
+    const uint4 ud3       = ud[3u + ud[0].x];
+    const uint matByteOff = ud3.z;
+    const uint shifts     = ud3.w;
 
     const float2 uv = inp.tc0.xy;
     const float faceSign = (inp.isFrontFace != 0u) ? 1.0f : -1.0f;
 
-    // Bindless texture indices from buffer at table A + 0xac0 (2752), also used as voxel bitfield buffer.
-    uint matBase;
-    ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
+    // Bindless texture indices from matBuf (t0, space2), also used as voxel bitfield buffer.
+    const uint matBase = raw_bias(shifts, 15u);
     uint3 texIndices = matBuf.Load3(raw_off(matBase, matByteOff));
     const uint albedoSlot = title_slot(texIndices.x);
     const uint specSlot   = title_slot(texIndices.y);
@@ -132,14 +128,13 @@ PSOutput main(PSInput inp)
     SamplerState sampAlbedo = SamplerDescriptorHeap[82];
     float4 albedo = albedoTex.Sample(sampAlbedo, uv);
 
-    // Open material CBV (table C + 0x000) and check Kill #1 (grazing-angle / alpha cutoff).
-    uint cbCBase;
-    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    uint4 cb152 = cbC.Load4(min(cbCBase + 152u, RAW_MAX_OFFSET)); // 0x98..0xa4: (fadeEnable, baseCutoff, grazingExp, maxCutoff)
-    const uint  fadeEnable = cb152.x;
-    const float baseCutoff = asfloat(cb152.y);
-    const float grazingExp = asfloat(cb152.z);
-    const float maxCutoff  = asfloat(cb152.w);
+    // Material CBV (b128, space1) 0x98..0xa4: (fadeEnable, baseCutoff, grazingExp, maxCutoff).
+    const uint2 cb9_zw    = cbC[9].zw;
+    const uint2 cb10_xy   = cbC[10].xy;
+    const uint  fadeEnable = cb9_zw.x;
+    const float baseCutoff = asfloat(cb9_zw.y);
+    const float grazingExp = asfloat(cb10_xy.x);
+    const float maxCutoff  = asfloat(cb10_xy.y);
 
     [branch]
     if (grazingExp != 0.0f)
@@ -171,42 +166,35 @@ PSOutput main(PSInput inp)
     [branch]
     if (!IsHelperLane())
     {
-        uint voxCfgBase;
-        ByteAddressBuffer voxCfgBuf = open_raw(tabA, 288u, voxCfgBase);
-        uint voxGlobalFlags = voxCfgBuf.Load(raw_off(voxCfgBase, 40u));
+        const uint voxCfgBase = raw_bias(shifts, 0u);
+        uint voxGlobalFlags = voxCfgBuf.Load(voxCfgBase + 40u);
         const bool voxEnabled = ((voxGlobalFlags & 1u) == 1u);
 
         [branch]
         if (voxEnabled || (fadeEnable != 0u))
         {
-            uint propBase;
-            ByteAddressBuffer propBuf = open_raw(tabB, 96u, propBase);
-            uint propIdx = propBuf.Load(raw_off(propBase, 20u));
+            const uint propBase = raw_bias(shifts, 4u);
+            uint propIdx = propBuf.Load(propBase + 20u);
 
-            uint objTblBase;
-            ByteAddressBuffer objTblBuf = open_raw(tabA, 2848u, objTblBase);
+            const uint objTblBase = raw_bias(shifts, 12u);
             uint objPacked = objTblBuf.Load(raw_off(objTblBase, propIdx * 48u + 36u));
             const uint objOff = (objPacked & 0xffffu) * 76u;
 
-            uint objVoxBase;
-            ByteAddressBuffer objVoxBuf = open_raw(tabA, 800u, objVoxBase);
+            const uint objVoxBase = raw_bias(shifts, 13u);
             objFlags = objVoxBuf.Load(raw_off(objVoxBase, objOff + 72u));
 
             [branch]
             if (voxEnabled && (objFlags & 16u) == 0u)
             {
-                uint camBase;
-                ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
-                float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
+                float3 camOrigin = asfloat(camCb[12].xyz);
                 float3 relPos = inp.tc4 - camOrigin;
 
                 uint volCount = min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u);
                 [branch]
                 if (volCount > 0u)
                 {
-                    uint voxDescBase;
-                    ByteAddressBuffer voxDescBuf = open_raw(tabA, 2272u, voxDescBase);
-                    float maxDist = max(asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 32u))), 0.0f);
+                    const uint voxDescBase = raw_bias(shifts, 14u);
+                    float maxDist = max(asfloat(voxCfgBuf.Load(voxCfgBase + 32u)), 0.0f);
 
                     bool foundVol = false;
                     uint foundBfOff = 0xffffffffu;
@@ -262,7 +250,7 @@ PSOutput main(PSInput inp)
                     [branch]
                     if (foundVol && foundSdf <= 0.0f)
                     {
-                        float falloffExp = asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 12u)));
+                        float falloffExp = asfloat(voxCfgBuf.Load(voxCfgBase + 12u));
                         int3 baseCell = int3(floor(foundGridPos));
                         float3 fracOff = 0.5f - foundGridPos;
                         const float NEG_TWO_THIRDS = asfloat(0xbf2aaaabu);
@@ -427,9 +415,9 @@ PSOutput main(PSInput inp)
     float2 normRG = normTex.Sample(sampNorm, uv).xy;
     float4 specSample = specTex.Sample(sampSpec, uv);
 
-    // Material constants from cbC.
-    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
-    float3 c84 = asfloat(cbC.Load3(min(cbCBase + 132u, RAW_MAX_OFFSET))); // 0x84: normalScale, grazingRoughScale, alphaScale
+    // Material constants from root CBV b128.
+    float2 c20 = asfloat(cbC[2].xy);  // 0x20: tintStrength, lumaScale
+    float3 c84 = asfloat(cbC[8].yzw); // 0x84: normalScale, grazingRoughScale, alphaScale
 
     // Tangent-space normal -> world-space normal.
     float2 nTS_xy = mad(normRG, 2.0f, -1.0f);
@@ -447,9 +435,8 @@ PSOutput main(PSInput inp)
     float3 dNdy = ddy_coarse(N_ws);
     float normVar = dot(dNdy, dNdy) + dot(dNdx, dNdx);
 
-    uint frmBase;
-    ByteAddressBuffer frmBuf = open_raw(tabA, 1760u, frmBase); // 0x6e0
-    float roughMipBias = asfloat(frmBuf.Load(raw_off(frmBase, 1568u))); // 0x620
+    const uint frmBase = raw_bias(shifts, 1u);
+    float roughMipBias = asfloat(frmBuf.Load(frmBase + 1568u)); // 0x620
 
     const float INV_TWO_PI = asfloat(0x3e22f983u);
     float specAA = sqrt(min(asfloat(0x3e3851ecu), (INV_TWO_PI * normVar) * (roughMipBias + 1.0f)));
@@ -469,9 +456,8 @@ PSOutput main(PSInput inp)
     float3 tintedAlbedo = mad(mad(tintLuma, inp.color1.rgb, -albedo.rgb), tintMask, albedo.rgb);
 
     // Motion vectors & distance fade.
-    uint jitterBase;
-    ByteAddressBuffer jitterBuf = open_raw(tabB, FOLIAGE_JITTER_TABLE_B_OFF, jitterBase);
-    float2 jitterDelta = asfloat(jitterBuf.Load2(raw_off(jitterBase, 68u))); // 0x44, 0x48
+    const uint jitterBase = raw_bias(shifts, 11u);
+    float2 jitterDelta = asfloat(jitterBuf.Load2(jitterBase + 68u)); // 0x44, 0x48
 
     float invPrevW = rcp(inp.tc6.w);
     float2 mv = mad(jitterDelta, 0.5f, mad(inp.tc6.xy, invPrevW, -inp.svPos.xy));
@@ -479,7 +465,7 @@ PSOutput main(PSInput inp)
     int uvInt = int(10.0f * uv.y);
     float opacity = voxOcc * inp.color3;
 
-    uint4 frm1512 = frmBuf.Load4(raw_off(frmBase, 1512u)); // 0x5e8..0x5f4: fadeRange.xy, frameIdx
+    uint3 frm1512 = frmBuf.Load3(frmBase + 1512u); // 0x5e8..0x5f0: fadeRange.xy, frameIdx
     [branch]
     if ((objFlags & 2u) == 0u && fadeEnable != 0u)
     {
@@ -498,15 +484,13 @@ PSOutput main(PSInput inp)
     float ign = rdn_frac(mad(asfloat(0x3d897143u), ignPos.x, asfloat(0x3bbf4590u) * ignPos.y));
     ign = rdn_frac(asfloat(0x4253ee82u) * ign);
 
-    uint ditherCfgBase;
-    ByteAddressBuffer ditherCfgBuf = open_raw(tabA, 1600u, ditherCfgBase); // 0x640
-    uint4 ditherCfg   = ditherCfgBuf.Load4(raw_off(ditherCfgBase, 608u)); // 0x260..0x26c
+    const uint ditherCfgBase = raw_bias(shifts, 2u);
+    uint4 ditherCfg   = ditherCfgBuf.Load4(ditherCfgBase + 608u); // 0x260..0x26c
     float ditherFadeW = asfloat(ditherCfg.x);
     float alphaMul    = asfloat(ditherCfg.w);
 
-    uint ditherInvBase;
-    ByteAddressBuffer ditherInvBuf = open_raw(tabB, 32u, ditherInvBase); // 0x20
-    uint ditherInv = ditherInvBuf.Load(raw_off(ditherInvBase, 32u));
+    const uint ditherInvBase = raw_bias(shifts, 3u);
+    uint ditherInv = ditherInvBuf.Load(ditherInvBase + 32u);
 
     float invOp = 1.0f - opacity;
     float fadeFactor = (ditherInv != 0u) ? (ditherFadeW * invOp) : mad(-ditherFadeW, invOp, 1.0f);

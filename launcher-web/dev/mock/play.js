@@ -10,6 +10,7 @@ const view = {
   game_line: 'Your game · E:\\Games\\MyGame',
   game: { name: 'Your game', folder: 'E:\\Games\\MyGame', splash: true, logo: true, key: 'mock' },
   warnings: [],
+  shader_pack_nudge: { show: false, dxc_ready: true },
   setup_done: true,
   steps: { found: true, ready: true, detected: true, played: true, next: 2, desc1: 'Found: the launcher knows where your game is.' },
   stats: { played: '20 h 31 min', last: { value: '34 min ago', note: 'clean exit', crash: false, hover: 'Exited normally.' }, first_start: false },
@@ -43,6 +44,13 @@ const view = {
       manifest_entries: 4127,
       drawn_pipelines: 1850,
       detail: '4,127 compiled blobs cached · 1,850 drawn',
+    },
+    shader_pack: {
+      present: true,
+      valid: true,
+      entries: 342,
+      size_text: '18.4 MB',
+      dxc_available: true,
     },
     nv_profile: {
       applicable: false,
@@ -118,7 +126,12 @@ const handlers = {
   },
   pick_game_exe: () => structuredClone(view),
   detect_settings: (_, m) => { m.toast('Set up for this PC: already on the Quality profile.'); return structuredClone(view); },
-  set_launch_option: ({ what, value }) => { view.launch[what] = value; if (what === 'console') view.launch.rec_console = value === 'auto' ? null : 'Auto'; return structuredClone(view); },
+  set_launch_option: ({ what, value }) => {
+    if (what === 'sdk_install' || what === 'sdk_cancel') return structuredClone(view);
+    view.launch[what] = value;
+    if (what === 'console') view.launch.rec_console = value === 'auto' ? null : 'Auto';
+    return structuredClone(view);
+  },
   create_shortcut: (_, m) => { m.toast('Desktop shortcut created: C:\\Users\\u\\Desktop\\ReVIve Game.lnk'); return structuredClone(view); },
   game_output: () => ['> revive-runtime.exe run game.exe --execute', 'info: ready'],
 };

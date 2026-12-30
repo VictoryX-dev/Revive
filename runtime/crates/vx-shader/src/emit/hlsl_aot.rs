@@ -53,28 +53,58 @@ pub fn translate_aot_hlsl(
 pub fn translate_aot_hlsl_container(bytes: &[u8]) -> Result<AotHlslProgram> {
     let c = Container::parse(bytes).map_err(|e| e.to_string())?;
     let n = super::translated_program(&c).map_err(|e| e.to_string())?;
-    lower(&n, || super::translate(bytes))
+    let orig_osg = if n.stage == HwStage::Ms {
+        c.part(FourCC::OSG1).map_or(Ok(0), |p| word(p.data, 0))?
+    } else {
+        0
+    };
+    lower_with_osg(&n, orig_osg, || super::translate(bytes))
 }
 
 fn lower(
     native: &NativeProgram,
     run: impl Fn() -> std::result::Result<HostShader, crate::ShaderError>,
 ) -> Result<AotHlslProgram> {
-    if !matches!(native.stage, HwStage::Cs | HwStage::Ps) {
+    lower_with_osg(native, 0, run)
+}
+
+fn lower_with_osg(
+    native: &NativeProgram,
+    orig_osg: u32,
+    run: impl Fn() -> std::result::Result<HostShader, crate::ShaderError>,
+) -> Result<AotHlslProgram> {
+    if !matches!(
+        native.stage,
+        HwStage::Cs | HwStage::Ps | HwStage::Vs | HwStage::Ms
+    ) {
         return Err(UNSUPPORTED.into());
     }
     if super::shader_opt() & (super::bitcode::opt::FAST_FP | super::FAST_MUL_LEGACY) != 0 {
         return Err("AOT requires strict float lowering".into());
     }
+    let run = || super::lower::without_native_f16(&run);
     let lists = super::with_list_bindings(&run).map_err(|e| e.to_string())?;
+    if native.stage == HwStage::Ms && orig_osg > 0 {
+        let lc = Container::parse(&lists.dxil).map_err(|e| e.to_string())?;
+        let list_osg = lc.part(FourCC::OSG1).map_or(Ok(0), |p| word(p.data, 0))?;
+        if orig_osg > list_osg {
+            return Err("oversized linked mesh outputs require per-pipeline linking".into());
+        }
+    }
+    let mut plain_cap: Option<u32> = None;
     if super::promote_bindings_enabled()
         && let Ok(promoted) = run()
-        && promoted.has_promotions()
-        && let Ok(output) = emit(&promoted, &lists, native)
     {
-        return Ok(output);
+        if native.stage != HwStage::Cs {
+            plain_cap = Some(promoted.root_dwords());
+        }
+        if promoted.has_promotions()
+            && let Ok(output) = emit_with_cap(&promoted, &lists, native, plain_cap)
+        {
+            return Ok(output);
+        }
     }
-    emit(&lists, &lists, native)
+    emit_with_cap(&lists, &lists, native, plain_cap)
 }
 
 // Read only the records written by bitcode::Module::write. The selected
@@ -87,7 +117,7 @@ struct Bits<'a> {
 
 impl Bits<'_> {
     fn take(&mut self, n: usize) -> Result<u64> {
-        if self.at + n > self.bytes.len() * 8 || n > 32 {
+        if self.at + n > self.bytes.len() * 8 || n > 64 {
             return Err("invalid bitcode field".into());
         }
         let mut v = 0;
@@ -557,6 +587,7 @@ fn bindings(
     lists: &HostShader,
     native: &NativeProgram,
     out: &mut AotHlslProgram,
+    plain_cap: Option<u32>,
 ) -> Result<User> {
     use super::{SLOT_SHIFTS, SLOT_TABLES, USER_PROMOTED_SRV_SHIFTS, USER_ZERO};
     if native.used.iter().any(|u| u.root == RootType::ResourceHeap)
@@ -571,7 +602,10 @@ fn bindings(
     {
         return Err("unsupported replacement ABI".into());
     }
-    let ps = h.stage == HwStage::Ps;
+    if !h.promoted_table_uavs.is_empty() && !matches!(h.stage, HwStage::Cs | HwStage::Ps) {
+        return Err("table UAVs are not supported in vertex or mesh stages".into());
+    }
+    let graphics = h.stage != HwStage::Cs;
     let first = native
         .layout
         .iter()
@@ -587,8 +621,8 @@ fn bindings(
     for u in &lists.user_data {
         if u.root != RootType::Other(USER_ZERO) {
             occupied.insert(u.index);
-            if ps && matches!(u.root, RootType::Other(_)) {
-                return Err("host-dependent pixel user-data order".into());
+            if graphics && matches!(u.root, RootType::Other(_)) {
+                return Err("host-dependent graphics user-data order".into());
             }
         }
     }
@@ -598,7 +632,7 @@ fn bindings(
     };
     // USER_ZERO is allocated after the console layout, even on a different
     // card from the one doing the offline translation.
-    if ps && !occupied.is_empty() {
+    if graphics && !occupied.is_empty() {
         occupied.insert(first);
     }
     let raw_table = h.promoted_table_srvs.iter().any(|e| e.3 == 11);
@@ -621,7 +655,7 @@ fn bindings(
         None
     };
     user.size = user.size.next_multiple_of(4);
-    if ps && user.size != 0 {
+    if graphics && user.size != 0 {
         // Only a hole *inside* the smaller root constant range is zero on
         // every vendor. Never read a graphics-only extension of that range.
         user.zero = (0..user.size).find(|i| !occupied.contains(i));
@@ -694,6 +728,16 @@ fn bindings(
     if h.has_promotions() && cost > super::stage_root_cap(h.stage) {
         return Err("promotion budget exceeded".into());
     }
+    if let Some(limit) = plain_cap {
+        let placed_user = lists
+            .user_data_dwords()
+            .max(shift.map_or(0, |dw| dw + 1));
+        let placed_cost =
+            super::root_dwords_of(placed_user, &cbvs, &srvs, &lists.root_uavs, tables);
+        if placed_cost > limit {
+            return Err("unbundled replacement exceeds plain root dwords".into());
+        }
+    }
     if !h.root_srvs.iter().all(|s| srvs.contains(s))
         || !h.root_cbvs.iter().all(|s| cbvs.contains(s))
         || !h.root_uavs.iter().all(|s| lists.root_uavs.contains(s))
@@ -715,10 +759,25 @@ fn word(d: &[u8], i: usize) -> Result<u32> {
     crate::dxbc::u32_at(d, i).map_err(|e| e.to_string())
 }
 
-// Module input/output ids follow PSV element order, while ISG1 and OSG1
-// are sorted by register and component. Put them back into id order.
-fn signature(c: &Container, input: bool) -> Result<Vec<SigElement>> {
-    let sig = part(c, if input { FourCC::ISG1 } else { FourCC::OSG1 })?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigKind {
+    Input,
+    Output,
+    Prim,
+}
+
+// Module input/output/prim ids follow PSV element order, while ISG1, OSG1
+// and PSG1 are sorted by register and component. Put them back into id order.
+fn signature(c: &Container, kind: SigKind) -> Result<Vec<SigElement>> {
+    let fourcc = match kind {
+        SigKind::Input => FourCC::ISG1,
+        SigKind::Output => FourCC::OSG1,
+        SigKind::Prim => FourCC::PSG1,
+    };
+    let Some(sig) = c.part(fourcc).map(|p| p.data) else {
+        return Ok(Vec::new());
+    };
+    let input = kind == SigKind::Input;
     let mut rows = super::signature(sig).map_err(|e| e.to_string())?;
     for (i, e) in rows.iter_mut().enumerate() {
         let mask = sig[word(sig, 4)? as usize + 32 * i + 25];
@@ -739,8 +798,10 @@ fn signature(c: &Container, input: bool) -> Result<Vec<SigElement>> {
     pos += 4 + word(d, pos)? as usize * 4;
     let size = word(d, pos)? as usize;
     pos += 4;
-    if !input {
-        pos += size * d[32] as usize;
+    match kind {
+        SigKind::Input => {}
+        SigKind::Output => pos += size * d[32] as usize,
+        SigKind::Prim => pos += size * (d[32] as usize + d[33] as usize),
     }
     let mut result = Vec::new();
     for i in 0..rows.len() {
@@ -773,14 +834,26 @@ fn component(n: usize) -> Result<char> {
         .ok_or_else(|| "unsupported component".into())
 }
 
-fn declaration(out: &mut String, rows: &[SigElement], input: bool) -> Result<()> {
+fn declaration(out: &mut String, stage: HwStage, kind: SigKind, rows: &[SigElement]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    let name = if input { "PSInput" } else { "PSOutput" };
+    let name = match (stage, kind) {
+        (HwStage::Vs, SigKind::Input) => "VSInput",
+        (HwStage::Vs, SigKind::Output) => "VSOutput",
+        (HwStage::Ps, SigKind::Input) => "PSInput",
+        (HwStage::Ps, SigKind::Output) => "PSOutput",
+        (HwStage::Ms, SigKind::Output) => "MSVertOut",
+        (HwStage::Ms, SigKind::Prim) => "MSPrimOut",
+        _ => return Err("unexpected stage signature".into()),
+    };
     writeln!(out, "struct {name} {{").unwrap();
-    let mut packed = Vec::<(u8, u8)>::new();
-    for (i, e) in rows.iter().enumerate() {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&i| (rows[i].row.unwrap_or(u32::MAX), rows[i].col, i));
+    let mut packed = Vec::<((u8, u8), u8)>::new();
+    let mut used_mask = BTreeMap::<u32, u8>::new();
+    for (seq, &i) in order.iter().enumerate() {
+        let e = &rows[i];
         if !e
             .name
             .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -792,49 +865,102 @@ fn declaration(out: &mut String, rows: &[SigElement], input: bool) -> Result<()>
         {
             return Err("invalid semantic".into());
         }
-        if input && let Some(r) = e.row {
-            let next = packed
-                .iter()
-                .position(|&(mode, n)| mode == e.interp && n + e.cols <= 4)
-                .unwrap_or(packed.len());
-            if next == packed.len() {
-                packed.push((e.interp, 0));
+        match (stage, kind) {
+            (HwStage::Vs, SigKind::Input) => {
+                if e.row != Some(seq as u32) || e.col != 0 {
+                    return Err("vertex input register layout cannot be represented in HLSL".into());
+                }
             }
-            if r as usize != next || e.col != packed[next].1 {
-                return Err("pixel input cannot be packed in signature order".into());
+            (HwStage::Ps, SigKind::Output) => {
+                if e.col != 0
+                    || (e.kind == 16 && e.row != Some(e.index))
+                    || e.usage != ((1 << e.cols) - 1)
+                {
+                    return Err("partial pixel output".into());
+                }
             }
-            packed[next].1 += e.cols;
-        }
-        if !input
-            && (e.col != 0
-                || (e.kind == 16 && e.row != Some(e.index))
-                || e.usage != ((1 << e.cols) - 1))
-        {
-            return Err("partial pixel output".into());
+            (HwStage::Ms, SigKind::Output | SigKind::Prim) => {
+                if let Some(r) = e.row {
+                    if r >= 32 || e.cols == 0 || e.col + e.cols > 4 {
+                        return Err("invalid mesh signature register bounds".into());
+                    }
+                    let mask = ((1u8 << e.cols) - 1) << e.col;
+                    let slot = used_mask.entry(r).or_default();
+                    if *slot & mask != 0 {
+                        return Err("overlapping mesh signature components".into());
+                    }
+                    *slot |= mask;
+                }
+            }
+            _ => {
+                if let Some(r) = e.row {
+                    let class = match e.kind {
+                        0 | 28 => 0,
+                        6 | 7 => 1,
+                        k => k,
+                    };
+                    let interp = if kind == SigKind::Prim { 1 } else { e.interp };
+                    let group = (class, interp);
+                    let next = packed
+                        .iter()
+                        .position(|&(g, n)| g == group && n + e.cols <= 4)
+                        .unwrap_or(packed.len());
+                    if next == packed.len() {
+                        packed.push((group, 0));
+                    }
+                    if r as usize != next || e.col != packed[next].1 {
+                        return Err(format!(
+                            "signature cannot be packed in HLSL order ({name} {}{} at r{r}.c{}, dxc -> r{next}.c{})",
+                            e.name, e.index, e.col, packed[next].1
+                        ));
+                    }
+                    packed[next].1 += e.cols;
+                }
+            }
         }
         let ty = match (e.kind, e.comp) {
-            (13, _) => "bool",
+            (13 | 30, _) | (_, 1) => "bool",
             (_, 9) => "float",
             (_, 4) => "int",
             (_, 5) => "uint",
             _ => return Err("unsupported component type".into()),
         };
-        let mode = match e.interp {
-            0 | 2 => "",
-            1 => "nointerpolation ",
-            3 => "centroid ",
-            4 => "noperspective ",
-            5 => "noperspective centroid ",
-            6 => "sample ",
-            7 => "noperspective sample ",
-            _ => return Err("unsupported interpolation".into()),
+        let precise = if matches!((stage, kind), (HwStage::Vs | HwStage::Ms, SigKind::Output))
+            && e.kind == 3
+        {
+            "precise "
+        } else {
+            ""
+        };
+        let mode = if matches!(
+            (stage, kind),
+            (HwStage::Vs, SigKind::Input)
+                | (HwStage::Ps, SigKind::Output)
+                | (HwStage::Ms, SigKind::Prim)
+        ) || (kind == SigKind::Output && e.kind == 3)
+        {
+            ""
+        } else {
+            match e.interp {
+                0 | 2 => "",
+                1 => "nointerpolation ",
+                3 => "centroid ",
+                4 => "noperspective ",
+                5 => "noperspective centroid ",
+                6 => "sample ",
+                7 => "noperspective sample ",
+                _ => return Err("unsupported interpolation".into()),
+            }
+        };
+        let sem = if e.kind == 0 || matches!(e.kind, 6 | 7 | 16) || e.index != 0 {
+            format!("{}{}", e.name, e.index)
+        } else {
+            e.name.clone()
         };
         writeln!(
             out,
-            "    {mode}{} f{i} : {}{};",
+            "    {precise}{mode}{} f{i} : {sem};",
             vector(ty, e.cols as usize),
-            e.name,
-            e.index
         )
         .unwrap();
     }
@@ -1016,6 +1142,9 @@ struct Emitter<'a> {
     user: User,
     inputs: Vec<SigElement>,
     outputs: Vec<SigElement>,
+    prims: Vec<SigElement>,
+    mesh_topo: u8,
+    has_wave_sensitive_ops: bool,
     globals: String,
     locals: String,
     resources: BTreeMap<usize, Resource>,
@@ -1051,29 +1180,51 @@ impl Emitter<'_> {
             let Value::Global(flags, init) = *val else {
                 continue;
             };
-            let Type::Array(n, t) = *self.m.ty(i) else {
-                continue;
-            };
-            if flags >> 2 == 3 {
-                writeln!(
-                    self.globals,
-                    "groupshared {} v{i}[{n}];",
-                    self.m.types[t].name()?
-                )
-                .unwrap();
-            } else if init != 0 {
-                let v = self.m.fields(init - 1)?;
-                let k = if flags & 1 != 0 {
-                    "static const"
-                } else {
-                    "static"
-                };
-                let values = v
-                    .iter()
-                    .map(|x| format!("{x}u"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                writeln!(self.globals, "{k} uint v{i}[{n}] = {{ {values} }};").unwrap();
+            match *self.m.ty(i) {
+                Type::Array(n, t) => {
+                    if flags >> 2 == 3 {
+                        writeln!(
+                            self.globals,
+                            "groupshared {} v{i}[{n}];",
+                            self.m.types[t].name()?
+                        )
+                        .unwrap();
+                    } else if init != 0 {
+                        let v = self.m.fields(init - 1)?;
+                        let k = if flags & 1 != 0 {
+                            "static const"
+                        } else {
+                            "static"
+                        };
+                        let values = v
+                            .iter()
+                            .map(|x| format!("{x}u"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(self.globals, "{k} uint v{i}[{n}] = {{ {values} }};").unwrap();
+                    }
+                }
+                ref scalar => {
+                    let ty = scalar.name()?;
+                    self.ptrs.insert(i, format!("v{i}"));
+                    if flags >> 2 == 3 {
+                        writeln!(self.globals, "groupshared {ty} v{i};").unwrap();
+                    } else if init != 0 {
+                        let k = if flags & 1 != 0 {
+                            "static const"
+                        } else {
+                            "static"
+                        };
+                        writeln!(
+                            self.globals,
+                            "{k} {ty} v{i} = {};",
+                            self.value(init - 1)?
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(self.globals, "static {ty} v{i} = ({ty})0;").unwrap();
+                    }
+                }
             }
         }
         Ok(())
@@ -1340,7 +1491,9 @@ impl Emitter<'_> {
 
     fn call(&mut self, id: usize, op: usize, a: &[usize], out: &mut String) -> Result<()> {
         let m = self.m;
-        self.needs_quad |= matches!(op,60|61|64|73|74|80|81|83..=86|110..=123|221);
+        self.needs_quad |= matches!(op, 60 | 61 | 64 | 73 | 74 | 80 | 81 | 83..=86 | 110..=123 | 168 | 221);
+        self.has_wave_sensitive_ops |= matches!(op, 110..=117 | 119..=121)
+            || (op == 118 && !self.uniform.contains(&a[0]) && m.constant(a[0]).is_err());
         if matches!(op, 216..=218) {
             return self.handle(id, op, a);
         }
@@ -1354,33 +1507,68 @@ impl Emitter<'_> {
         let k = |n: usize| m.constant(a[n]).map(|v| v as usize);
         let x = |n: usize| s[n].as_str();
         let expr = match op {
-            4 | 5 | 137 => {
+            4 | 5 | 137 | 171 | 172 => {
                 let idx = k(0)?;
-                let e = if op == 5 { &self.outputs } else { &self.inputs }
-                    .get(idx)
-                    .ok_or("signature id")?;
+                let e = match op {
+                    5 | 171 => &self.outputs,
+                    172 => &self.prims,
+                    _ => &self.inputs,
+                }
+                .get(idx)
+                .ok_or("signature id")?;
                 if k(1)? != 0 || k(2)? >= e.cols as usize {
                     return Err("signature subscript".into());
                 }
-                let f = format!("f{idx}.{}", component(k(2)?)?);
-                if op == 5 {
-                    let val = if e.comp == 4 {
+                let f = if e.cols == 1 {
+                    format!("f{idx}")
+                } else {
+                    format!("f{idx}.{}", component(k(2)?)?)
+                };
+                if matches!(op, 5 | 171 | 172) {
+                    let val = if matches!(e.kind, 13 | 30) || e.comp == 1 {
+                        if matches!(m.ty(a[3]), Type::Bool) {
+                            x(3).to_owned()
+                        } else {
+                            format!("({}) != 0u", x(3))
+                        }
+                    } else if e.comp == 4 {
                         format!("int({})", x(3))
                     } else {
                         x(3).to_owned()
                     };
-                    writeln!(out, "result.{f} = {val};").unwrap();
+                    match op {
+                        5 => writeln!(out, "result.{f} = {val};").unwrap(),
+                        171 => writeln!(out, "verts[{}].{f} = {val};", x(4)).unwrap(),
+                        _ => writeln!(out, "prims[{}].{f} = {val};", x(4)).unwrap(),
+                    }
                     return Ok(());
                 }
                 if op == 137 {
                     format!("GetAttributeAtVertex(pin.{f}, {})", x(3))
-                } else if e.kind == 13 {
+                } else if matches!(e.kind, 13 | 30) || e.comp == 1 {
                     format!("uint(pin.{f})")
                 } else if e.comp == 4 {
                     format!("asuint(pin.{f})")
                 } else {
                     format!("pin.{f}")
                 }
+            }
+            168 => {
+                writeln!(out, "SetMeshOutputCounts({}, {});", x(0), x(1)).unwrap();
+                return Ok(());
+            }
+            169 => {
+                match (self.mesh_topo, a.len()) {
+                    (2, 4) => {
+                        writeln!(out, "tris[{}] = uint3({}, {}, {});", x(0), x(1), x(2), x(3))
+                            .unwrap()
+                    }
+                    (1, 3) => {
+                        writeln!(out, "tris[{}] = uint2({}, {});", x(0), x(1), x(2)).unwrap()
+                    }
+                    _ => return Err("unsupported emitIndices topology".into()),
+                }
+                return Ok(());
             }
             118 if self.uniform.contains(&a[0]) => s[0].clone(),
             6..=10 | 12..=31 | 83..=86 | 113..=118 | 122 | 130 | 131 | 101 => {
@@ -2076,25 +2264,57 @@ impl Flow<'_> {
     }
 }
 
+#[cfg(test)]
 fn emit(h: &HostShader, lists: &HostShader, native: &NativeProgram) -> Result<AotHlslProgram> {
-    let ps = h.stage == HwStage::Ps;
+    emit_with_cap(h, lists, native, None)
+}
+
+fn emit_with_cap(
+    h: &HostShader,
+    lists: &HostShader,
+    native: &NativeProgram,
+    plain_cap: Option<u32>,
+) -> Result<AotHlslProgram> {
+    let profile = match h.stage {
+        HwStage::Vs => "vs_6_6",
+        HwStage::Ps => "ps_6_6",
+        HwStage::Cs => "cs_6_6",
+        HwStage::Ms => "ms_6_6",
+        _ => return Err(UNSUPPORTED.into()),
+    };
     let mut result = AotHlslProgram {
-        profile: if ps { "ps_6_6" } else { "cs_6_6" },
+        profile,
         hlsl: String::from(PRELUDE),
         cbvs: String::new(),
         srvs: String::new(),
         tsrvs: String::new(),
         tuavs: String::new(),
     };
-    let user = bindings(h, lists, native, &mut result)?;
+    let user = bindings(h, lists, native, &mut result, plain_cap)?;
     let c = Container::parse(&h.dxil).map_err(|e| e.to_string())?;
     let dxil = crate::DxilProgram::parse(part(&c, FourCC::DXIL)?).map_err(|e| e.to_string())?;
     let m = Module::read(dxil.bitcode)?;
+    let mesh_topo = if h.stage == HwStage::Ms {
+        let p = part(&c, FourCC::PSV0)?;
+        if p.len() < 52 || word(p, 0)? < 48 {
+            return Err("short mesh PSV0".into());
+        }
+        p[31]
+    } else {
+        0
+    };
     let mut e = Emitter {
         m: &m,
         user,
-        inputs: signature(&c, true)?,
-        outputs: signature(&c, false)?,
+        inputs: signature(&c, SigKind::Input)?,
+        outputs: signature(&c, SigKind::Output)?,
+        prims: if h.stage == HwStage::Ms {
+            signature(&c, SigKind::Prim)?
+        } else {
+            Vec::new()
+        },
+        mesh_topo,
+        has_wave_sensitive_ops: false,
         globals: String::new(),
         locals: String::new(),
         resources: BTreeMap::new(),
@@ -2108,11 +2328,16 @@ fn emit(h: &HostShader, lists: &HostShader, native: &NativeProgram) -> Result<Ao
     };
     e.global_arrays()?;
     let outputs = !e.outputs.is_empty();
+    let returns_struct = outputs && matches!(h.stage, HwStage::Vs | HwStage::Ps);
     let mut flow = Flow {
         blocks: &m.blocks,
         body: vec![String::new(); m.blocks.len()],
         edges: BTreeMap::new(),
-        returns: if outputs { "return result;" } else { "return;" },
+        returns: if returns_struct {
+            "return result;"
+        } else {
+            "return;"
+        },
         seen: vec![false; m.blocks.len()],
         loops: BTreeMap::new(),
     };
@@ -2147,42 +2372,786 @@ fn emit(h: &HostShader, lists: &HostShader, native: &NativeProgram) -> Result<Ao
     }
     let out = &mut result.hlsl;
     out.push_str(&e.globals);
-    declaration(out, &e.inputs, true)?;
-    declaration(out, &e.outputs, false)?;
-    if ps {
-        if m.early {
-            out.push_str("[earlydepthstencil]\n");
+    match h.stage {
+        HwStage::Vs | HwStage::Ps => {
+            if !e.prims.is_empty() {
+                return Err("unexpected primitive signature".into());
+            }
+            declaration(out, h.stage, SigKind::Input, &e.inputs)?;
+            declaration(out, h.stage, SigKind::Output, &e.outputs)?;
+            let (in_ty, out_ty) = if h.stage == HwStage::Ps {
+                if m.early {
+                    out.push_str("[earlydepthstencil]\n");
+                }
+                ("PSInput", "PSOutput")
+            } else {
+                ("VSInput", "VSOutput")
+            };
+            let ret = if outputs { out_ty } else { "void" };
+            let arg = if e.inputs.is_empty() {
+                String::new()
+            } else {
+                format!("{in_ty} pin")
+            };
+            writeln!(out, "{ret} main({arg}) {{").unwrap();
+            if outputs {
+                writeln!(out, "    {out_ty} result = ({out_ty})0;").unwrap();
+            }
         }
-        let ret = if outputs { "PSOutput" } else { "void" };
-        let arg = if e.inputs.is_empty() {
-            ""
-        } else {
-            "PSInput pin"
-        };
-        writeln!(out, "{ret} main({arg}) {{").unwrap();
-        if outputs {
-            out.push_str("    PSOutput result = (PSOutput)0;\n");
+        HwStage::Cs => {
+            if !e.inputs.is_empty() || !e.outputs.is_empty() {
+                return Err("unexpected compute signature".into());
+            }
+            let p = part(&c, FourCC::PSV0)?;
+            let wave = word(p, 20)?;
+            if wave != 0 && wave == word(p, 24)? {
+                writeln!(out, "[WaveSize({wave})]").unwrap();
+            }
+            writeln!(
+                out,
+                "[numthreads({}, {}, {})]",
+                word(p, 40)?,
+                word(p, 44)?,
+                word(p, 48)?
+            )
+            .unwrap();
+            out.push_str("void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,\n          uint3 localId : SV_GroupThreadID, uint localIndex : SV_GroupIndex) {\n");
         }
-    } else {
-        let p = part(&c, FourCC::PSV0)?;
-        let wave = word(p, 20)?;
-        if wave != 0 && wave == word(p, 24)? {
-            writeln!(out, "[WaveSize({wave})]").unwrap();
+        HwStage::Ms => {
+            if !e.inputs.is_empty() {
+                return Err("unexpected mesh input signature".into());
+            }
+            let p = part(&c, FourCC::PSV0)?;
+            let wave = word(p, 20)?;
+            // DXC HLSL only allows `[WaveSize]` on compute/node profiles; `lower.rs`
+            // forbids cross-lane operations on mesh shaders, so host wave width never
+            // affects lowered mesh semantics unless a raw DXIL collective is present.
+            if wave != 0 && wave == word(p, 24)? && e.has_wave_sensitive_ops {
+                return Err("mesh wave-size collective unsupported in HLSL 6.6".into());
+            }
+            declaration(out, HwStage::Ms, SigKind::Output, &e.outputs)?;
+            declaration(out, HwStage::Ms, SigKind::Prim, &e.prims)?;
+            let max_verts = u16::from_le_bytes([p[16], p[17]]);
+            let max_prims = u16::from_le_bytes([p[18], p[19]]);
+            let (topo_str, idx_ty) = match e.mesh_topo {
+                1 => ("line", "uint2"),
+                2 => ("triangle", "uint3"),
+                _ => return Err("unsupported mesh topology".into()),
+            };
+            writeln!(out, "[outputtopology(\"{topo_str}\")]").unwrap();
+            writeln!(
+                out,
+                "[numthreads({}, {}, {})]",
+                word(p, 40)?,
+                word(p, 44)?,
+                word(p, 48)?
+            )
+            .unwrap();
+            write!(
+                out,
+                "void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,\n          uint3 localId : SV_GroupThreadID, uint localIndex : SV_GroupIndex"
+            )
+            .unwrap();
+            if outputs {
+                if max_verts == 0 {
+                    return Err("zero max_vertices with mesh vertex outputs".into());
+                }
+                write!(out, ",\n          out vertices MSVertOut verts[{max_verts}]").unwrap();
+            }
+            if !e.prims.is_empty() {
+                if max_prims == 0 {
+                    return Err("zero max_primitives with mesh primitive outputs".into());
+                }
+                write!(out, ",\n          out primitives MSPrimOut prims[{max_prims}]").unwrap();
+            }
+            if max_prims > 0 {
+                write!(out, ",\n          out indices {idx_ty} tris[{max_prims}]").unwrap();
+            }
+            out.push_str(") {\n");
         }
-        writeln!(
-            out,
-            "[numthreads({}, {}, {})]",
-            word(p, 40)?,
-            word(p, 44)?,
-            word(p, 48)?
-        )
-        .unwrap();
-        out.push_str("void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,\n          uint3 localId : SV_GroupThreadID, uint localIndex : SV_GroupIndex) {\n");
+        _ => return Err(UNSUPPORTED.into()),
     }
     out.push_str(&e.locals);
     out.push_str(&flow.render(e.needs_quad)?);
     out.push_str("}\n");
     Ok(result)
+}
+
+/// Aligns a DXC-compiled mesh container's output/primitive signature registers
+/// (`OSG1`, `PSG1`, `PSV0`, `!dx.viewIdState`, and `!dx.entryPoints`) to match
+/// `reference` (`translate_with_lists`) when console `half`-to-`float` widening
+/// left partial registers open before a later packed element. Non-mesh stages
+/// and already-matching containers return `compiled` unchanged.
+pub fn align_aot_signatures(compiled: &[u8], reference: &[u8]) -> Result<Vec<u8>> {
+    let bc = Container::parse(compiled).map_err(|e| e.to_string())?;
+    let rc = Container::parse(reference).map_err(|e| e.to_string())?;
+    let dxil_raw = part(&bc, FourCC::DXIL)?;
+    let prog = crate::DxilProgram::parse(dxil_raw).map_err(|e| e.to_string())?;
+    if prog.kind != crate::ShaderKind::Mesh {
+        return Ok(compiled.to_vec());
+    }
+    let mut already_same = true;
+    for fourcc in [FourCC::OSG1, FourCC::PSG1] {
+        let mut a = bc
+            .part(fourcc)
+            .map(|p| super::signature(p.data))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let mut b = rc
+            .part(fourcc)
+            .map(|p| super::signature(p.data))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        if a.len() != b.len() {
+            return Err("mesh signature element count mismatch".into());
+        }
+        let key = |e: &SigElement| (e.name.to_ascii_uppercase(), e.index, e.kind);
+        a.sort_by_key(key);
+        b.sort_by_key(key);
+        if a.iter()
+            .zip(&b)
+            .any(|(x, y)| (key(x), x.row, x.col, x.cols) != (key(y), y.row, y.col, y.cols))
+        {
+            already_same = false;
+        }
+    }
+    if already_same {
+        return Ok(compiled.to_vec());
+    }
+
+    let ref_out = signature(&rc, SigKind::Output)?;
+    let ref_prim = signature(&rc, SigKind::Prim)?;
+
+    let new_bitcode = patch_mesh_bitcode(prog.bitcode, &ref_out, &ref_prim)?;
+    if !new_bitcode.len().is_multiple_of(4) || dxil_raw.len() < 24 {
+        return Err("invalid mesh DXIL bitcode alignment".into());
+    }
+    let total_words =
+        u32::try_from((24 + new_bitcode.len()) / 4).map_err(|_| "DXIL part too large")?;
+    let bc_len = u32::try_from(new_bitcode.len()).map_err(|_| "DXIL bitcode too large")?;
+    let mut new_dxil = Vec::with_capacity(24 + new_bitcode.len());
+    new_dxil.extend_from_slice(&dxil_raw[..24]);
+    new_dxil[4..8].copy_from_slice(&total_words.to_le_bytes());
+    new_dxil[20..24].copy_from_slice(&bc_len.to_le_bytes());
+    new_dxil.extend_from_slice(&new_bitcode);
+
+    let new_osg = bc
+        .part(FourCC::OSG1)
+        .map(|p| patch_sig_part(p.data, &ref_out))
+        .transpose()?;
+    let new_psg = bc
+        .part(FourCC::PSG1)
+        .map(|p| patch_sig_part(p.data, &ref_prim))
+        .transpose()?;
+    let new_psv = patch_mesh_psv(part(&bc, FourCC::PSV0)?, &ref_out, &ref_prim)?;
+    let mut new_hash = bc
+        .part(FourCC::HASH)
+        .map(|p| p.data.to_vec())
+        .unwrap_or_else(|| vec![0u8; 20]);
+    if new_hash.len() == 20 {
+        new_hash[4..20].copy_from_slice(&super::container::md5_plain(&new_bitcode));
+    }
+
+    let part_count = word(compiled, 28)? as usize;
+    let mut owned_parts: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(part_count);
+    for idx in 0..part_count {
+        let at = word(compiled, 32 + 4 * idx)? as usize;
+        let plen = word(compiled, at + 4)? as usize;
+        let tag: [u8; 4] = compiled
+            .get(at..at + 4)
+            .ok_or("short DXBC part header")?
+            .try_into()
+            .unwrap();
+        let data = compiled
+            .get(at + 8..at + 8 + plen)
+            .ok_or("short DXBC part body")?;
+        let replaced = match &tag {
+            b"OSG1" => new_osg.clone().unwrap_or_else(|| data.to_vec()),
+            b"PSG1" => new_psg.clone().unwrap_or_else(|| data.to_vec()),
+            b"PSV0" => new_psv.clone(),
+            b"HASH" => new_hash.clone(),
+            b"DXIL" => new_dxil.clone(),
+            _ => data.to_vec(),
+        };
+        owned_parts.push((tag, replaced));
+    }
+    let refs: Vec<(&[u8; 4], &[u8])> = owned_parts
+        .iter()
+        .map(|(t, d)| (t, d.as_slice()))
+        .collect();
+    Ok(super::container::build(&refs))
+}
+
+fn find_mesh_sig<'a>(
+    targets: &'a [SigElement],
+    kind: u8,
+    index: u32,
+    name: &str,
+) -> Result<&'a SigElement> {
+    targets
+        .iter()
+        .find(|e| e.kind == kind && e.index == index && (kind != 0 || e.name.eq_ignore_ascii_case(name)))
+        .ok_or_else(|| format!("unmatched mesh signature element {name}{index} (kind {kind})"))
+}
+
+fn patch_sig_part(sig_bytes: &[u8], targets: &[SigElement]) -> Result<Vec<u8>> {
+    let count = word(sig_bytes, 0)? as usize;
+    let first = word(sig_bytes, 4)? as usize;
+    if count == 0 {
+        return Ok(sig_bytes.to_vec());
+    }
+    let mut recs: Vec<[u8; 32]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = first + 32 * i;
+        let mut rec: [u8; 32] = sig_bytes
+            .get(at..at + 32)
+            .ok_or("short signature part")?
+            .try_into()
+            .unwrap();
+        let name_off = word(&rec, 4)? as usize;
+        let name_bytes = sig_bytes
+            .get(name_off..)
+            .ok_or("short signature string")?
+            .split(|&b| b == 0)
+            .next()
+            .unwrap_or_default();
+        let name = std::str::from_utf8(name_bytes).map_err(|_| "invalid signature string")?;
+        let index = word(&rec, 8)?;
+        let sysval = word(&rec, 12)?;
+        let target = targets
+            .iter()
+            .find(|e| {
+                e.index == index
+                    && e.system_value() == sysval
+                    && e.name.eq_ignore_ascii_case(name)
+            })
+            .ok_or("unmatched signature record")?;
+        let old_mask = rec[24];
+        if old_mask.count_ones() != u32::from(target.cols) {
+            return Err("signature component count mismatch".into());
+        }
+        let old_col = old_mask.trailing_zeros() as u8;
+        let written_rel = ((!rec[25]) & old_mask) >> old_col;
+        let new_mask = ((1u8 << target.cols) - 1) << target.col;
+        let new_rw = !(written_rel << target.col) & 0x0f;
+        rec[20..24].copy_from_slice(&target.row.unwrap_or(u32::MAX).to_le_bytes());
+        rec[24] = new_mask;
+        rec[25] = new_rw;
+        recs.push(rec);
+    }
+    recs.sort_by_key(|r| {
+        (
+            u32::from_le_bytes(r[20..24].try_into().unwrap()),
+            r[24].trailing_zeros(),
+        )
+    });
+    let mut out = sig_bytes.to_vec();
+    for (i, rec) in recs.into_iter().enumerate() {
+        out[first + 32 * i..first + 32 * (i + 1)].copy_from_slice(&rec);
+    }
+    Ok(out)
+}
+
+fn patch_mesh_psv(
+    psv_bytes: &[u8],
+    ref_out: &[SigElement],
+    ref_prim: &[SigElement],
+) -> Result<Vec<u8>> {
+    let mut psv = psv_bytes.to_vec();
+    let info_size = word(&psv, 0)? as usize;
+    if info_size < 48 || psv.len() < 4 + info_size || psv[29] != 0 || psv[32] != 0 {
+        return Err(format!("unsupported mesh PSV0 layout (info_size={info_size}, psv29={}, psv32={})", psv.get(29).copied().unwrap_or(255), psv.get(32).copied().unwrap_or(255)));
+    }
+    let vectors = |els: &[SigElement]| {
+        els.iter()
+            .filter_map(|e| e.row.map(|r| r + 1))
+            .max()
+            .unwrap_or(0) as u8
+    };
+    psv[30] = vectors(ref_prim);
+    psv[36] = vectors(ref_out);
+    let mut pos = 4 + word(&psv, 0)? as usize;
+    let rcnt = word(&psv, pos)? as usize;
+    pos += 4;
+    if rcnt != 0 {
+        pos += 4 + word(&psv, pos)? as usize * rcnt;
+    }
+    let strings_base = pos + 4;
+    pos += 4 + word(&psv, pos)? as usize;
+    let indices_base = pos + 4;
+    pos += 4 + word(&psv, pos)? as usize * 4;
+    let out_n = psv[33] as usize;
+    let prim_n = psv[34] as usize;
+    if out_n + prim_n > 0 {
+        let el_size = word(&psv, pos)? as usize;
+        pos += 4;
+        if el_size < 16 || pos + (out_n + prim_n) * el_size != psv.len() {
+            return Err("unexpected mesh PSV0 tail".into());
+        }
+        for k in 0..(out_n + prim_n) {
+            let off = pos + k * el_size;
+            let name_off = strings_base + word(&psv, off)? as usize;
+            let name_bytes = psv
+                .get(name_off..)
+                .ok_or("short PSV0 string")?
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or_default();
+            let name = std::str::from_utf8(name_bytes).map_err(|_| "invalid PSV0 string")?;
+            let index = word(&psv, indices_base + 4 * word(&psv, off + 4)? as usize)?;
+            let kind = psv[off + 11];
+            let target = find_mesh_sig(
+                if k < out_n { ref_out } else { ref_prim },
+                kind,
+                index,
+                name,
+            )?;
+            psv[off + 9] = target.row.unwrap_or(0) as u8;
+            psv[off + 10] = (psv[off + 10] & 0x0f)
+                | if target.row.is_some() {
+                    0x40 | (target.col << 4)
+                } else {
+                    0
+                };
+        }
+    }
+    Ok(psv)
+}
+
+fn encode_unabbreviated_block(width: usize, records: &[(u64, Vec<u64>)]) -> Vec<u32> {
+    fn put(words: &mut Vec<u32>, bits: &mut usize, mut val: u64, mut rem: usize) {
+        while rem > 0 {
+            let off = *bits & 31;
+            if off == 0 {
+                words.push(0u32);
+            }
+            let take = rem.min(32 - off);
+            let mask = if take == 32 {
+                u64::from(u32::MAX)
+            } else {
+                (1u64 << take) - 1
+            };
+            *words.last_mut().unwrap() |= ((val & mask) as u32) << off;
+            *bits += take;
+            val >>= take;
+            rem -= take;
+        }
+    }
+    fn vbr6(words: &mut Vec<u32>, bits: &mut usize, mut v: u64) {
+        while v >= 32 {
+            put(words, bits, (v & 31) | 32, 6);
+            v >>= 5;
+        }
+        put(words, bits, v, 6);
+    }
+    let mut words = Vec::new();
+    let mut bits = 0usize;
+    for (code, ops) in records {
+        put(&mut words, &mut bits, 3, width);
+        vbr6(&mut words, &mut bits, *code);
+        vbr6(&mut words, &mut bits, ops.len() as u64);
+        for &op in ops {
+            vbr6(&mut words, &mut bits, op);
+        }
+    }
+    put(&mut words, &mut bits, 0, width);
+    words
+}
+
+fn patch_mesh_bitcode(
+    bc: &[u8],
+    ref_out: &[SigElement],
+    ref_prim: &[SigElement],
+) -> Result<Vec<u8>> {
+    type Abbrev = Vec<(u64, u64)>;
+    if bc.get(..4) != Some(&[0x42, 0x43, 0xc0, 0xde]) || !bc.len().is_multiple_of(4) {
+        return Err("invalid DXIL bitcode magic".into());
+    }
+    let mut info = BTreeMap::<u64, Vec<Abbrev>>::new();
+    let mut target_bid = 0u64;
+    let mut stack = vec![(u64::MAX, 2usize, Vec::<Abbrev>::new())];
+    let mut bits = Bits { bytes: bc, at: 32 };
+    let mut fields = Vec::new();
+
+    let mut mod_len_word: Option<usize> = None;
+    let mut types = Vec::<(u64, Vec<u64>)>::new();
+    let mut base_values = 0usize;
+    let mut seen_fn_block = false;
+    let mut const_span: Option<(usize, usize, usize)> = None;
+    let mut const_records = Vec::<(u64, Vec<u64>)>::new();
+    let mut md_span: Option<(usize, usize, usize)> = None;
+    let mut md_records = Vec::<(u64, Vec<u64>)>::new();
+
+    while bits.at < bits.bytes.len() * 8 {
+        let (id, width, defs) = stack.last_mut().ok_or("invalid bitcode stack")?;
+        let (id, width) = (*id, *width);
+        fields.clear();
+        match bits.take(width)? {
+            0 => {
+                stack.pop();
+                bits.at = bits.at.next_multiple_of(32);
+                continue;
+            }
+            1 => {
+                let sub_id = bits.vbr(8)?;
+                let sub_width = bits.vbr(4)? as usize;
+                bits.at = bits.at.next_multiple_of(32);
+                let len_word = bits.at / 32;
+                let size_words = bits.take(32)? as usize;
+                let start_word = bits.at / 32;
+                if id == u64::MAX && sub_id == 8 {
+                    mod_len_word = Some(len_word);
+                }
+                if id == 8 && sub_id == 12 {
+                    seen_fn_block = true;
+                }
+                let enter = matches!(sub_id, 0 | 8 | 17)
+                    || (id == 8 && sub_id == 11 && !seen_fn_block && const_span.is_none())
+                    || (id == 8 && sub_id == 15 && md_span.is_none());
+                if id == 8 && sub_id == 11 && !seen_fn_block && const_span.is_none() {
+                    const_span = Some((start_word, size_words, sub_width));
+                } else if id == 8 && sub_id == 15 && md_span.is_none() {
+                    md_span = Some((start_word, size_words, sub_width));
+                } else if matches!(id, 11 | 15) {
+                    return Err("unexpected subblock inside constants or metadata".into());
+                }
+                if enter {
+                    stack.push((
+                        sub_id,
+                        sub_width,
+                        info.get(&sub_id).cloned().unwrap_or_default(),
+                    ));
+                } else {
+                    bits.at += size_words * 32;
+                }
+                continue;
+            }
+            2 => {
+                let mut def = Vec::new();
+                for _ in 0..bits.vbr(5)? {
+                    if bits.take(1)? != 0 {
+                        def.push((0, bits.vbr(8)?));
+                    } else {
+                        let tag = bits.take(3)?;
+                        let n = if matches!(tag, 1 | 2) {
+                            bits.vbr(5)?
+                        } else {
+                            0
+                        };
+                        def.push((tag, n));
+                    }
+                }
+                if id == 0 {
+                    info.entry(target_bid).or_default().push(def);
+                } else {
+                    defs.push(def);
+                }
+                continue;
+            }
+            3 => {
+                fields.push(bits.vbr(6)?);
+                for _ in 0..bits.vbr(6)? {
+                    fields.push(bits.vbr(6)?);
+                }
+            }
+            n => {
+                let mut def = defs
+                    .get(n as usize - 4)
+                    .ok_or("unknown bitcode abbreviation")?
+                    .iter()
+                    .copied();
+                while let Some(field) = def.next() {
+                    match field.0 {
+                        3 => {
+                            let elem = def.next().ok_or("missing array field")?;
+                            for _ in 0..bits.vbr(6)? {
+                                fields.push(bits.atom(elem)?);
+                            }
+                        }
+                        5 => {
+                            return Err("unexpected blob record in module metadata/constants".into());
+                        }
+                        _ => fields.push(bits.atom(field)?),
+                    }
+                }
+            }
+        }
+        let (&code, r) = fields.split_first().ok_or("empty bitcode record")?;
+        if id == 0 && code == 1 {
+            target_bid = r[0];
+        } else if id == 17 && !matches!(code, 1 | 19) {
+            types.push((code, r.to_vec()));
+        } else if id == 8 && matches!(code, 7 | 8) && const_span.is_none() {
+            base_values += 1;
+        } else if id == 11 {
+            const_records.push((code, r.to_vec()));
+        } else if id == 15 {
+            md_records.push((code, r.to_vec()));
+        }
+    }
+
+    let mod_len_word = mod_len_word.ok_or("missing MODULE_BLOCK")?;
+    let (c_start, c_len, c_width) = const_span.ok_or("missing module CONSTANTS_BLOCK")?;
+    let (m_start, m_len, m_width) = md_span.ok_or("missing module METADATA_BLOCK")?;
+
+    let i8_ty = types
+        .iter()
+        .position(|(code, r)| *code == 7 && r.as_slice() == [8])
+        .ok_or("missing i8 type in mesh bitcode")? as u64;
+    let i32_ty = types
+        .iter()
+        .position(|(code, r)| *code == 7 && r.as_slice() == [32])
+        .ok_or("missing i32 type in mesh bitcode")? as u64;
+
+    let mut cur_ty = u64::MAX;
+    let mut next_val = base_values;
+    let mut i32_vals = BTreeMap::<u32, u64>::new();
+    let mut i8_vals = BTreeMap::<u8, u64>::new();
+    let mut val_to_const_rec = BTreeMap::<u64, usize>::new();
+    let mut val_i32 = BTreeMap::<u64, u32>::new();
+    let mut val_i8 = BTreeMap::<u64, u8>::new();
+    for (rec_idx, (code, r)) in const_records.iter().enumerate() {
+        if *code == 1 {
+            cur_ty = *r.first().ok_or("empty CST_CODE_SETTYPE")?;
+            continue;
+        }
+        let vid = next_val as u64;
+        next_val += 1;
+        val_to_const_rec.insert(vid, rec_idx);
+        if cur_ty == i32_ty {
+            let v = match *code {
+                2 => Some(0u32),
+                4 => Some(signed(*r.first().ok_or("empty i32 constant")?) as u32),
+                _ => None,
+            };
+            if let Some(v) = v {
+                i32_vals.entry(v).or_insert(vid);
+                val_i32.insert(vid, v);
+            }
+        } else if cur_ty == i8_ty {
+            let v = match *code {
+                2 => Some(0u8),
+                4 => Some(signed(*r.first().ok_or("empty i8 constant")?) as i8 as u8),
+                _ => None,
+            };
+            if let Some(v) = v {
+                i8_vals.entry(v).or_insert(vid);
+                val_i8.insert(vid, v);
+            }
+        }
+    }
+
+    // Build metadata node index -> record index in `md_records`.
+    let mut node_to_rec = Vec::<usize>::new();
+    let mut named_md = BTreeMap::<String, Vec<usize>>::new();
+    let mut pending_name: Option<String> = None;
+    for (rec_idx, (code, r)) in md_records.iter().enumerate() {
+        match *code {
+            1..=3 | 5 => node_to_rec.push(rec_idx),
+            4 => {
+                pending_name = Some(r.iter().map(|&c| c as u8 as char).collect());
+            }
+            6 => {}
+            10 => {
+                if let Some(name) = pending_name.take() {
+                    named_md.insert(name, r.iter().map(|&x| x as usize).collect());
+                }
+            }
+            other => return Err(format!("unsupported metadata record code {other}")),
+        }
+    }
+
+    let scalars = |els: &[SigElement]| {
+        els.iter()
+            .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
+            .max()
+            .unwrap_or(0)
+    };
+    let out_scalars = scalars(ref_out);
+    let prim_scalars = scalars(ref_prim);
+
+    if let Some(view_nodes) = named_md.get("dx.viewIdState")
+        && let Some(&view_node_idx) = view_nodes.first()
+    {
+        let view_rec = &md_records[*node_to_rec.get(view_node_idx).ok_or("bad viewIdState node")?];
+        let val_md_1 = *view_rec.1.first().ok_or("empty viewIdState node")? as usize;
+        if val_md_1 != 0 {
+            let val_rec = &md_records[*node_to_rec.get(val_md_1 - 1).ok_or("bad viewIdState val")?];
+            if val_rec.0 != 2 || val_rec.1.len() < 2 {
+                return Err("unexpected viewIdState value record".into());
+            }
+            let vid = val_rec.1[1];
+            let crec_idx = *val_to_const_rec
+                .get(&vid)
+                .ok_or("viewIdState constant outside module constants")?;
+            const_records[crec_idx] = if out_scalars == 0 && prim_scalars == 0 {
+                (2, Vec::new())
+            } else {
+                (
+                    22,
+                    vec![0, u64::from(out_scalars), u64::from(prim_scalars)],
+                )
+            };
+        }
+    }
+
+    let ep_nodes = named_md
+        .get("dx.entryPoints")
+        .ok_or("missing dx.entryPoints")?;
+    let ep_node_idx = *ep_nodes.first().ok_or("empty dx.entryPoints")?;
+    let ep_rec = &md_records[*node_to_rec.get(ep_node_idx).ok_or("bad entryPoint node")?];
+    let sigs_md_1 = ep_rec.1.get(2).copied().unwrap_or(0) as usize;
+    if sigs_md_1 == 0 {
+        return Err("missing signature metadata in dx.entryPoints".into());
+    }
+    let sigs_fields = md_records[*node_to_rec.get(sigs_md_1 - 1).ok_or("bad sigs node")?]
+        .1
+        .clone();
+    if sigs_fields.len() < 3 {
+        return Err("short signature tuple in dx.entryPoints".into());
+    }
+
+    // Collect updates `(el_rec_idx, want_row_val_id, want_col_val_id)` and any
+    // new `METADATA_VALUE` nodes needed ahead of existing nodes.
+    let mut existing_md_vals = BTreeMap::<(u64, u64), usize>::new();
+    for (node_idx, &rec_idx) in node_to_rec.iter().enumerate() {
+        let (code, ref r) = md_records[rec_idx];
+        if code == 2 && r.len() == 2 {
+            existing_md_vals.entry((r[0], r[1])).or_insert(node_idx);
+        }
+    }
+    let mut prepended_md = Vec::<(u64, Vec<u64>)>::new();
+    let mut new_md_vals = BTreeMap::<(u64, u64), usize>::new();
+    let mut updates = Vec::<(usize, (u64, u64), (u64, u64))>::new();
+
+    for (list_md_1, targets) in [(sigs_fields[1] as usize, ref_out), (sigs_fields[2] as usize, ref_prim)] {
+        if list_md_1 == 0 {
+            continue;
+        }
+        let el_list = md_records[*node_to_rec.get(list_md_1 - 1).ok_or("bad sig list")?]
+            .1
+            .clone();
+        for el_md_1 in el_list {
+            if el_md_1 == 0 {
+                return Err("null signature element node".into());
+            }
+            let el_rec_idx = *node_to_rec.get(el_md_1 as usize - 1).ok_or("bad sig el")?;
+            let (el_code, ref el_ops) = md_records[el_rec_idx];
+            if !matches!(el_code, 3 | 5) || el_ops.len() < 10 {
+                return Err("unexpected signature element metadata layout".into());
+            }
+            let name_rec = &md_records[*node_to_rec
+                .get(el_ops[1] as usize - 1)
+                .ok_or("bad sig name md")?];
+            if name_rec.0 != 1 {
+                return Err("expected METADATA_STRING for signature name".into());
+            }
+            let name: String = name_rec.1.iter().map(|&c| c as u8 as char).collect();
+            let kind_rec = &md_records[*node_to_rec
+                .get(el_ops[3] as usize - 1)
+                .ok_or("bad sig kind md")?];
+            let kind = *val_i8
+                .get(kind_rec.1.get(1).ok_or("bad kind md val")?)
+                .ok_or("non-constant sig kind")?;
+            let idx_list_rec = &md_records[*node_to_rec
+                .get(el_ops[4] as usize - 1)
+                .ok_or("bad sig idx list md")?];
+            let idx_val_md_1 = *idx_list_rec.1.first().ok_or("empty sig idx list")? as usize;
+            let idx_val_rec = &md_records[*node_to_rec
+                .get(idx_val_md_1 - 1)
+                .ok_or("bad sig idx val md")?];
+            let index = *val_i32
+                .get(idx_val_rec.1.get(1).ok_or("bad idx md val")?)
+                .ok_or("non-constant sig index")?;
+
+            let target = find_mesh_sig(targets, kind, index, &name)?;
+            let (want_row, want_col) = match target.row {
+                Some(r) => (r, target.col),
+                None => (u32::MAX, u8::MAX),
+            };
+            let row_vid = *i32_vals
+                .get(&want_row)
+                .ok_or("missing target row i32 constant in DXIL bitcode")?;
+            let col_vid = *i8_vals
+                .get(&want_col)
+                .ok_or("missing target col i8 constant in DXIL bitcode")?;
+            let row_key = (i32_ty, row_vid);
+            let col_key = (i8_ty, col_vid);
+            for key in [row_key, col_key] {
+                if !existing_md_vals.contains_key(&key) && !new_md_vals.contains_key(&key) {
+                    let idx = prepended_md.len();
+                    prepended_md.push((2, vec![key.0, key.1]));
+                    new_md_vals.insert(key, idx);
+                }
+            }
+            updates.push((el_rec_idx, row_key, col_key));
+        }
+    }
+
+    let shift = prepended_md.len() as u64;
+    let md_id_1 = |key: (u64, u64)| -> u64 {
+        if let Some(&old_idx) = existing_md_vals.get(&key) {
+            (old_idx as u64) + shift + 1
+        } else {
+            (new_md_vals[&key] as u64) + 1
+        }
+    };
+    if shift > 0 {
+        for (code, r) in &mut md_records {
+            match *code {
+                3 | 5 => {
+                    for op in r {
+                        if *op != 0 {
+                            *op += shift;
+                        }
+                    }
+                }
+                10 => {
+                    for op in r {
+                        *op += shift;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (el_rec_idx, row_key, col_key) in updates {
+        md_records[el_rec_idx].1[8] = md_id_1(row_key);
+        md_records[el_rec_idx].1[9] = md_id_1(col_key);
+    }
+    if shift > 0 {
+        prepended_md.extend(md_records);
+        md_records = prepended_md;
+    }
+
+    let new_c_words = encode_unabbreviated_block(c_width, &const_records);
+    let new_m_words = encode_unabbreviated_block(m_width, &md_records);
+    let mut words: Vec<u32> = bc
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let mut splices = [
+        (c_start, c_len, new_c_words),
+        (m_start, m_len, new_m_words),
+    ];
+    splices.sort_by_key(|s| s.0);
+    let mut total_delta = 0i64;
+    for &(start, len, ref new_w) in &splices {
+        total_delta += new_w.len() as i64 - len as i64;
+        words[start - 1] = u32::try_from(new_w.len()).map_err(|_| "block too large")?;
+    }
+    let updated_mod = i64::from(words[mod_len_word]) + total_delta;
+    words[mod_len_word] = u32::try_from(updated_mod).map_err(|_| "module block overflow")?;
+    for (start, len, new_w) in splices.into_iter().rev() {
+        words.splice(start..start + len, new_w);
+    }
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2381,10 +3350,10 @@ mod tests {
             });
         }
         let mut text = String::new();
-        declaration(&mut text, &rows, true).unwrap();
+        declaration(&mut text, HwStage::Ps, SigKind::Input, &rows).unwrap();
         assert!(text.contains("TEXCOORD0") && text.contains("TEXCOORD3"));
         rows[2].row = Some(2);
-        assert!(declaration(&mut text, &rows, true).is_err());
+        assert!(declaration(&mut text, HwStage::Ps, SigKind::Input, &rows).is_err());
     }
 
     #[test]
@@ -2425,7 +3394,7 @@ mod tests {
                 });
             }
             let mut out = arithmetic();
-            let u = bindings(&h, &lists, &n, &mut out).unwrap();
+            let u = bindings(&h, &lists, &n, &mut out, None).unwrap();
             assert_eq!(u.words[&2], 1);
             assert_eq!(u.zero, Some(3));
             assert_eq!(out.srvs, "shift 1\n128 0 4 32\n");
@@ -2564,11 +3533,11 @@ void main(uint3 tid : SV_DispatchThreadID) {{
                 );
                 if profile == "ps_6_6" {
                     let compiled = std::fs::read(&obj).unwrap();
-                    for input in [true, false] {
+                    for kind in [SigKind::Input, SigKind::Output] {
                         let original =
-                            signature(&Container::parse(&reference).unwrap(), input).unwrap();
+                            signature(&Container::parse(&reference).unwrap(), kind).unwrap();
                         let actual =
-                            signature(&Container::parse(&compiled).unwrap(), input).unwrap();
+                            signature(&Container::parse(&compiled).unwrap(), kind).unwrap();
                         assert_eq!(original, actual);
                     }
                 }
@@ -2576,5 +3545,322 @@ void main(uint3 tid : SV_DispatchThreadID) {{
         }
         std::fs::remove_file(obj).unwrap();
         std::fs::remove_file(src).unwrap();
+    }
+
+    fn vertex() -> (AotHlslProgram, Vec<u8>) {
+        let mut h = host();
+        h.stage = HwStage::Vs;
+        let mut s = Shader::new(true);
+        let b = s.entry;
+        s.inputs.push(SigElement {
+            name: "POSITION".into(),
+            index: 0,
+            kind: 0,
+            row: Some(0),
+            col: 0,
+            cols: 3,
+            comp: 9,
+            interp: 0,
+            usage: 7,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            row: Some(1),
+            col: 0,
+            cols: 1,
+            comp: 5,
+            interp: 0,
+            usage: 1,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "SV_InstanceID".into(),
+            index: 0,
+            kind: 2,
+            row: Some(2),
+            col: 0,
+            cols: 1,
+            comp: 5,
+            interp: 0,
+            usage: 1,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            comp: 9,
+            interp: 4,
+            usage: 15,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            row: Some(1),
+            col: 0,
+            cols: 2,
+            comp: 9,
+            interp: 2,
+            usage: 3,
+            half: false,
+        });
+        let z = s.m.i32(0);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let undef = s.m.undef(s.t.i32);
+        let [c0, c1, c2, c3] = [0u8, 1, 2, 3].map(|c| s.m.i8(c));
+        let px = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[z, z, c0, undef]);
+        let py = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[z, z, c1, undef]);
+        let pz = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[z, z, c2, undef]);
+        let vid = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[one, z, c0, undef]);
+        let iid = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[two, z, c0, undef]);
+        let sum = s.m.bin(b, super::super::bitcode::Bin::Add, vid, iid);
+        let fsum = s.m.cast(b, super::super::bitcode::Cast::UiToFp, sum, s.t.f32);
+        let f1 = s.m.f32(1.0f32.to_bits());
+        for (col, val) in [(c0, px), (c1, py), (c2, pz), (c3, f1)] {
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[z, z, col, val]);
+        }
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[one, z, c0, fsum]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[one, z, c1, px]);
+        s.m.terminate(b, Term::Ret);
+        h.dxil = s.finish();
+        let mut n = native();
+        n.stage = HwStage::Vs;
+        (emit(&h, &h, &n).unwrap(), h.dxil)
+    }
+
+    fn mesh_with_widened_row_gap() -> (AotHlslProgram, Vec<u8>) {
+        let mut h = host();
+        h.stage = HwStage::Ms;
+        let mut s = Shader::new(true);
+        s.threads = Some([32, 1, 1]);
+        s.mesh = Some(super::super::shader::Mesh {
+            max_vertices: 3,
+            max_primitives: 1,
+            topology: 2,
+        });
+        // Console half-widened layout: TEXCOORD0 is float3 at r1.xyz, while TEXCOORD2
+        // sits at r2.w (`col = 3`) instead of packing into r1.w (`r1.c3`).
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            comp: 9,
+            interp: 4,
+            usage: 15,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            row: Some(1),
+            col: 0,
+            cols: 3,
+            comp: 9,
+            interp: 2,
+            usage: 7,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            row: Some(2),
+            col: 0,
+            cols: 3,
+            comp: 9,
+            interp: 2,
+            usage: 7,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 2,
+            kind: 0,
+            row: Some(2),
+            col: 3,
+            cols: 1,
+            comp: 9,
+            interp: 2,
+            usage: 1,
+            half: true,
+        });
+        s.prims.push(SigElement {
+            name: "SV_CullPrimitive".into(),
+            index: 0,
+            kind: 30,
+            row: None,
+            col: 0,
+            cols: 1,
+            comp: 1,
+            interp: 0,
+            usage: 1,
+            half: false,
+        });
+        let b = s.entry;
+        let z = s.m.i32(0);
+        let arr_ty = s.m.array(32, s.t.i32);
+        let lds = s.m.global("lds", arr_ty, 3);
+        let loop_flag = s.m.private_global("loop_stuck", z);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let three = s.m.i32(3);
+        let [c0, c1, c2, c3] = [0u8, 1, 2, 3].map(|c| s.m.i8(c));
+        let flat = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        let ptr = s.m.element(b, lds, flat);
+        s.m.store(b, ptr, flat);
+        let stuck = s.m.load(b, loop_flag);
+        let loaded = s.m.load(b, ptr);
+        let v_idx = s.m.bin(b, super::super::bitcode::Bin::Add, loaded, stuck);
+        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[three, one]);
+        let is_v = s.m.cmp(b, super::super::bitcode::pred::IULT, flat, three);
+        let (vb, pb, done) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        s.m.terminate(b, super::super::bitcode::Term::CondBr(is_v, vb, pb));
+        let fv = s.m.cast(vb, super::super::bitcode::Cast::UiToFp, v_idx, s.t.f32);
+        let f1 = s.m.f32(1.0f32.to_bits());
+        for col in [c0, c1, c2] {
+            s.op(vb, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[z, z, col, fv, flat]);
+            s.op(vb, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[one, z, col, fv, flat]);
+            s.op(vb, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[two, z, col, fv, flat]);
+        }
+        s.op(vb, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[z, z, c3, f1, flat]);
+        s.op(vb, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[three, z, c0, fv, flat]);
+        s.m.terminate(vb, super::super::bitcode::Term::Br(pb));
+        let is_p = s.m.cmp(pb, super::super::bitcode::pred::EQ, flat, z);
+        let write_p = s.m.new_block();
+        s.m.terminate(pb, super::super::bitcode::Term::CondBr(is_p, write_p, done));
+        s.op(write_p, "emitIndices", Attr::NoUnwind, s.t.void, 169, &[z, z, one, two]);
+        let no = s.m.bool(false);
+        let no_i32 = s.m.cast(write_p, super::super::bitcode::Cast::ZExt, no, s.t.i32);
+        s.op(write_p, "storePrimitiveOutput.i32", Attr::NoUnwind, s.t.void, 172, &[z, z, c0, no_i32, z]);
+        s.m.terminate(write_p, super::super::bitcode::Term::Br(done));
+        s.m.terminate(done, Term::Ret);
+        h.dxil = s.finish();
+        let mut n = native();
+        n.stage = HwStage::Ms;
+        (emit(&h, &h, &n).unwrap(), h.dxil)
+    }
+
+    #[test]
+    fn vertex_and_mesh_stages_emit_precise_position_and_align_signatures() {
+        let (vs, vs_ref) = vertex();
+        assert_eq!(vs.profile, "vs_6_6");
+        assert!(
+            vs.hlsl.contains("precise float4 f0 : SV_Position;"),
+            "VS SV_Position must be marked precise for multi-pass DepthFunc=EQUAL invariance"
+        );
+        assert!(vs.hlsl.contains("SV_VertexID") && vs.hlsl.contains("SV_InstanceID"));
+
+        let (ms, ms_ref) = mesh_with_widened_row_gap();
+        assert_eq!(ms.profile, "ms_6_6");
+        assert!(
+            ms.hlsl.contains("precise float4 f0 : SV_Position;"),
+            "MS SV_Position must be marked precise for multi-pass DepthFunc=EQUAL invariance"
+        );
+        assert!(ms.hlsl.contains("[outputtopology(\"triangle\")]"));
+        assert!(ms.hlsl.contains("[numthreads(32, 1, 1)]"));
+        assert!(ms.hlsl.contains("SetMeshOutputCounts("));
+        assert!(ms.hlsl.contains("out vertices MSVertOut verts[3]"));
+        assert!(ms.hlsl.contains("out primitives MSPrimOut prims[1]"));
+        assert!(ms.hlsl.contains("out indices uint3 tris[1]"));
+        assert!(ms.hlsl.contains("SV_CullPrimitive"));
+
+        let dxc = std::env::var_os("DXC")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/pinned-dxc/bin/x64/dxc.exe")
+            });
+        if !dxc.is_file() {
+            return;
+        }
+        let dxil_dll = dxc.with_file_name("dxil.dll");
+        let mut validator = super::super::validator::Validator::load(Some(&dxil_dll)).ok();
+        let src = std::env::temp_dir().join(format!("vx-aot-vs-ms-{}.hlsl", std::process::id()));
+        let obj = src.with_extension("dxil");
+
+        for (profile, source, reference, kinds) in [
+            (
+                vs.profile,
+                &vs.hlsl,
+                &vs_ref,
+                &[SigKind::Input, SigKind::Output][..],
+            ),
+            (
+                ms.profile,
+                &ms.hlsl,
+                &ms_ref,
+                &[SigKind::Output, SigKind::Prim][..],
+            ),
+        ] {
+            std::fs::write(&src, source).unwrap();
+            for wide in [false, true] {
+                let mut cmd = std::process::Command::new(&dxc);
+                cmd.args([
+                    "-nologo",
+                    "-T",
+                    profile,
+                    "-E",
+                    "main",
+                    "-HV",
+                    "2021",
+                    "-O3",
+                    "-Gis",
+                    "-WX",
+                    "-Qstrip_reflect",
+                ]);
+                if wide {
+                    cmd.arg("-DHEAP_SLOTS=2097152");
+                }
+                let run = cmd.arg("-Fo").arg(&obj).arg(&src).output().unwrap();
+                assert!(
+                    run.status.success() && run.stderr.is_empty(),
+                    "{profile} wide={wide}: {}",
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                let raw = std::fs::read(&obj).unwrap();
+                let aligned = align_aot_signatures(&raw, reference).unwrap();
+                if profile == "ms_6_6" {
+                    assert_ne!(aligned, raw, "widened row gap must realign TEXCOORD2 to r2.c3");
+                }
+                if let Some(v) = validator.as_mut() {
+                    let mut copy = aligned.clone();
+                    v.validate(&mut copy)
+                        .unwrap_or_else(|e| panic!("{profile} wide={wide} dxil.dll: {e}"));
+                }
+                for &kind in kinds {
+                    let mut expected =
+                        signature(&Container::parse(reference).unwrap(), kind).unwrap();
+                    let mut actual =
+                        signature(&Container::parse(&aligned).unwrap(), kind).unwrap();
+                    expected.sort_by(|a, b| (a.name.clone(), a.index).cmp(&(b.name.clone(), b.index)));
+                    actual.sort_by(|a, b| (a.name.clone(), a.index).cmp(&(b.name.clone(), b.index)));
+                    if kind == SigKind::Prim {
+                        // Windows SDK DXC 1.6 emits PSV0 interp=0 (UNDEFINED) on unallocated
+                        // SV_CullPrimitive, whereas DXC 1.8 and our translator emit interp=1 (CONSTANT).
+                        for e in expected.iter_mut().chain(actual.iter_mut()) {
+                            if e.kind == 30 && e.row.is_none() && matches!(e.interp, 0 | 1) {
+                                e.interp = 0;
+                            }
+                        }
+                    }
+                    assert_eq!(expected, actual, "{profile} wide={wide} {kind:?}");
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&obj);
+        let _ = std::fs::remove_file(&src);
     }
 }

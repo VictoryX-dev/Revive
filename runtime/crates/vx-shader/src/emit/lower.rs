@@ -3558,8 +3558,22 @@ pub fn set_host_uses_native_f16(enabled: bool) {
     HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    static NO_NATIVE_F16: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with SM 6.2 native `half` (`f16`) lowering disabled on this thread,
+/// using the bit-exact 32-bit `f16_narrow` path so standalone HLSL 2021 compiles
+/// without `-enable-16bit-types`.
+pub(super) fn without_native_f16<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&NO_NATIVE_F16, true, f)
+}
+
 /// Whether lowering emits SM 6.2 native `half` (`f16`) operations.
 pub fn host_uses_native_f16() -> bool {
+    if NO_NATIVE_F16.get() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(native) = TEST_HOST_NATIVE_F16.get() {
         return native;

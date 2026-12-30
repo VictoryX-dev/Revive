@@ -532,4 +532,17 @@ export default {
   'Isolated to %LOCALAPPDATA%\\ReVIve\\data by default so other forks cannot overwrite settings.ini or saves.': 'Alapértelmezés szerint a %LOCALAPPDATA%\\ReVIve\\data mappába elkülönítve, hogy más forkok ne írhassák felül a settings.ini fájlt vagy a mentéseket.',
   "Isolated to %LOCALAPPDATA%\\ReVIve\\cache by default so other forks never contaminate ReVIve's pipeline or shader caches.": 'Alapértelmezés szerint a %LOCALAPPDATA%\\ReVIve\\cache mappába elkülönítve, hogy más forkok soha ne szennyezhessék a ReVIve pipeline- vagy shader-gyorsítótárát.',
   'Cleaned copied settings.ini for your GPU — your saves were kept and incompatible foreign overrides were reset to console parity (backup: settings.before-revive.bak).': 'A másolt settings.ini megtisztítva a videokártyádhoz — a mentéseid megmaradtak, a nem kompatibilis idegen felülbírálások pedig visszaálltak a konzolos alapra (biztonsági mentés: settings.before-revive.bak).',
+  // Play AOT DXC Shader Pack nudge & AMD GPU Services (AGS 6.3.1)
+  'AOT DXC Shader Pack not built yet': 'Az AOT DXC shader-csomag még nincs elkészítve',
+  'AOT DXC Shader Pack not built yet — recorded gameplay shaders are ready to compile with dxc -O3 for lower GPU register pressure and higher FPS.': 'Az AOT DXC shader-csomag még nincs elkészítve — a játék közben rögzített shaderek készen állnak a dxc -O3 fordításra az alacsonyabb GPU-regiszterterhelés és a magasabb FPS érdekében.',
+  'AOT DXC Shader Pack not built yet — recorded gameplay shaders are ready to compile with dxc -O3 for lower GPU register pressure and higher FPS (automatically fetches verified DXC 1.8.2502 first).': 'Az AOT DXC shader-csomag még nincs elkészítve — a játék közben rögzített shaderek készen állnak a dxc -O3 fordításra az alacsonyabb GPU-regiszterterhelés és a magasabb FPS érdekében (előbb automatikusan letölti az ellenőrzött DXC 1.8.2502-t).',
+  'Compile shader-pack.bin from recorded shaders in Warm-up.': 'A shader-pack.bin lefordítása a rögzített shaderekből a Bemelegítésben.',
+  'Fetches and SHA-256-verifies Microsoft DirectXShaderCompiler v1.8.2502, then builds shader-pack.bin.': 'Letölti és SHA-256 ellenőrzésnek veti alá a Microsoft DirectXShaderCompiler v1.8.2502 verziót, majd elkészíti a shader-pack.bin fájlt.',
+  'AMD GPU Services (AGS)': 'AMD GPU Services (AGS)',
+  'Install AMD AGS': 'AMD AGS telepítése',
+  'Ready · v6.3.1': 'Kész · v6.3.1',
+  'Optional': 'Opcionális',
+  'Downloading…': 'Letöltés…',
+  'amd_ags_x64.dll active · native Radeon DX12 device & intrinsics': 'amd_ags_x64.dll aktív · natív Radeon DX12 eszköz és intrinsicek',
+  'Optional · native Radeon DX12 device & shader intrinsics': 'Opcionális · natív Radeon DX12 eszköz és shader-intrinsicek',
 };

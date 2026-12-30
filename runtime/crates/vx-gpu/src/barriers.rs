@@ -1392,8 +1392,8 @@ impl Read {
         if depth_unordered
             && !zeros
             && (r.layout[0] == LAYOUT_UNDEFINED
-                || r.layout[1] == LAYOUT_UNDEFINED
-                || (r.flags & BARRIER_FLAG_DISCARD) != 0)
+                || (r.flags & BARRIER_FLAG_DISCARD) != 0
+                || (!copy.pooled() && r.layout[1] == LAYOUT_UNDEFINED))
             && !matches!(r.layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26)
         {
             self.undef_depths.push((at, r.sub));

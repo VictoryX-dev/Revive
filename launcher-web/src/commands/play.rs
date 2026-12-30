@@ -18,32 +18,109 @@ use crate::settings::{ConsoleChoice, DisplayChoice};
 fn why_rows(c: &Core) -> Vec<Value> {
     let mut out = Vec::new();
     let tune = crate::recommend::auto_tune(&c.hw, &c.d.facts);
-    let get = |k: &str| tune.settings.iter().find(|(x, _)| *x == k).map(|(_, v)| *v).unwrap_or("default");
+    let get = |k: &str| {
+        tune.settings
+            .iter()
+            .find(|(x, _)| *x == k)
+            .map(|(_, v)| *v)
+            .unwrap_or("default")
+    };
     let scale = match get("upscaler") {
         "off" => "Game upscaling from two thirds resolution".to_owned(),
-        u => format!("{} · {}", crate::gamepage::pretty_choice(u), crate::gamepage::pretty_choice(get("upscaler_mode"))),
+        u => format!(
+            "{} · {}",
+            crate::gamepage::pretty_choice(u),
+            crate::gamepage::pretty_choice(get("upscaler_mode"))
+        ),
     };
     if let Some(g) = c.hw.gpu() {
-        out.push(json!(["Graphics", format!("{} · {}", g.name, hw::gib(g.dedicated_vram)), scale, true]));
+        out.push(json!([
+            "Graphics",
+            format!("{} · {}", g.name, hw::gib(g.dedicated_vram)),
+            scale,
+            true
+        ]));
     } else {
-        out.push(json!(["Graphics", "No graphics card found", "Settings unchanged", false]));
+        out.push(json!([
+            "Graphics",
+            "No graphics card found",
+            "Settings unchanged",
+            false
+        ]));
         return out;
     }
-    out.push(json!(["Processor", format!("{} cores, {} threads", c.hw.cpu.physical_cores, c.hw.cpu.logical_processors),
-        format!("Target {} fps without frame generation", tune.fps), true]));
-    out.push(json!(["Memory", hw::gib(c.hw.memory.total_bytes),
-        format!("Textures · {}", get("texture_detail")), true]));
+    out.push(json!([
+        "Processor",
+        format!(
+            "{} cores, {} threads",
+            c.hw.cpu.physical_cores, c.hw.cpu.logical_processors
+        ),
+        format!("Target {} fps without frame generation", tune.fps),
+        true
+    ]));
+    out.push(json!([
+        "Memory",
+        hw::gib(c.hw.memory.total_bytes),
+        format!("Textures · {}", get("texture_detail")),
+        true
+    ]));
     if let Some(m) = c.hw.monitor {
-        out.push(json!(["Screen", format!("{}x{} · {} Hz", m.width, m.height, m.refresh_hz),
-            format!("Output · {}", get("resolution")), true]));
+        out.push(json!([
+            "Screen",
+            format!("{}x{} · {} Hz", m.width, m.height, m.refresh_hz),
+            format!("Output · {}", get("resolution")),
+            true
+        ]));
     }
-    out.push(json!(["Console", if tune.series_s { "Series S" } else { "Series X" },
-        format!("Global illumination · {}", get("global_illumination_quality")), true]));
+    out.push(json!([
+        "Console",
+        if tune.series_s { "Series S" } else { "Series X" },
+        format!("Global illumination · {}", get("global_illumination_quality")),
+        true
+    ]));
     out
+}
+
+fn poll_ags_install(c: &mut Core) {
+    if let Some(outcome) = c.sdk_installer.poll_ags_completed() {
+        match outcome {
+            crate::sdk_install::AgsOutcome::Installed { .. } => {
+                c.say(format!("Installed {}.", crate::sdk_install::AGS_TOAST_NAME), "ok");
+            }
+            crate::sdk_install::AgsOutcome::Cancelled => {
+                c.say(format!("Cancelled {} download.", crate::sdk_install::AGS_NAME), "info");
+            }
+            crate::sdk_install::AgsOutcome::Failed { error } => {
+                c.say(
+                    format!("{} install failed: {error}", crate::sdk_install::AGS_NAME),
+                    "err",
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn shader_pack_nudge_state(
+    has_catalogue: bool,
+    pack_info: &crate::preparation::ShaderPackInfo,
+    preparing: bool,
+    running: bool,
+    dxc_found: bool,
+) -> Value {
+    let pack_entries = if pack_info.valid {
+        pack_info.entries.unwrap_or(0)
+    } else {
+        0
+    };
+    json!({
+        "show": has_catalogue && pack_entries == 0 && !preparing && !running,
+        "dxc_ready": dxc_found,
+    })
 }
 
 pub fn view(c: &mut Core) -> Value {
     c.poll_sdk_install();
+    poll_ags_install(c);
     if !c.running() && !c.copying() && !c.preparing() && !c.game_page.dirty() {
         c.reconcile_game_settings();
     }
@@ -70,19 +147,26 @@ pub fn view(c: &mut Core) -> Value {
     let ready = blockers.is_empty();
     let detected = c.user.detected_at.is_some();
     let played_once = c.state.launches > 0;
-    let fresh = !detected && !played_once && !c.game_page.dirty()
+    let fresh = !detected
+        && !played_once
+        && !c.game_page.dirty()
         && crate::core::first_tune(&c.hw, &c.user, &c.state, &c.d).is_some();
     let desc1 = if ready {
         "Found: the launcher knows where your game is.".to_owned()
     } else if found {
-        format!("The game is found, but: {}.", blockers.first().cloned().unwrap_or_default())
+        format!(
+            "The game is found, but: {}.",
+            blockers.first().cloned().unwrap_or_default()
+        )
     } else {
         format!("Choose {} in your own copy of the game.", crate::settings::GAME_EXE)
     };
     let runs = c.runs();
     let played = crate::runs::play_time(runs);
     // Only the run stamps cross the bridge. A page refresh never parses the logs.
-    let sessions: Vec<_> = runs.iter().take(RECENT_RUNS)
+    let sessions: Vec<_> = runs
+        .iter()
+        .take(RECENT_RUNS)
         .map(|r| json!({"started": r.started, "modified": r.last_write}))
         .collect();
     let last = runs.first().map(|r| {
@@ -101,7 +185,11 @@ pub fn view(c: &mut Core) -> Value {
     });
     let tune = crate::recommend::auto_tune(&c.hw, &c.d.facts);
     let u = &c.user;
-    let console = if tune.series_s { ConsoleChoice::SeriesS } else { ConsoleChoice::SeriesX };
+    let console = if tune.series_s {
+        ConsoleChoice::SeriesS
+    } else {
+        ConsoleChoice::SeriesX
+    };
     let rec_console = (u.console != console).then_some(if tune.series_s { "Series S" } else { "Series X" });
     let rec_cap = (u.frame_rate != tune.fps).then(|| format!("{} fps", tune.fps));
     let frame_rates: Vec<Value> = crate::settings::FRAME_RATES
@@ -115,11 +203,29 @@ pub fn view(c: &mut Core) -> Value {
     let why_list = why_rows(c);
     let hardware = super::warmup::hardware_and_optimizations(c);
     let seeds = super::warmup::session_seeds_view(c);
-    let sdk_downloads = c.sdk_bundles_view();
+    let mut sdk_downloads = c.sdk_bundles_view();
+    let vendor_id = c.hw.gpu().map_or(c.game_page.vendor, |g| g.vendor_id);
+    let global_blocked = sdk_downloads["blocked"].as_str().map(str::to_owned);
+    let ags_bundle = crate::sdk_install::ags_bundle_view(
+        c.runtime_dir().as_deref(),
+        &crate::settings::local_appdata(),
+        c.env_path("REVIVE_AGS_PATH").as_deref(),
+        vendor_id,
+        c.game_page.all_cards,
+        global_blocked.as_deref(),
+    );
+    if let Some(arr) = sdk_downloads["bundles"].as_array_mut() {
+        arr.push(ags_bundle);
+    }
+    let has_catalogue = c.has_effective_shader_catalogue();
+    let pack_info = crate::preparation::inspect_shader_pack(&c.effective_cache_dir());
+    let dxc_found = hardware["shader_pack"]["dxc_available"].as_bool().unwrap_or(false);
+    let shader_pack_nudge = shader_pack_nudge_state(has_catalogue, &pack_info, c.preparing(), running, dxc_found);
     json!({
         "preparing": c.preparing(),
         "copying": c.copying(),
         "sdk_downloads": sdk_downloads,
+        "shader_pack_nudge": shader_pack_nudge,
         "title": if c.preparing() { "Preparing pipelines" } else if running { "Game running" } else if !ready { "Almost ready" } else { "Ready to play" },
         "running": running,
         "game_line": game_line,
@@ -205,7 +311,14 @@ pub fn play_view(app: State<App>, h: AppHandle) -> Value {
 /// Step 1: the game's executable, picked in a file dialog.
 #[tauri::command(async)]
 pub fn pick_game_exe(app: State<App>, h: AppHandle) -> Value {
-    let start = with(&app, &h, |c| c.d.facts.paths.game_exe.as_deref().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+    let start = with(&app, &h, |c| {
+        c.d.facts
+            .paths
+            .game_exe
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+    });
     let mut dlg = rfd::FileDialog::new()
         .set_title(format!("Choose your game's {}", crate::settings::GAME_EXE))
         .add_filter("The game", &["exe"]);
@@ -251,6 +364,29 @@ pub fn set_launch(c: &mut Core, what: &str, value: &str) -> Result<(), String> {
                 .find(|d| display_word(**d) == value)
                 .ok_or("unknown window")?
         }
+        "sdk_install" if crate::sdk_install::is_ags_id(value) => {
+            c.poll_sdk_install();
+            poll_ags_install(c);
+            if c.running() {
+                return Err("Close the game before installing SDK files.".into());
+            }
+            if c.preparing() {
+                return Err("Wait for pipeline preparation to finish before installing SDK files.".into());
+            }
+            if c.sdk_installer.is_active() {
+                return Err("Another SDK download is already in progress.".into());
+            }
+            let target = crate::sdk_install::resolve_ags_target_dir(
+                c.runtime_dir().as_deref(),
+                &crate::settings::local_appdata(),
+                c.env_path("REVIVE_AGS_PATH").as_deref(),
+            )?;
+            c.preparation.disarm_play();
+            c.sdk_installer.start_ags(target, c.wake.clone())?;
+        }
+        "sdk_cancel" => {
+            c.cancel_sdk_install();
+        }
         _ => return Err(format!("unknown launch option {what}")),
     }
     Ok(())
@@ -283,10 +419,13 @@ pub fn run_performance(app: State<App>, h: AppHandle, started: u64) -> Result<Op
         if c.running() {
             return None;
         }
-        c.runs().iter().take(RECENT_RUNS)
+        c.runs()
+            .iter()
+            .take(RECENT_RUNS)
             .find(|r| r.started == started)
             .map(|r| r.path.clone())
-    }).ok_or_else(|| "Session unavailable.".to_owned())?;
+    })
+    .ok_or_else(|| "Session unavailable.".to_owned())?;
     let Some(p) = crate::performance::read(&path).map_err(|_| "Session unreadable.".to_owned())? else {
         return Ok(None);
     };
@@ -306,7 +445,6 @@ pub fn run_performance(app: State<App>, h: AppHandle, started: u64) -> Result<Op
 pub fn game_output(app: State<App>, h: AppHandle) -> Vec<String> {
     with(&app, &h, |c| c.game_log.clone())
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // The game's own art: its splash picture and square icon, read at run time from the user's game
@@ -332,7 +470,11 @@ fn base64(bytes: &[u8]) -> String {
             | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
             | u32::from(*chunk.get(2).unwrap_or(&0));
         for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            out.push(if i <= chunk.len() { ABC[(n >> shift) as usize & 63] as char } else { '=' });
+            out.push(if i <= chunk.len() {
+                ABC[(n >> shift) as usize & 63] as char
+            } else {
+                '='
+            });
         }
     }
     out
@@ -359,14 +501,21 @@ fn splash_urls(p: &Path) -> Option<(String, String)> {
     } else {
         img
     };
-    let small = banner.resize(480, u32::MAX, FilterType::Triangle).blur(14.0).brighten(-38);
+    let small = banner
+        .resize(480, u32::MAX, FilterType::Triangle)
+        .blur(14.0)
+        .brighten(-38);
     Some((jpeg_url(&banner, 85)?, jpeg_url(&small, 80)?))
 }
 
 /// The square icon, at most 128 px, PNG (it may be transparent).
 fn logo_url(p: &Path) -> Option<String> {
     let img = image::open(p).ok()?;
-    let img = if img.width() > 128 || img.height() > 128 { img.resize(128, 128, FilterType::Lanczos3) } else { img };
+    let img = if img.width() > 128 || img.height() > 128 {
+        img.resize(128, 128, FilterType::Lanczos3)
+    } else {
+        img
+    };
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).ok()?;
     Some(format!("data:image/png;base64,{}", base64(&out.into_inner())))
@@ -416,11 +565,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("revive-art-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let splash = dir.join("splash.png");
-        image::RgbaImage::from_fn(2000, 1000, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255]))
-            .save(&splash)
-            .unwrap();
+        image::RgbaImage::from_fn(2000, 1000, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255])
+        })
+        .save(&splash)
+        .unwrap();
         let logo = dir.join("logo.png");
-        image::RgbaImage::from_pixel(480, 480, image::Rgba([200, 40, 60, 128])).save(&logo).unwrap();
+        image::RgbaImage::from_pixel(480, 480, image::Rgba([200, 40, 60, 128]))
+            .save(&logo)
+            .unwrap();
         let (banner, backdrop) = splash_urls(&splash).unwrap();
         assert!(banner.starts_with("data:image/jpeg;base64,") && backdrop.starts_with("data:image/jpeg;base64,"));
         assert!(backdrop.len() < banner.len(), "the backdrop is the small copy");
@@ -441,5 +594,53 @@ mod tests {
         for c in [ConsoleChoice::Auto, ConsoleChoice::SeriesX, ConsoleChoice::SeriesS] {
             assert_eq!(ConsoleChoice::parse(console_word(c)), Some(c));
         }
+    }
+
+    #[test]
+    fn shader_pack_nudge_triggers_when_catalogue_exists_and_pack_is_missing_or_empty() {
+        let missing = crate::preparation::ShaderPackInfo::default();
+        let empty_128b = crate::preparation::ShaderPackInfo {
+            present: true,
+            valid: true,
+            bytes: 128,
+            entries: Some(0),
+        };
+        let corrupt = crate::preparation::ShaderPackInfo {
+            present: true,
+            valid: false,
+            bytes: 128,
+            entries: None,
+        };
+        let built = crate::preparation::ShaderPackInfo {
+            present: true,
+            valid: true,
+            bytes: 18_400_000,
+            entries: Some(342),
+        };
+
+        // Recorded shaders + missing/empty(entries=0)/corrupt pack -> show nudge!
+        for info in [&missing, &empty_128b, &corrupt] {
+            let n = shader_pack_nudge_state(true, info, false, false, true);
+            assert_eq!(n["show"], true, "{info:?}");
+            assert_eq!(n["dxc_ready"], true);
+        }
+        let no_dxc = shader_pack_nudge_state(true, &empty_128b, false, false, false);
+        assert_eq!(no_dxc["show"], true);
+        assert_eq!(no_dxc["dxc_ready"], false);
+
+        // Hidden when no catalogue yet, when pack already has entries > 0, or while preparing / running.
+        assert_eq!(
+            shader_pack_nudge_state(false, &empty_128b, false, false, true)["show"],
+            false
+        );
+        assert_eq!(shader_pack_nudge_state(true, &built, false, false, true)["show"], false);
+        assert_eq!(
+            shader_pack_nudge_state(true, &empty_128b, true, false, true)["show"],
+            false
+        );
+        assert_eq!(
+            shader_pack_nudge_state(true, &empty_128b, false, true, true)["show"],
+            false
+        );
     }
 }

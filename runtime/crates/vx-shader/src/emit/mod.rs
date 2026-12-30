@@ -115,7 +115,9 @@ mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod hlsl_aot;
-pub use hlsl_aot::{AotHlslProgram, translate_aot_hlsl, translate_aot_hlsl_container};
+pub use hlsl_aot::{
+    AotHlslProgram, align_aot_signatures, translate_aot_hlsl, translate_aot_hlsl_container,
+};
 mod interphigh;
 mod lower;
 /// `REVIVE_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.

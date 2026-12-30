@@ -25,7 +25,7 @@ pub(crate) struct SigElement {
 }
 
 impl SigElement {
-    fn system_value(&self) -> u32 {
+    pub(super) fn system_value(&self) -> u32 {
         match self.kind {
             1 => 6,  // vertex id
             2 => 8,  // instance id
@@ -393,6 +393,29 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
         .iter()
         .chain(tail[..tail_len].as_chunks::<64>().0)
     {
+        md5_block(&mut state, block);
+    }
+    let mut out = [0; 16];
+    for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        o.copy_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// Standard RFC 1321 MD5 digest (used in the DXBC `HASH` part for DXIL bitcode).
+pub(crate) fn md5_plain(data: &[u8]) -> [u8; 16] {
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        md5_block(&mut state, block);
+    }
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64) << 3;
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_le_bytes());
+    for block in tail[..tail_len].as_chunks::<64>().0 {
         md5_block(&mut state, block);
     }
     let mut out = [0; 16];

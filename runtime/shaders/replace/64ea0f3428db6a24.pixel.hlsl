@@ -1,7 +1,5 @@
-// 64ea0f3428db6a24, pixel: PS_PropFoliageDeferredTo_GBuffer_490a951c_Wrapped
+// 64ea0f3428db6a24, pixel: rigid prop foliage deferred G-buffer shader.
 // Adapted from skuza-oss/vodka (GPL-3.0-or-later).
-// Paired with mesh shader adc5c689b0552cc2 (MS_VS_PropFoliageDeferred).
-#define FOLIAGE_JITTER_TABLE_B_OFF  192u
-#define FOLIAGE_CAM_CBV_TABLE_B_OFF 320u
+// Paired with mesh shader adc5c689b0552cc2; table 1 camera CBV entry 10, jitter SRV entry 6.
 #include "view_heap_layout.hlsli"
 #include "prop_foliage_gbuffer.hlsli"

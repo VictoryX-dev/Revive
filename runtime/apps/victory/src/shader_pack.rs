@@ -48,7 +48,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -239,25 +239,40 @@ fn first_emittable<T: Copy + Sync>(
     (taken, passed)
 }
 
-/// Maximum generated HLSL source bytes eligible for AOT DXC `-O3` packing.
-/// Larger structured/switch lifts tend to trigger multi-megabyte loop-unroll
-/// expansion in DXC and multi-minute driver PSO compilation stalls.
+/// Maximum generated HLSL source bytes eligible for AOT DXC `-O3` packing on
+/// compute and pixel stages. Larger structured/switch lifts tend to trigger
+/// multi-megabyte loop-unroll expansion in DXC and multi-minute driver PSO
+/// compilation stalls.
 const MAX_AOT_HLSL_BYTES: usize = 320 * 1024;
+
+/// Maximum generated HLSL source bytes eligible for AOT DXC `-O3` packing on
+/// vertex (`vs_6_6`) and mesh (`ms_6_6`) stages. Straight-line / bounded mesh
+/// lifts (e.g. multi-attribute skinning / geometry meshlets) routinely exceed
+/// 320 KiB of HLSL text while compiling under [`DXC_LIMIT`] to compact `<128 KiB`
+/// DXIL containers still gated by [`MAX_PACKED_DXIL_BYTES`].
+const MAX_AOT_VS_MS_HLSL_BYTES: usize = 1280 * 1024;
 
 /// Maximum compiled DXIL container bytes accepted into `shader-pack.bin`.
 /// Keeps multi-megabyte DXC `-O3` unroll explosions out of driver PSO creation
 /// and GPU instruction caches.
 const MAX_PACKED_DXIL_BYTES: usize = 256 * 1024;
 
-/// Whether the translator writes a candidate's program as compact, fully
-/// promoted HLSL (zero `t252` / `t253` raw descriptor-table fallback).
-/// Unpromoted `t252` / `t253` lifts lose `vx-shader`'s SGPR first-lane
-/// descriptor scalarization under DXC `-O3`, and sources exceeding
-/// [`MAX_AOT_HLSL_BYTES`] risk multi-megabyte loop-unroll expansion.
+/// Whether the translator writes a candidate's program as eligible AOT HLSL:
+/// - Compute and pixel programs must stay within [`MAX_AOT_HLSL_BYTES`] and have
+///   zero `t252` / `t253` raw descriptor-table fallback (where DXC `-O3` would
+///   lose `vx-shader`'s SGPR first-lane descriptor scalarization).
+/// - Vertex (`vs_6_6`) and mesh (`ms_6_6`) programs do not emit `heap_first_lane`
+///   scalarization and mesh shaders cap root parameters at 28 DWORDs (retaining
+///   `t252` alongside promoted SRVs), so they allow `t252` / `t253` up to
+///   [`MAX_AOT_VS_MS_HLSL_BYTES`].
 fn aot_eligible(aot: &emit::AotHlslProgram) -> bool {
-    aot.hlsl.len() <= MAX_AOT_HLSL_BYTES
-        && !aot.hlsl.contains("register(t252")
-        && !aot.hlsl.contains("register(t253")
+    if matches!(aot.profile, "vs_6_6" | "ms_6_6") {
+        aot.hlsl.len() <= MAX_AOT_VS_MS_HLSL_BYTES
+    } else {
+        aot.hlsl.len() <= MAX_AOT_HLSL_BYTES
+            && !aot.hlsl.contains("register(t252")
+            && !aot.hlsl.contains("register(t253")
+    }
 }
 
 fn emits(job: &Candidate) -> bool {
@@ -738,6 +753,162 @@ struct Tally {
     refused: usize,
 }
 
+/// Representative partner shaders recorded in `created-pipelines.bin` (`VICPSOS1`)
+/// for hardware graphics / mesh D3D12 PSO verification during pack compilation.
+const PIPELINES_FILE: &str = "created-pipelines.bin";
+const PIPELINES_TAG: &[u8; 8] = b"VICPSOS1";
+const MAX_PAIRED_CHECKS: usize = 2;
+
+/// Parses `created-pipelines.bin` (`VICPSOS1`) and returns up to
+/// [`MAX_PAIRED_CHECKS`] unique paired `(partner_hash, partner_pack_stage)`
+/// records for each `(hash, pack_stage)` appearing in a vertex+pixel or
+/// mesh+pixel pipeline.
+fn paired_partners(bytes: &[u8]) -> HashMap<(u64, u8), Vec<(u64, u8)>> {
+    let mut out: HashMap<(u64, u8), Vec<(u64, u8)>> = HashMap::new();
+    let Some(mut rest) = bytes.strip_prefix(PIPELINES_TAG.as_slice()) else {
+        return out;
+    };
+    let [Some(vs_id), Some(ps_id), Some(ms_id)] =
+        [pack::stage_id("vertex"), pack::stage_id("pixel"), pack::stage_id("mesh")]
+    else {
+        return out;
+    };
+    let map_cat_stage = |cat_stage: u8| match cat_stage {
+        0 => Some(vs_id),
+        1 => Some(ps_id),
+        7 => Some(ms_id),
+        _ => None,
+    };
+    let mut add_pair = |a: (u64, u8), b: (u64, u8)| {
+        let list = out.entry(a).or_default();
+        if list.len() < MAX_PAIRED_CHECKS && !list.contains(&b) {
+            list.push(b);
+        }
+    };
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let Some((body, after)) = after.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+            break;
+        };
+        rest = after;
+        let Some((&count, mut shaders)) = body.split_first() else {
+            continue;
+        };
+        let need = usize::from(count).saturating_mul(9);
+        if shaders.len() <= need {
+            // A valid record always carries the stream byte after its shader list.
+            continue;
+        }
+        let mut geom: Option<(u64, u8)> = None;
+        let mut pixel: Option<(u64, u8)> = None;
+        let mut ok = true;
+        for _ in 0..count {
+            let Some((&cat_stage, after_stage)) = shaders.split_first() else {
+                ok = false;
+                break;
+            };
+            let Some((hash_bytes, after_hash)) = after_stage.split_first_chunk::<8>() else {
+                ok = false;
+                break;
+            };
+            shaders = after_hash;
+            let hash = u64::from_le_bytes(*hash_bytes);
+            if let Some(pack_stage) = map_cat_stage(cat_stage) {
+                if pack_stage == ps_id {
+                    pixel = Some((hash, ps_id));
+                } else {
+                    geom = Some((hash, pack_stage));
+                }
+            }
+        }
+        if ok && let (Some(g), Some(p)) = (geom, pixel) {
+            add_pair(g, p);
+            add_pair(p, g);
+        }
+    }
+    out
+}
+
+/// Shared, lazily populated cache of partner stage translations for hardware
+/// paired-PSO checks against `created-pipelines.bin`.
+#[derive(Default)]
+struct PairedStages<'a> {
+    partners: HashMap<(u64, u8), Vec<(u64, u8)>>,
+    containers: HashMap<(u64, u8), &'a [u8]>,
+    /// Cached `(plain, lists)` translations for partner shaders so each partner
+    /// is translated at most once across all worker threads.
+    translated: Mutex<HashMap<(u64, u8), Option<Arc<Vec<HostShader>>>>>,
+}
+
+impl<'a> PairedStages<'a> {
+    fn load(pipelines_dir: &Path, containers: &HashMap<(u64, u8), &'a [u8]>) -> Self {
+        let partners = std::fs::read(pipelines_dir.join(PIPELINES_FILE))
+            .map(|bytes| paired_partners(&bytes))
+            .unwrap_or_default();
+        if partners.is_empty() {
+            return Self::default();
+        }
+        let needed: HashSet<(u64, u8)> = partners
+            .values()
+            .flatten()
+            .copied()
+            .filter(|k| containers.contains_key(k))
+            .collect();
+        let kept = needed
+            .into_iter()
+            .filter_map(|k| containers.get(&k).map(|&c| (k, c)))
+            .collect();
+        Self {
+            partners,
+            containers: kept,
+            translated: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn variants(&self, key: (u64, u8)) -> Option<Arc<Vec<HostShader>>> {
+        if let Some(cached) = self
+            .translated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return cached;
+        }
+        let container = self.containers.get(&key).copied();
+        let built = container.and_then(|raw| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut out = Vec::with_capacity(2);
+                if let Ok(plain) = emit::translate(raw) {
+                    out.push(plain);
+                }
+                if let Ok(lists) = emit::translate_with_lists(raw) {
+                    out.push(lists);
+                }
+                (!out.is_empty()).then(|| Arc::new(out))
+            }))
+            .ok()
+            .flatten()
+        });
+        let mut guard = self.translated.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key).or_insert_with(|| built.clone()).clone()
+    }
+}
+
+/// Hardware D3D12 PSO creation for a real `(geometry_stage, pixel_stage)` pair.
+fn paired_pipeline_of(
+    device: &Host,
+    shader: &HostShader,
+    partner: &HostShader,
+) -> Result<(), String> {
+    match (shader.stage, partner.stage) {
+        (HwStage::Vs, HwStage::Ps) => device.pipeline(shader, partner).map(drop),
+        (HwStage::Ms, HwStage::Ps) => device.mesh_pipeline(shader, partner).map(drop),
+        (HwStage::Ps, HwStage::Vs) => device.pipeline(partner, shader).map(drop),
+        (HwStage::Ps, HwStage::Ms) => device.mesh_pipeline(partner, shader).map(drop),
+        _ => Ok(()),
+    }
+}
+
 /// A pipeline of `shader` alone on the host, with a stub for the stage it
 /// needs beside it: what `translate --pipelines` makes of a translation.
 fn pipeline_of(device: &Host, stub_ps: &HostShader, shader: &HostShader) -> Result<(), String> {
@@ -757,6 +928,7 @@ fn build(
     dxc: &Path,
     scratch: &Path,
     device: Option<&(Host, HostShader)>,
+    paired: Option<&PairedStages<'_>>,
 ) -> Outcome {
     let aot = match emit::translate_aot_hlsl_container(job.container) {
         Ok(aot) => aot,
@@ -809,10 +981,18 @@ fn build(
     for path in [&source, &log].into_iter().chain(&outputs) {
         let _ = std::fs::remove_file(path);
     }
-    let [dxil_1m, dxil_2m]: [Vec<u8>; 2] = match compiled.map(TryInto::try_into) {
+    let [raw_1m, raw_2m]: [Vec<u8>; 2] = match compiled.map(TryInto::try_into) {
         Ok(Ok(builds)) => builds,
         Ok(Err(_)) => return Outcome::Skipped("dxc: not two builds".to_owned()),
         Err(why) => return Outcome::Skipped(why),
+    };
+    let dxil_1m = match emit::align_aot_signatures(&raw_1m, &lists.dxil) {
+        Ok(aligned) => aligned,
+        Err(why) => return Outcome::Refused(format!("portable build: signature alignment: {why}")),
+    };
+    let dxil_2m = match emit::align_aot_signatures(&raw_2m, &lists.dxil) {
+        Ok(aligned) => aligned,
+        Err(why) => return Outcome::Refused(format!("wide build: signature alignment: {why}")),
     };
     let max_dxil = dxil_1m.len().max(dxil_2m.len());
     if max_dxil > MAX_PACKED_DXIL_BYTES
@@ -850,6 +1030,31 @@ fn build(
                     "pipeline: none is made of the program alone, the {name} build is untried: {why}"
                 ),
             });
+        }
+    }
+    if let Some(paired) = paired
+        && let Some(partners) = paired.partners.get(&(job.hash, job.stage))
+    {
+        for &(partner_hash, partner_stage) in partners {
+            let Some(variants) = paired.variants((partner_hash, partner_stage)) else {
+                continue;
+            };
+            // Pick a partner variant (`plain` first, else `lists`) with which the
+            // baseline translation links and fits the D3D12 64-DWORD root signature.
+            let Some(partner) = variants
+                .iter()
+                .find(|p| paired_pipeline_of(device, &lists, p).is_ok())
+            else {
+                continue;
+            };
+            for (name, shader) in ["portable", "wide"].into_iter().zip(&placed) {
+                if let Err(why) = paired_pipeline_of(device, shader, partner) {
+                    let pstage = pack::stage_of(partner_stage).unwrap_or("stage");
+                    return Outcome::Refused(format!(
+                        "paired pipeline ({partner_hash:016x}.{pstage}): the host refuses the {name} build: {why}"
+                    ));
+                }
+            }
         }
     }
     match entry.pack() {
@@ -1028,6 +1233,7 @@ pub fn run(options: Options) -> Result<()> {
         |(), container| decoded(container),
     );
     let mut seen = HashSet::new();
+    let mut by_key: HashMap<(u64, u8), &[u8]> = HashMap::new();
     let mut out: BTreeMap<Left, usize> = BTreeMap::new();
     let mut candidates = Vec::new();
     for (&container, program) in containers.iter().zip(programs) {
@@ -1037,6 +1243,7 @@ pub fn run(options: Options) -> Result<()> {
         if !seen.insert((hash, stage)) {
             continue;
         }
+        by_key.insert((hash, stage), container);
         // Shaders explicitly pinned to `NoHoist` / `NoHoistWide` in `vx-shader`
         // avoid loop-invariant hoisting to protect hot-loop VGPR pressure.
         if emit::is_no_hoist_pinned(hash) {
@@ -1097,6 +1304,7 @@ pub fn run(options: Options) -> Result<()> {
     );
     say(&progress_line(0, total));
 
+    let paired = PairedStages::load(&pipelines, &by_key);
     let scratch = Scratch::new().context("making the folder the compiler works in")?;
     let _ = SCRATCH.set(scratch.0.clone());
     let done = Mutex::new(0usize);
@@ -1110,7 +1318,7 @@ pub fn run(options: Options) -> Result<()> {
             }
             // One program the translator or the emitter cannot stand costs that program, not the run.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                build(job, &dxc, &scratch.0, device.as_ref())
+                build(job, &dxc, &scratch.0, device.as_ref(), Some(&paired))
             }))
             .unwrap_or_else(|_| Outcome::Skipped("panic: see the lines before".to_owned()));
             // Said as it happens: a long run shows what it leaves out while it goes on.
@@ -1803,5 +2011,63 @@ mod tests {
             error_line(&error),
             "PACK error reading it: line one  line two"
         );
+    }
+
+    #[test]
+    fn vertex_and_mesh_aot_eligibility_allows_slot_tables_within_stage_budget() {
+        let prog = |profile: &'static str, hlsl: String| emit::AotHlslProgram {
+            profile,
+            hlsl,
+            cbvs: String::new(),
+            srvs: String::new(),
+            tsrvs: String::new(),
+            tuavs: String::new(),
+        };
+        let with_t252 = "ByteAddressBuffer slot_tables : register(t252, space1);".to_owned();
+        // Compute & pixel reject raw t252/t253 fallback and cap at 320 KiB.
+        assert!(!aot_eligible(&prog("cs_6_6", with_t252.clone())));
+        assert!(!aot_eligible(&prog("ps_6_6", with_t252.clone())));
+        assert!(aot_eligible(&prog("cs_6_6", "x".repeat(MAX_AOT_HLSL_BYTES))));
+        assert!(!aot_eligible(&prog("cs_6_6", "x".repeat(MAX_AOT_HLSL_BYTES + 1))));
+
+        // Vertex & mesh allow t252/t253 and cap at MAX_AOT_VS_MS_HLSL_BYTES (1280 KiB).
+        assert!(aot_eligible(&prog("vs_6_6", with_t252.clone())));
+        assert!(aot_eligible(&prog("ms_6_6", with_t252)));
+        assert!(aot_eligible(&prog("ms_6_6", "x".repeat(MAX_AOT_VS_MS_HLSL_BYTES))));
+        assert!(!aot_eligible(&prog("ms_6_6", "x".repeat(MAX_AOT_VS_MS_HLSL_BYTES + 1))));
+    }
+
+    #[test]
+    fn paired_partners_extracts_unique_vertex_and_mesh_pixel_pairs() {
+        let [vs, ps, ms] = ["vertex", "pixel", "mesh"].map(|s| pack::stage_id(s).unwrap());
+        let mut bytes = PIPELINES_TAG.to_vec();
+        let mut push_record = |shaders: &[(u8, u64)]| {
+            let mut body = vec![shaders.len() as u8];
+            for &(cat_stage, hash) in shaders {
+                body.push(cat_stage);
+                body.extend_from_slice(&hash.to_le_bytes());
+            }
+            body.push(0); // stream flag
+            bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&body);
+        };
+        // VS 0x10 paired with PS 0x20 (twice -> deduplicated), PS 0x21, PS 0x22 (capped at 2).
+        push_record(&[(0, 0x10), (1, 0x20)]);
+        push_record(&[(0, 0x10), (1, 0x20)]);
+        push_record(&[(0, 0x10), (1, 0x21)]);
+        push_record(&[(0, 0x10), (1, 0x22)]);
+        // MS 0x30 paired with PS 0x20, plus a depth-only MS 0x31 with no pixel shader.
+        push_record(&[(7, 0x30), (1, 0x20)]);
+        push_record(&[(7, 0x31)]);
+        // Truncated trailing record is ignored safely.
+        bytes.extend_from_slice(&999u32.to_le_bytes());
+        bytes.extend_from_slice(&[2, 0]);
+
+        let map = paired_partners(&bytes);
+        assert_eq!(map[&(0x10, vs)], vec![(0x20, ps), (0x21, ps)]);
+        assert_eq!(map[&(0x30, ms)], vec![(0x20, ps)]);
+        assert_eq!(map[&(0x20, ps)], vec![(0x10, vs), (0x30, ms)]);
+        assert!(!map.contains_key(&(0x31, ms)));
+        assert!(paired_partners(b"NOT_PSOS").is_empty());
     }
 }

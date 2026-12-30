@@ -490,6 +490,21 @@ impl Twin {
             .get_or_init(|| self.plane_desc.as_ref().and_then(plane_twin_texture))
             .as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(colour: std::sync::Arc<HostTexture>) -> Self {
+        TWINS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            colour,
+            through: None,
+            through_rows: Vec::new().into_boxed_slice(),
+            plane: std::sync::OnceLock::new(),
+            plane_desc: None,
+            plane_asked: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            asked: Default::default(),
+        }
+    }
 }
 
 /// `REVIVE_TWIN_TRIM` (on by default; `0`, `off`, `false` or `no` as before): the twin
@@ -515,7 +530,7 @@ pub(crate) fn twin_sync() -> bool {
     crate::perf_flags::env_bool_words(&ON, "REVIVE_TWIN_SYNC", "depth twins: no copy into a twin that still matches")
 }
 
-/// `REVIVE_TWIN_PREDICATE` (opt-in `1`/`on`/`true`/`yes`; off by default):
+/// `REVIVE_TWIN_PREDICATE` (on by default; `0`, `off`, `false` or `no` disables):
 /// non-skipped copies of a depth texture into its twin record D3D12
 /// `SetPredication` over an upload-scratch `u64`, patched at `Host::submit`
 /// when an earlier list on the same queue already left the twin matching.
@@ -525,19 +540,14 @@ pub(crate) fn twin_predicate() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = vx_core::switch::on("REVIVE_TWIN_PREDICATE");
-        if on {
-            tracing::info!(
-                on,
-                "depth twins: submission-time SetPredication enabled for cross-list twin_in copies"
-            );
-        }
-        on
-    })
+    crate::perf_flags::env_bool_words(
+        &ON,
+        "REVIVE_TWIN_PREDICATE",
+        "depth twins: submission-time SetPredication for cross-list twin_in copies",
+    )
 }
 
-/// `REVIVE_TWIN_OVERWRITE_SKIP` (opt-in `1`/`on`/`true`/`yes`; off by default):
+/// `REVIVE_TWIN_OVERWRITE_SKIP` (on by default; `0`, `off`, `false` or `no` disables):
 /// defers `depth -> twin` (`twin_in`) copies until first use and elides them
 /// when the depth subresource remained undefined since a non-zeroed
 /// `LAYOUT_UNDEFINED` / `DISCARD` barrier or is immediately overwritten by a
@@ -549,16 +559,11 @@ pub(crate) fn twin_overwrite_skip() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = vx_core::switch::on("REVIVE_TWIN_OVERWRITE_SKIP");
-        if on {
-            tracing::info!(
-                on,
-                "depth twins: elide twin_in on full-overwrite compute dispatch or undefined discard"
-            );
-        }
-        on
-    })
+    crate::perf_flags::env_bool_words(
+        &ON,
+        "REVIVE_TWIN_OVERWRITE_SKIP",
+        "depth twins: elide twin_in on full-overwrite compute dispatch or undefined discard",
+    )
 }
 
 #[cfg(test)]
@@ -2354,6 +2359,14 @@ impl HostTexture {
         let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
         own
+    }
+
+    #[cfg(test)]
+    pub(crate) fn own_for_test(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        rest: u32,
+    ) -> HostTexture {
+        HostTexture::own(texture, rest)
     }
 
     /// The host copy of a resource object at a loaded handle
@@ -4697,5 +4710,36 @@ mod readonly_placement_tests {
         assert_ne!(D3D12_BARRIER_LAYOUT_COPY_DEST.0, D3D12_RESOURCE_STATE_COPY_DEST.0);
 
         assert_eq!(crate::barriers::made_in(crate::barriers::LAYOUT_COPY_DEST, false), 8);
+    }
+
+    #[test]
+    fn twin_predicate_and_overwrite_skip_are_on_by_default_and_honor_test_overrides() {
+        use super::{
+            TWIN_OVERWRITE_SKIP_TEST, TWIN_PREDICATE_TEST, twin_overwrite_skip, twin_predicate,
+        };
+
+        let is_off = |var: &str| {
+            std::env::var(var)
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+        };
+        if !is_off("REVIVE_TWIN_PREDICATE") {
+            assert!(twin_predicate());
+        }
+        if !is_off("REVIVE_TWIN_OVERWRITE_SKIP") {
+            assert!(twin_overwrite_skip());
+        }
+        TWIN_PREDICATE_TEST.with(|c| c.set(Some(false)));
+        assert!(!twin_predicate());
+        TWIN_PREDICATE_TEST.with(|c| c.set(Some(true)));
+        assert!(twin_predicate());
+        TWIN_PREDICATE_TEST.with(|c| c.set(None));
+
+        TWIN_OVERWRITE_SKIP_TEST.with(|c| c.set(Some(false)));
+        assert!(!twin_overwrite_skip());
+        TWIN_OVERWRITE_SKIP_TEST.with(|c| c.set(Some(true)));
+        assert!(twin_overwrite_skip());
+        TWIN_OVERWRITE_SKIP_TEST.with(|c| c.set(None));
     }
 }

@@ -62,7 +62,7 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         null_waiters: AtomicU32::new(0),
-        submitted: AtomicU64::new(0),
+        submitted: AtomicU64::new(initial),
     });
     let hr = object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out);
     if poll_sleep() && hr == S_OK && !out.is_null() {
@@ -225,15 +225,15 @@ pub(crate) fn submitted(this: This, value: u64) {
     fence(this).submitted.fetch_max(value, Ordering::AcqRel);
 }
 
-/// `REVIVE_FENCE_POLL_SLEEP`: `1`, `on`, `true` or `yes`; read once. With
-/// it the title's fence poll sleeps on the fence (`vx_loader::fence_poll`,
+const POLL_SLEEP_SWITCH: &str = "REVIVE_FENCE_POLL_SLEEP";
+
+/// `REVIVE_FENCE_POLL_SLEEP`: on by default (`0`, `off`, `false`, `no` or
+/// empty restores the title's `Sleep(0)` spin); read once. With it the
+/// title's fence poll sleeps on the fence (`vx_loader::fence_poll`,
 /// [`wait_polled`]).
 pub fn poll_sleep() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("REVIVE_FENCE_POLL_SLEEP")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
+    *ON.get_or_init(|| vx_core::switch::on_unless_off(POLL_SLEEP_SWITCH))
 }
 
 /// Fences by the address of their value (with [`poll_sleep`] only).
@@ -250,9 +250,12 @@ fn register_polled(this: This) {
 
 /// The longest a title poll sleeps here, and the slice it sleeps in: the
 /// poll then tests the value itself, as it would after its `Sleep(0)`.
-const POLL_SLEEP_MOST: Duration = Duration::from_millis(2);
+/// `WakeByAddressAll` in [`set`] wakes `WaitOnAddress` in microseconds as
+/// soon as the GPU fence completes; the 1 ms slice is only a safety re-poll
+/// timeout.
+const POLL_SLEEP_MOST: Duration = Duration::from_millis(8);
 const POLL_SLEEP_SLICE_MS: u32 = 1;
-const POLL_SPIN_CHECKS: usize = 32;
+const POLL_SPIN_CHECKS: usize = 64;
 
 /// The title's fence poll (`vx_loader::fence_poll`): sleeps until the fence
 /// whose value is at `address` reaches `target`; true if it has. False at
@@ -607,8 +610,60 @@ mod tests {
             })
         };
         // Long enough that only the set ends it.
+        let started = Instant::now();
         assert_eq!(fence(f.ptr()).sleep_until(9, Duration::from_secs(10)), Polled::Slept { reached: true });
+        assert!(started.elapsed() < Duration::from_secs(1), "woken directly by WakeByAddressAll");
         setter.join().unwrap();
+    }
+
+    #[test]
+    fn poll_sleep_defaults_to_on_and_registers_new_fences() {
+        assert_eq!(POLL_SPIN_CHECKS, 64);
+        assert_eq!(POLL_SLEEP_SLICE_MS, 1);
+        if std::env::var_os(POLL_SLEEP_SWITCH).is_none()
+            && std::env::var_os("VICTORYX_FENCE_POLL_SLEEP").is_none()
+        {
+            assert!(poll_sleep(), "REVIVE_FENCE_POLL_SLEEP must be enabled by default");
+            let f = TestFence::new(11);
+            let addr = gpu_address(f.ptr()) as usize;
+            assert!(POLLED.read().contains_key(&addr), "new fences register automatically when poll_sleep is on");
+            assert!(wait_polled(addr as u64, 11));
+        }
+    }
+
+    #[test]
+    fn wake_by_address_wakes_polled_waiter_without_slice_oversleep() {
+        let f = Arc::new(TestFence::new(0));
+        // 16 rounds where the signaller fires 100 us after submission: if
+        // WaitOnAddress overslept a 1 ms or 15.6 ms timer tick on each round,
+        // 16 rounds would take >= 16..250 ms; direct WakeByAddressAll finishes
+        // in a few milliseconds total.
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let f_sig = Arc::clone(&f);
+        let ready_sig = Arc::clone(&ready);
+        let signaller = std::thread::spawn(move || {
+            ready_sig.wait();
+            for target in 1..=16u64 {
+                std::thread::sleep(Duration::from_micros(150));
+                set(f_sig.ptr(), target);
+            }
+        });
+        submitted(f.ptr(), 16);
+        ready.wait();
+        let total_start = Instant::now();
+        for target in 1..=16u64 {
+            assert_eq!(
+                fence(f.ptr()).sleep_until(target, Duration::from_secs(2)),
+                Polled::Slept { reached: true }
+            );
+        }
+        assert!(
+            total_start.elapsed() < Duration::from_millis(500),
+            "WakeByAddressAll must wake WaitOnAddress promptly: {:?}",
+            total_start.elapsed()
+        );
+        assert_eq!(fence(f.ptr()).null_waiters.load(Ordering::SeqCst), 0);
+        signaller.join().unwrap();
     }
 
     #[test]

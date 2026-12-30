@@ -532,4 +532,17 @@ export default {
   'Isolated to %LOCALAPPDATA%\\ReVIve\\data by default so other forks cannot overwrite settings.ini or saves.': 'Standardmäßig unter %LOCALAPPDATA%\\ReVIve\\data isoliert, damit andere Forks weder settings.ini noch Spielstände überschreiben können.',
   "Isolated to %LOCALAPPDATA%\\ReVIve\\cache by default so other forks never contaminate ReVIve's pipeline or shader caches.": 'Standardmäßig unter %LOCALAPPDATA%\\ReVIve\\cache isoliert, damit andere Forks ReVIves Pipeline- oder Shader-Caches nicht verunreinigen.',
   'Cleaned copied settings.ini for your GPU — your saves were kept and incompatible foreign overrides were reset to console parity (backup: settings.before-revive.bak).': 'Kopierte settings.ini für deine Grafikkarte bereinigt — deine Spielstände blieben erhalten und inkompatible Fremdeinstellungen wurden auf Konsolenstandard zurückgesetzt (Sicherung: settings.before-revive.bak).',
+  // Play AOT DXC Shader Pack nudge & AMD GPU Services (AGS 6.3.1)
+  'AOT DXC Shader Pack not built yet': 'AOT-DXC-Shader-Paket noch nicht erstellt',
+  'AOT DXC Shader Pack not built yet — recorded gameplay shaders are ready to compile with dxc -O3 for lower GPU register pressure and higher FPS.': 'AOT-DXC-Shader-Paket noch nicht erstellt — aufgezeichnete Spiel-Shader können jetzt mit dxc -O3 für geringeren GPU-Registerdruck und höhere FPS kompiliert werden.',
+  'AOT DXC Shader Pack not built yet — recorded gameplay shaders are ready to compile with dxc -O3 for lower GPU register pressure and higher FPS (automatically fetches verified DXC 1.8.2502 first).': 'AOT-DXC-Shader-Paket noch nicht erstellt — aufgezeichnete Spiel-Shader können jetzt mit dxc -O3 für geringeren GPU-Registerdruck und höhere FPS kompiliert werden (lädt zuvor automatisch das geprüfte DXC 1.8.2502 herunter).',
+  'Compile shader-pack.bin from recorded shaders in Warm-up.': 'shader-pack.bin unter Aufwärmen aus den aufgezeichneten Shadern kompilieren.',
+  'Fetches and SHA-256-verifies Microsoft DirectXShaderCompiler v1.8.2502, then builds shader-pack.bin.': 'Lädt Microsoft DirectXShaderCompiler v1.8.2502 herunter, prüft die SHA-256-Prüfsumme und erstellt anschließend shader-pack.bin.',
+  'AMD GPU Services (AGS)': 'AMD GPU Services (AGS)',
+  'Install AMD AGS': 'AMD AGS installieren',
+  'Ready · v6.3.1': 'Bereit · v6.3.1',
+  'Optional': 'Optional',
+  'Downloading…': 'Wird heruntergeladen…',
+  'amd_ags_x64.dll active · native Radeon DX12 device & intrinsics': 'amd_ags_x64.dll aktiv · natives Radeon-DX12-Gerät & Intrinsics',
+  'Optional · native Radeon DX12 device & shader intrinsics': 'Optional · natives Radeon-DX12-Gerät & Shader-Intrinsics',
 };

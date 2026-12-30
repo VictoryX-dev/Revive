@@ -346,6 +346,59 @@ use fold::{LIST_BARRIERS, LIST_COMMANDS, LIST_EMPTY};
 /// and the bytes.
 type CardFill = (ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
+/// Work item inside [`fold::PreludeWork::Fills`] when `REVIVE_FOLD_PRELUDES`
+/// coalesces late card fills and hoisted `NO_BUDGET` indirect clamps into a
+/// single prelude command list.
+enum PreludeOp {
+    Fill(CardFill),
+    Clamps(Vec<crate::indirect::Pass>),
+}
+
+/// Returns the inclusive last run index of the fence group containing `start`
+/// (bounded by the first run `>= start` where `ends_at_write(idx)` is true,
+/// or `total_runs - 1`).
+#[inline]
+fn fence_group_end(start: usize, total_runs: usize, mut ends_at_write: impl FnMut(usize) -> bool) -> usize {
+    for idx in start..total_runs {
+        if ends_at_write(idx) {
+            return idx;
+        }
+    }
+    total_runs.saturating_sub(1)
+}
+
+/// Whether a [`CardFill`] on `run_idx` reading `shadow_ptr` can be hoisted into
+/// an earlier prelude list within the same fence group: true iff no earlier run
+/// `0..run_idx` in this submission records any `Step::GpuWrite` on `shadow_ptr`.
+#[inline]
+fn can_hoist_card_fill_shadow(
+    gpu_writes: &FastMap<usize, Vec<(usize, usize, usize)>>,
+    run_idx: usize,
+    shadow_ptr: usize,
+) -> bool {
+    !gpu_writes
+        .get(&shadow_ptr)
+        .is_some_and(|writes| writes.iter().any(|&(l, _, _)| l < run_idx))
+}
+
+/// Whether a `HostList`'s upload-scratch `SetPredication` slots may be patched
+/// at submission time (`REVIVE_TWIN_PREDICATE`). Strictly requires detached
+/// asynchronous title submission (`late && !own`) plus unique first submission
+/// so standing/reused lists on synchronous `!late` (`Host::execute`) or
+/// duplicate runs in a single submission never mutate their scratch slots.
+#[inline]
+fn can_patch_twin_pred(
+    late: bool,
+    own: bool,
+    folded: bool,
+    elide: bool,
+    repeat_again: bool,
+    unique_here: bool,
+    first_submit: bool,
+) -> bool {
+    late && !own && !folded && !elide && !repeat_again && unique_here && first_submit
+}
+
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
 /// same offsets of the same buffer (the destinations are buffers of their
@@ -801,7 +854,9 @@ impl SparseCopyTracker {
             return SparseCopyWaitOutcome::ElidedAlreadyWaited(req);
         }
         if req <= completed_copy_fence {
-            *graphics_copy_waited = (*graphics_copy_waited).max(req);
+            if completed_copy_fence != u64::MAX {
+                *graphics_copy_waited = (*graphics_copy_waited).max(req);
+            }
             return SparseCopyWaitOutcome::ElidedCompleted(req);
         }
         *graphics_copy_waited = req;
@@ -3506,9 +3561,14 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                 .unwrap_or_else(|| format!("adapter #{idx}"));
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
-            let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+            let created =
+                if let Some(dev) = crate::ags::try_create_device(&adapter, D3D_FEATURE_LEVEL_12_0) {
+                    Ok(dev)
+                } else {
+                    let mut candidate: Option<ID3D12Device> = None;
+                    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
+                        .and_then(|()| candidate.ok_or_else(windows::core::Error::empty))
+                };
             let dev = match created {
                 Ok(dev) => dev,
                 Err(e) => {
@@ -3562,6 +3622,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     require_ray_queries(tier, allow_without);
     // Only the chosen adapter can set process-wide shader and driver policy.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    crate::ags::commit_selected_device(&device);
     if let Some(d) = desc {
         record_intel_adapter_policy(d.VendorId, d.DeviceId);
     }
@@ -9808,7 +9869,7 @@ impl Host {
         &self,
         queue: usize,
         number: u64,
-        work: &mut Vec<fold::PreludeWork<CardFill>>,
+        work: &mut Vec<fold::PreludeWork<PreludeOp>>,
         lists: &mut Vec<Option<ID3D12CommandList>>,
     ) -> bool {
         if work.is_empty() {
@@ -9834,21 +9895,23 @@ impl Host {
     /// Records `work` into `list` (open, of allocator kind `kind`) in its
     /// order, each item in a layer of the card's times, as the lists ahead
     /// of title lists record it without the fold ([`Host::sync_list`],
-    /// [`HostList::prelude`]); the host copies the fills read, to be held
-    /// with the list. Ported from `skuza-oss/vodka` (`record_prelude`,
-    /// GPL-3.0-or-later).
+    /// [`HostList::prelude`], [`Host::clamp_list`]); the host copies the fills
+    /// read, to be held with the list. Ported from `skuza-oss/vodka`
+    /// (`record_prelude`, GPL-3.0-or-later) and extended with fence-group fill
+    /// batching and hoisted indirect-clamp folding.
     fn record_prelude(
         list: &ID3D12GraphicsCommandList,
         kind: usize,
-        work: &mut Vec<fold::PreludeWork<CardFill>>,
+        work: &mut Vec<fold::PreludeWork<PreludeOp>>,
     ) -> Vec<std::sync::Arc<crate::shadow::Shadow>> {
         let mut held = Vec::new();
         let list7: Option<ID3D12GraphicsCommandList7> = work
             .iter()
             .any(|w| matches!(w, fold::PreludeWork::TitleBarriers(_)))
             .then(|| list.cast().unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})"))));
+        let is_compute = kind == crate::allocators::COMPUTE;
         // As `HostList::prelude` with the list's kind.
-        let read_state = if kind == crate::allocators::COMPUTE {
+        let read_state = if is_compute {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                 | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
                 | D3D12_RESOURCE_STATE_COPY_SOURCE
@@ -9856,50 +9919,67 @@ impl Host {
             D3D12_RESOURCE_STATE_GENERIC_READ
         };
         for item in work.drain(..) {
-            let name = match &item {
-                fold::PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
-                fold::PreludeWork::TitleBarriers(_) => "layer: title's barriers",
-                fold::PreludeWork::Fills(_) => "layer: preludes",
-            };
-            crate::cardzones::layer(list, false, name);
             match item {
                 fold::PreludeWork::Sync => {
+                    crate::cardzones::layer(list, false, "layer: title's waits for earlier work, recorded again");
                     // As the sync list: where the barrier interface is
                     // missing, nothing is recorded again.
                     let _ = crate::barriers::sync_on(list);
+                    crate::cardzones::layer_close(list);
                 }
                 fold::PreludeWork::TitleBarriers(batches) => {
+                    crate::cardzones::layer(list, false, "layer: title's barriers");
                     if let Some(list7) = &list7 {
                         crate::barriers::record_batches(list7, &batches);
                     }
+                    crate::cardzones::layer_close(list);
                 }
-                fold::PreludeWork::Fills(fills) => {
-                    // Behind what the flights' shaders wrote to the copies,
-                    // into the scratch chunks (in the common state, taken to
-                    // the copy state by the copy), which the lists' draws then
-                    // read; each chunk moved to the read state once.
-                    // SAFETY: an open list; the chunks are the title lists'
-                    // own until their reset and the copies are held with
-                    // the list.
-                    unsafe {
-                        uav_barriers_for(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
-                        let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                        for (chunk, at, shadow, from, len) in &fills {
-                            list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                            if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                                chunks.push(chunk);
+                fold::PreludeWork::Fills(ops) => {
+                    let mut op_iter = ops.into_iter().peekable();
+                    while let Some(op) = op_iter.next() {
+                        match op {
+                            PreludeOp::Fill(first_fill) => {
+                                crate::cardzones::layer(list, false, "layer: preludes");
+                                let mut fills = vec![first_fill];
+                                while matches!(op_iter.peek(), Some(PreludeOp::Fill(_))) {
+                                    if let Some(PreludeOp::Fill(f)) = op_iter.next() {
+                                        fills.push(f);
+                                    }
+                                }
+                                // Behind what the flights' shaders wrote to the copies,
+                                // into the scratch chunks (in the common state, taken to
+                                // the copy state by the copy), which the lists' draws then
+                                // read; each chunk moved to the read state once.
+                                // SAFETY: an open list; the chunks are the title lists'
+                                // own until their reset and the copies are held with
+                                // the list.
+                                unsafe {
+                                    uav_barriers_for(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
+                                    let mut chunks: Vec<&ID3D12Resource> = Vec::new();
+                                    for (chunk, at, shadow, from, len) in &fills {
+                                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                                        if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
+                                            chunks.push(chunk);
+                                        }
+                                    }
+                                    let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                                        .iter()
+                                        .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
+                                        .collect();
+                                    list.ResourceBarrier(&read);
+                                }
+                                held.extend(fills.into_iter().map(|(_, _, shadow, _, _)| shadow));
+                                crate::cardzones::layer_close(list);
+                            }
+                            PreludeOp::Clamps(passes) => {
+                                crate::cardzones::layer(list, false, "layer: indirect argument sanitizer");
+                                let _ = crate::indirect::record_hoisted_on(list, is_compute, &passes);
+                                crate::cardzones::layer_close(list);
                             }
                         }
-                        let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                            .iter()
-                            .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
-                            .collect();
-                        list.ResourceBarrier(&read);
                     }
-                    held.extend(fills.into_iter().map(|(_, _, shadow, _, _)| shadow));
                 }
             }
-            crate::cardzones::layer_close(list);
         }
         held
     }
@@ -10395,8 +10475,8 @@ impl Host {
                 }
                 return;
             }
-            crate::queue::WaitDecision::AlreadyCompleted { .. } => {
-                if !elide {
+            crate::queue::WaitDecision::AlreadyCompleted { completed } => {
+                if !elide && completed != u64::MAX {
                     waited[queue] = value;
                 }
                 COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
@@ -13007,8 +13087,12 @@ impl Host {
                 }
                 return;
             }
-            crate::queue::WaitDecision::AlreadyCompleted { .. } => {
-                self.tiles_waited.store(if elide { watermark } else { value }, Ordering::Relaxed);
+            crate::queue::WaitDecision::AlreadyCompleted { completed } => {
+                if elide {
+                    self.tiles_waited.store(watermark, Ordering::Relaxed);
+                } else if completed != u64::MAX {
+                    self.tiles_waited.store(value, Ordering::Relaxed);
+                }
                 if elide {
                     crate::submitcpu::queue_wait_elided_completed();
                 }
@@ -13266,7 +13350,8 @@ impl Host {
         };
         let Some((fence, value)) = mark else { return };
         // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        let done = unsafe { fence.GetCompletedValue() };
+        if done != u64::MAX && done >= value {
             if elide {
                 crate::submitcpu::queue_wait_elided_completed();
             }
@@ -13865,14 +13950,17 @@ impl Host {
             runs_unique,
             watched || dred_on(),
         );
-        let mut work: Vec<fold::PreludeWork<CardFill>> = Vec::new();
+        let mut work: Vec<fold::PreludeWork<PreludeOp>> = Vec::new();
         // `(run_index, can_patch_predicates, clear_all_due_to_repeated_work)` in execution order.
         let mut twin_pred_runs: smallvec::SmallVec<[(usize, bool, bool); 16]> = smallvec::SmallVec::new();
         // For the frame line: title lists folded, lists of ours that took
         // the work of more than one run.
         let (mut folded_lists, mut shared_preludes, mut work_runs) = (0usize, 0usize, 0usize);
+        // Pass 1: run deferred steps across all runs first so every run's
+        // `card_fills` is populated before Pass 2 inspects `next.has_card_fills()`
+        // or hoists fence-group card fills.
+        crate::submitzones::to(crate::submitzones::Place::Steps);
         for (i, list) in runs.iter().enumerate() {
-            crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -13901,7 +13989,11 @@ impl Host {
             }
             list.run_deferred(&mut batch);
             sendprep::prepared(i, runs.len());
-            crate::submitzones::to(crate::submitzones::Place::Preludes);
+        }
+        // Pass 2: fold barrier-only lists, hoist independent fence-group
+        // `card_fills`, fold hoisted indirect clamps, and assemble `lists`.
+        crate::submitzones::to(crate::submitzones::Place::Preludes);
+        for (i, list) in runs.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -13910,8 +14002,9 @@ impl Host {
             let writes_only = !released && elide_writes_only && Self::list_writes_only(list);
             let mut folded = false;
             let elide = if fold {
-                let fills = list.prelude_fills(&mut noted);
-                if sync || !fills.is_empty() {
+                let fills: Vec<PreludeOp> = list.prelude_fills(&mut noted).into_iter().map(PreludeOp::Fill).collect();
+                let had_fills = !fills.is_empty();
+                if sync || had_fills {
                     work_runs += 1;
                 }
                 fold::queue_prelude(&mut work, sync, fills);
@@ -13934,7 +14027,7 @@ impl Host {
                                     work
                                 },
                                 sync: repeat.again && repeat.syncs,
-                                fills: next.has_card_fills(),
+                                fills: next.has_card_fills() || next.has_hoisted_clamps.load(Ordering::Relaxed),
                             };
                             let skip = next.released()
                                 || (work == LIST_EMPTY
@@ -13956,12 +14049,48 @@ impl Host {
                     crate::hudless::submitted(list.take_hudless());
                     work_runs += 1;
                 }
-                if action.flush && self.flush_prelude(queue, this_submission, &mut work, &mut lists) {
-                    prelude_lists += 1;
-                    if work_runs > 1 {
-                        shared_preludes += 1;
+                let clamps_to_fold = if !released && action.send && list.has_hoisted_clamps.load(Ordering::Relaxed) {
+                    list.deferred().hoisted_clamps.clone()
+                } else {
+                    Vec::new()
+                };
+                if action.flush && (!work.is_empty() || !clamps_to_fold.is_empty()) {
+                    if action.send {
+                        let group_end = fence_group_end(i, runs.len(), |idx| late && runs[idx].ends_at_write());
+                        let mut hoisted_ops: Vec<PreludeOp> = Vec::new();
+                        for (j, later) in runs.iter().enumerate().take(group_end + 1).skip(i + 1) {
+                            let later_repeat = later.repeat();
+                            if later_repeat.again && later_repeat.syncs {
+                                break;
+                            }
+                            if later.released() {
+                                continue;
+                            }
+                            let taken = later.take_hoistable_prelude_fills(&mut noted, |shadow_ptr| {
+                                can_hoist_card_fill_shadow(&copies.gpu_writes, j, shadow_ptr)
+                            });
+                            if !taken.is_empty() {
+                                work_runs += 1;
+                                hoisted_ops.extend(taken.into_iter().map(PreludeOp::Fill));
+                            }
+                        }
+                        if !hoisted_ops.is_empty() {
+                            fold::queue_prelude(&mut work, false, hoisted_ops);
+                        }
                     }
-                    work_runs = 0;
+                    if !clamps_to_fold.is_empty() {
+                        if !sync && !had_fills && !action.folded {
+                            work_runs += 1;
+                        }
+                        fold::queue_prelude(&mut work, false, vec![PreludeOp::Clamps(clamps_to_fold)]);
+                    }
+                    if self.flush_prelude(queue, this_submission, &mut work, &mut lists) {
+                        prelude_lists += 1;
+                        if work_runs > 1 {
+                            shared_preludes += 1;
+                        }
+                        work_runs = 0;
+                    }
                 }
                 !action.send
             } else {
@@ -14006,7 +14135,8 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                if list.has_hoisted_clamps.load(Ordering::Relaxed)
+                if !fold
+                    && list.has_hoisted_clamps.load(Ordering::Relaxed)
                     && let Some(clamps) =
                         self.clamp_list(queue, this_submission, &list.deferred().hoisted_clamps)
                 {
@@ -14046,8 +14176,15 @@ impl Host {
                             .iter()
                             .enumerate()
                             .all(|(j, other)| j == i || !std::ptr::eq(*other, *list));
-                    let can_patch =
-                        !folded && !elide && !repeat.again && unique_here && first_submit;
+                    let can_patch = can_patch_twin_pred(
+                        late,
+                        own,
+                        folded,
+                        elide,
+                        repeat.again,
+                        unique_here,
+                        first_submit,
+                    );
                     twin_pred_runs.push((i, can_patch, false));
                 }
             }
@@ -15906,6 +16043,36 @@ impl HostList {
             FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
         }
         fills
+    }
+
+    /// Drains only those [`CardFill`] entries of `self` whose source shadow
+    /// satisfies `can_hoist(shadow_ptr)`, leaving any dependent fills in place
+    /// for `self`'s own prelude.
+    fn take_hoistable_prelude_fills(
+        &self,
+        noted: &mut PreludeNotes,
+        mut can_hoist: impl FnMut(usize) -> bool,
+    ) -> Vec<CardFill> {
+        let mut guard = self.card_fills.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        let mut hoisted = Vec::new();
+        let mut idx = 0;
+        while idx < guard.len() {
+            let shadow_ptr = std::sync::Arc::as_ptr(&guard[idx].2) as usize;
+            if can_hoist(shadow_ptr) {
+                let item = guard.remove(idx);
+                noted.read.push(shadow_ptr);
+                hoisted.push(item);
+            } else {
+                idx += 1;
+            }
+        }
+        if !hoisted.is_empty() && guard.is_empty() {
+            FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+        }
+        hoisted
     }
 
     /// The level of [`HostList::work`] (`crate::host::fold`).
@@ -26657,5 +26824,1117 @@ mod twin_sync_tests {
         // while subsequent unpredicated copy after `SetPredication(None, ...)` always executes!
         assert_eq!(run_case(false), [0x1111_1111, 0x2222_2222]);
         assert_eq!(run_case(true), [0x9999_9999, 0x2222_2222]);
+    }
+
+    #[test]
+    fn can_patch_twin_pred_rejects_synchronous_reuse_and_duplicates() {
+        assert!(can_patch_twin_pred(true, false, false, false, false, true, true));
+        // `!late` synchronous path (`Host::execute`) keeps `&HostList` attached across re-submissions.
+        assert!(!can_patch_twin_pred(false, false, false, false, false, true, true));
+        assert!(!can_patch_twin_pred(true, true, false, false, false, true, true));
+        assert!(!can_patch_twin_pred(true, false, true, false, false, true, true));
+        assert!(!can_patch_twin_pred(true, false, false, true, false, true, true));
+        assert!(!can_patch_twin_pred(true, false, false, false, true, true, true));
+        assert!(!can_patch_twin_pred(true, false, false, false, false, false, true));
+        assert!(!can_patch_twin_pred(true, false, false, false, false, true, false));
+    }
+}
+
+#[cfg(test)]
+mod prelude_fence_group_coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_copy_wait_never_advances_watermark_on_device_removed_u64_max() {
+        let mut tracker = SparseCopyTracker::default();
+        tracker.note_copies(&[0xBEEF], 0);
+        tracker.on_copy_signalled(7, 0);
+        let mut waited = 3u64;
+        assert_eq!(
+            tracker.plan_graphics_wait(&[0xBEEF], &mut waited, u64::MAX),
+            SparseCopyWaitOutcome::ElidedCompleted(7)
+        );
+        assert_eq!(waited, 3, "u64::MAX sentinel must never poison copy_waited watermark");
+    }
+
+    #[test]
+    fn fence_group_end_and_card_fill_hoist_respect_write_marks_and_gpu_writes() {
+        // Fence groups split at runs with `ends_at_write == true`.
+        let marks = [false, false, true, false, false];
+        assert_eq!(fence_group_end(0, marks.len(), |i| marks[i]), 2);
+        assert_eq!(fence_group_end(1, marks.len(), |i| marks[i]), 2);
+        assert_eq!(fence_group_end(2, marks.len(), |i| marks[i]), 2);
+        assert_eq!(fence_group_end(3, marks.len(), |i| marks[i]), 4);
+
+        let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
+        gpu_writes.insert(0xA000, vec![(1, 0, 256)]);
+
+        // Unwritten shadow 0xB000 hoists from any run in the group.
+        assert!(can_hoist_card_fill_shadow(&gpu_writes, 2, 0xB000));
+        assert!(can_hoist_card_fill_shadow(&gpu_writes, 4, 0xB000));
+
+        // Shadow 0xA000 is written by run 1: run 1 itself has no earlier writer (0..1),
+        // while runs 2..5 cannot hoist across run 1's GPU write!
+        assert!(can_hoist_card_fill_shadow(&gpu_writes, 1, 0xA000));
+        assert!(!can_hoist_card_fill_shadow(&gpu_writes, 2, 0xA000));
+        assert!(!can_hoist_card_fill_shadow(&gpu_writes, 4, 0xA000));
+    }
+
+    #[test]
+    fn prelude_coalesce_model_folds_setup_barriers_hoisted_clamps_and_group_fills() {
+        // End-to-end simulation of Pass 2 prelude coalescing across:
+        // [B0(barriers), L1(draws + fills_1 + clamps_1), L2(draws + fills_2, ends_at_write), L3(draws + fills_3)]
+        #[derive(Clone)]
+        struct SimRun {
+            barriers_only: bool,
+            barriers: Vec<crate::barriers::Batch>,
+            sync: bool,
+            fills: Vec<(usize, &'static str)>, // (shadow_ptr, tag)
+            clamps: Option<&'static str>,
+            write_mark: bool,
+        }
+
+        let full_batch = || crate::barriers::Batch::new(&[crate::barriers::FULL], &[]);
+        let mut runs = vec![
+            SimRun {
+                barriers_only: true,
+                barriers: vec![full_batch()],
+                sync: false,
+                fills: vec![],
+                clamps: None,
+                write_mark: false,
+            },
+            SimRun {
+                barriers_only: false,
+                barriers: vec![],
+                sync: false,
+                fills: vec![(0x100, "fill1")],
+                clamps: Some("clamp1"),
+                write_mark: false,
+            },
+            SimRun {
+                barriers_only: false,
+                barriers: vec![],
+                sync: false,
+                fills: vec![(0x200, "fill2"), (0x900, "fill2_hazard")],
+                clamps: None,
+                write_mark: true,
+            },
+            SimRun {
+                barriers_only: false,
+                barriers: vec![],
+                sync: false,
+                fills: vec![(0x300, "fill3")],
+                clamps: None,
+                write_mark: false,
+            },
+        ];
+        // Run 1 writes shadow 0x900, so `fill2` (0x200) hoists into Prelude 1 while
+        // `fill2_hazard` (0x900) stays ahead of Run 2, and `fill3` (0x300) stays in
+        // fence group 2 after Run 2's `write_mark`!
+        let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
+        gpu_writes.insert(0x900, vec![(1, 0, 64)]);
+
+        let mut emitted: Vec<String> = Vec::new();
+        let mut work: Vec<fold::PreludeWork<&'static str>> = Vec::new();
+
+        for i in 0..runs.len() {
+            let own_fills: Vec<&'static str> = runs[i].fills.drain(..).map(|(_, tag)| tag).collect();
+            fold::queue_prelude(&mut work, runs[i].sync, own_fills);
+            let write_mark = runs[i].write_mark;
+            let facts = fold::RunFacts {
+                released: false,
+                barriers_only: runs[i].barriers_only,
+                elide: false,
+                write_mark,
+            };
+            let action = fold::plan_run(facts, || {
+                fold::can_fold_here(!work.is_empty(), write_mark, || {
+                    fold::next_work(runs[i + 1..].iter().map(|next| {
+                        let info = fold::NextRun {
+                            work: if next.barriers_only { LIST_BARRIERS } else { LIST_COMMANDS },
+                            sync: next.sync,
+                            fills: !next.fills.is_empty() || next.clamps.is_some(),
+                        };
+                        (info, false, false)
+                    }))
+                })
+            });
+            if action.folded {
+                let b = std::mem::take(&mut runs[i].barriers);
+                fold::queue_prelude_barriers(&mut work, b);
+            }
+            let clamp = if action.send { runs[i].clamps.take() } else { None };
+            if action.flush && (!work.is_empty() || clamp.is_some()) {
+                if action.send {
+                    let group_end = fence_group_end(i, runs.len(), |idx| runs[idx].write_mark);
+                    let mut hoisted = Vec::new();
+                    for j in (i + 1)..=group_end {
+                        if runs[j].sync {
+                            break;
+                        }
+                        let mut k = 0;
+                        while k < runs[j].fills.len() {
+                            let (shadow_ptr, tag) = runs[j].fills[k];
+                            if can_hoist_card_fill_shadow(&gpu_writes, j, shadow_ptr) {
+                                runs[j].fills.remove(k);
+                                hoisted.push(tag);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                    }
+                    if !hoisted.is_empty() {
+                        fold::queue_prelude(&mut work, false, hoisted);
+                    }
+                }
+                if let Some(c) = clamp {
+                    fold::queue_prelude(&mut work, false, vec![c]);
+                }
+                let items: Vec<String> = work
+                    .drain(..)
+                    .map(|w| match w {
+                        fold::PreludeWork::Sync => "sync".to_owned(),
+                        fold::PreludeWork::TitleBarriers(b) => format!("barriers({})", b.len()),
+                        fold::PreludeWork::Fills(ops) => format!("ops[{}]", ops.join(",")),
+                    })
+                    .collect();
+                emitted.push(format!("prelude({})", items.join("+")));
+            }
+            if action.send {
+                emitted.push(format!("run{i}"));
+            }
+            if write_mark {
+                emitted.push("MARK".to_owned());
+            }
+        }
+
+        assert_eq!(
+            emitted,
+            vec![
+                "prelude(barriers(1)+ops[fill1,fill2,clamp1])",
+                "run1",
+                "prelude(ops[fill2_hazard])",
+                "run2",
+                "MARK",
+                "prelude(ops[fill3])",
+                "run3",
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod hardware_twin_elision_tests {
+    use super::*;
+    use crate::twin_overwrite::{
+        BoundView, ComputeOverwriteProfile, DispatchDecision, FullOverwriteTarget, TargetDim,
+        TwinUndefined, evaluate_pending_for_dispatch,
+    };
+
+    const SIDE: u32 = 64;
+    const PIXELS: usize = (SIDE * SIDE) as usize;
+    const BYTES: usize = PIXELS * 4;
+
+    /// Finds the first non-WARP hardware DXGI adapter (e.g. AMD Radeon RX 9070 XT)
+    /// and creates an `ID3D12Device10` at feature level 12_0 without touching the
+    /// global `Host` singleton.
+    fn hardware_d3d12_device() -> Option<(ID3D12Device10, String)> {
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                idx += 1;
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                    continue;
+                }
+                let mut dev: Option<ID3D12Device10> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
+                    && let Some(device) = dev
+                {
+                    let len = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..len]);
+                    return Some((device, name));
+                }
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn hardware_twin_predicate_and_overwrite_skip_byte_exact_round_trips() {
+        let Some((device, adapter_name)) = hardware_d3d12_device() else {
+            eprintln!("No hardware D3D12_0 adapter present; skipping hardware twin test");
+            return;
+        };
+        eprintln!("Running hardware depth-twin elision test on adapter: {adapter_name}");
+
+        let cs_full_bytes = compile(
+            "RWTexture2D<float> twin : register(u0);\n\
+             [numthreads(8, 8, 1)]\n\
+             void main(uint3 dtid : SV_DispatchThreadID) {\n\
+                 twin[dtid.xy] = float(((dtid.y * 64u + dtid.x) % 251u) + 1u) / 256.0;\n\
+             }",
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("compile cs_full_overwrite");
+
+        let cs_partial_bytes = compile(
+            "RWTexture2D<float> twin : register(u0);\n\
+             [numthreads(8, 8, 1)]\n\
+             void main(uint3 dtid : SV_DispatchThreadID) {\n\
+                 if (dtid.x < 32u && dtid.y < 48u) {\n\
+                     twin[dtid.xy] = twin[dtid.xy] * 0.5 + 0.125;\n\
+                 }\n\
+             }",
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("compile cs_partial_update");
+
+        let cs_tile_write_bytes = compile(
+            "RWTexture2D<float> twin : register(u0);\n\
+             [numthreads(8, 8, 1)]\n\
+             void main(uint3 dtid : SV_DispatchThreadID) {\n\
+                 twin[dtid.xy] = 0.875;\n\
+             }",
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("compile cs_tile_write");
+
+        let full_profile = ComputeOverwriteProfile {
+            has_dynamic_heap: false,
+            targets: vec![FullOverwriteTarget {
+                table_slot: 0,
+                table_entry: 0,
+                dim: TargetDim::Tex2D,
+                tile: [8, 8, 1],
+            }],
+        };
+
+        // Runs the 5-stage multi-list depth<->twin pipeline on real GPU hardware:
+        // `elide == false` executes every `twin_in` unconditionally (ground truth);
+        // `elide == true` uses `TwinUndefined`, `SetPredication` via `replay_twin_pred_events`,
+        // and `evaluate_pending_for_dispatch`.
+        let run_pipeline = |elide: bool| -> Vec<([Vec<u8>; 2], &'static str)> {
+            unsafe {
+                let base_dev: ID3D12Device = device.cast().unwrap();
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                let mut fence_val = 0u64;
+
+                let wait_gpu = |q: &ID3D12CommandQueue, fv: &mut u64| {
+                    *fv += 1;
+                    q.Signal(&fence, *fv).unwrap();
+                    fence.SetEventOnCompletion(*fv, event).unwrap();
+                    assert_eq!(
+                        WaitForSingleObject(event, INFINITE),
+                        windows::Win32::Foundation::WAIT_OBJECT_0
+                    );
+                };
+
+                let default_heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                // Depth texture created via Enhanced Barriers (`CreateCommittedResource3` in COMMON)
+                // and colour twin created via legacy UAV state, matching `vx-gpu` `resource.rs`.
+                let depth_desc1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(SIDE),
+                    Height: SIDE,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                    ..Default::default()
+                };
+                let mut depth_opt: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource3(
+                        &default_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &depth_desc1,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        None,
+                        None,
+                        None,
+                        &mut depth_opt,
+                    )
+                    .unwrap();
+                let depth = depth_opt.unwrap();
+
+                let twin_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(SIDE),
+                    Height: SIDE,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let mut twin_opt: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &default_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &twin_desc,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut twin_opt,
+                    )
+                    .unwrap();
+                let twin = twin_opt.unwrap();
+
+                let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                let mut rb_bytes = 0u64;
+                device.GetCopyableFootprints1(
+                    &depth_desc1,
+                    0,
+                    1,
+                    0,
+                    Some(&mut footprint),
+                    None,
+                    None,
+                    Some(&mut rb_bytes),
+                );
+
+                let make_buf = |heap_type, state, width| -> ID3D12Resource {
+                    let mut r: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: width,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut r,
+                        )
+                        .unwrap();
+                    r.unwrap()
+                };
+
+                let scratch = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, 256);
+                let rb_depth = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, rb_bytes);
+                let rb_twin = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, rb_bytes);
+
+                let mut scratch_ptr = std::ptr::null_mut();
+                scratch.Map(0, None, Some(&mut scratch_ptr)).unwrap();
+                std::ptr::write_bytes(scratch_ptr.cast::<u8>(), 0, 256);
+                let pred_base = scratch_ptr.cast::<u64>();
+
+                // DSV + UAV descriptor heaps and compute pipelines.
+                let dsv_heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let uav_heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                device.CreateDepthStencilView(
+                    &depth,
+                    Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                        Format: DXGI_FORMAT_D32_FLOAT,
+                        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    }),
+                    dsv_heap.GetCPUDescriptorHandleForHeapStart(),
+                );
+                device.CreateUnorderedAccessView(
+                    &twin,
+                    None,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    }),
+                    uav_heap.GetCPUDescriptorHandleForHeapStart(),
+                );
+
+                let range = D3D12_DESCRIPTOR_RANGE {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                };
+                let root = root_signature_from_params(
+                    &base_dev,
+                    &[D3D12_ROOT_PARAMETER {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: &range,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    }],
+                )
+                .unwrap();
+
+                let make_cs_pso = |bytecode: &[u8]| -> ID3D12PipelineState {
+                    device
+                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: bytecode.as_ptr().cast(),
+                                BytecodeLength: bytecode.len(),
+                            },
+                            ..Default::default()
+                        })
+                        .unwrap()
+                };
+                let pso_full = make_cs_pso(&cs_full_bytes);
+                let pso_partial = make_cs_pso(&cs_partial_bytes);
+                let pso_tile = make_cs_pso(&cs_tile_write_bytes);
+
+                let enhanced_depth_barrier =
+                    |list7: &ID3D12GraphicsCommandList7,
+                     sync_before: D3D12_BARRIER_SYNC,
+                     sync_after: D3D12_BARRIER_SYNC,
+                     access_before: D3D12_BARRIER_ACCESS,
+                     access_after: D3D12_BARRIER_ACCESS,
+                     layout_before: D3D12_BARRIER_LAYOUT,
+                     layout_after: D3D12_BARRIER_LAYOUT| {
+                        let tb = D3D12_TEXTURE_BARRIER {
+                            SyncBefore: sync_before,
+                            SyncAfter: sync_after,
+                            AccessBefore: access_before,
+                            AccessAfter: access_after,
+                            LayoutBefore: layout_before,
+                            LayoutAfter: layout_after,
+                            pResource: std::mem::transmute_copy(&depth),
+                            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                                IndexOrFirstMipLevel: u32::MAX,
+                                ..Default::default()
+                            },
+                            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                        };
+                        let group = D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_TEXTURE,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb },
+                        };
+                        list7.Barrier(&[group]);
+                    };
+
+                let record_twin_in =
+                    |list: &ID3D12GraphicsCommandList, pred_slot: Option<u32>| -> Option<usize> {
+                        list.ResourceBarrier(&[transition(
+                            &twin,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        let addr = if let Some(slot) = pred_slot {
+                            let offset = u64::from(slot) * 8;
+                            let ptr = pred_base.add(slot as usize);
+                            std::ptr::write_volatile(ptr, 0u64);
+                            list.SetPredication(
+                                Some(&scratch),
+                                offset,
+                                D3D12_PREDICATION_OP_NOT_EQUAL_ZERO,
+                            );
+                            list.CopyResource(&twin, &depth);
+                            list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                            Some(ptr as usize)
+                        } else {
+                            list.CopyResource(&twin, &depth);
+                            None
+                        };
+                        list.ResourceBarrier(&[transition(
+                            &twin,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        addr
+                    };
+
+                let record_twin_out = |list: &ID3D12GraphicsCommandList| {
+                    let uav_wait = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::transmute_copy(&twin),
+                            }),
+                        },
+                        ..Default::default()
+                    };
+                    list.ResourceBarrier(&[
+                        uav_wait,
+                        transition(
+                            &twin,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                    ]);
+                    list.CopyResource(&depth, &twin);
+                    list.ResourceBarrier(&[transition(
+                        &twin,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                };
+
+                let dispatch_cs =
+                    |list: &ID3D12GraphicsCommandList, pso: &ID3D12PipelineState, gx: u32, gy: u32| {
+                        list.SetDescriptorHeaps(&[Some(uav_heap.clone())]);
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(pso);
+                        list.SetComputeRootDescriptorTable(0, uav_heap.GetGPUDescriptorHandleForHeapStart());
+                        list.Dispatch(gx, gy, 1);
+                    };
+
+                let snapshot_both = |q: &ID3D12CommandQueue, fv: &mut u64| -> [Vec<u8>; 2] {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list7: ID3D12GraphicsCommandList7 = device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let list: ID3D12GraphicsCommandList = list7.cast().unwrap();
+                    list.ResourceBarrier(&[transition(
+                        &twin,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let whole = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(res),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let placed = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(res),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    };
+                    list.CopyTextureRegion(&placed(&rb_depth), 0, 0, 0, &whole(&depth), None);
+                    list.CopyTextureRegion(&placed(&rb_twin), 0, 0, 0, &whole(&twin), None);
+                    list.ResourceBarrier(&[transition(
+                        &twin,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    list.Close().unwrap();
+                    q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    wait_gpu(q, fv);
+
+                    let extract = |rb: &ID3D12Resource| -> Vec<u8> {
+                        let mut p = std::ptr::null_mut();
+                        rb.Map(0, None, Some(&mut p)).unwrap();
+                        let src = std::slice::from_raw_parts(p.cast::<u8>(), rb_bytes as usize);
+                        let pitch = footprint.Footprint.RowPitch as usize;
+                        let mut tight = Vec::with_capacity(BYTES);
+                        for row in 0..SIDE as usize {
+                            tight.extend_from_slice(&src[row * pitch..row * pitch + (SIDE as usize * 4)]);
+                        }
+                        rb.Unmap(0, None);
+                        tight
+                    };
+                    [extract(&rb_depth), extract(&rb_twin)]
+                };
+
+                let (depth_id, twin_id, shape) = (101usize, 202usize, [1u32, 1, 1]);
+                let whole_sub = crate::barriers::WHOLE;
+                let mut g_sync = TwinSync::default();
+                let mut c_sync = TwinSync::default();
+                let mut snapshots = Vec::new();
+
+                // Seed depth with 0.5 and twin with 0.9 before the round-trip pipeline starts.
+                {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list7: ID3D12GraphicsCommandList7 = device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let list: ID3D12GraphicsCommandList = list7.cast().unwrap();
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_NONE,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_ACCESS_NO_ACCESS,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                    );
+                    list.ClearDepthStencilView(
+                        dsv_heap.GetCPUDescriptorHandleForHeapStart(),
+                        D3D12_CLEAR_FLAG_DEPTH,
+                        0.5,
+                        0,
+                        None,
+                    );
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                    );
+                    dispatch_cs(&list, &pso_tile, 8, 8);
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    wait_gpu(&queue, &mut fence_val);
+                }
+
+                // Stage 1: UNDEFINED -> DEPTH_STENCIL_WRITE (zero DSV clear/draw!) -> UAV + full overwrite CS -> twin_out.
+                {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list7: ID3D12GraphicsCommandList7 = device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let list: ID3D12GraphicsCommandList = list7.cast().unwrap();
+                    let mut undef = TwinUndefined::default();
+                    let mut events = Vec::new();
+
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_NONE,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_ACCESS_NO_ACCESS,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                    );
+                    undef.mark(depth_id, false, 1, &[0]);
+
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                    );
+                    let skip_undef = elide && undef.is_all_undefined(depth_id, &[0]);
+                    if elide {
+                        assert!(skip_undef, "stage 1 must skip undefined twin_in");
+                        events.push(TwinPredEvent::DepthWrite { depth: depth_id, shape, sub: whole_sub });
+                    } else {
+                        record_twin_in(&list, None);
+                    }
+                    dispatch_cs(&list, &pso_full, 8, 8);
+                    record_twin_out(&list);
+                    events.push(TwinPredEvent::TwinOut {
+                        depth: depth_id,
+                        twin: twin_id,
+                        pooled: false,
+                        shape,
+                        planar: false,
+                        sub: whole_sub,
+                    });
+                    list.Close().unwrap();
+
+                    if elide {
+                        assert_eq!(replay_twin_pred_events(&events, true, &mut g_sync, &mut c_sync), 0);
+                        assert!(g_sync.holds(depth_id, twin_id, &[0]));
+                    }
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    wait_gpu(&queue, &mut fence_val);
+                    snapshots.push((snapshot_both(&queue, &mut fence_val), "stage1_undefined_discard_skip"));
+                }
+
+                // Stage 2: Cross-list `SetPredication` skip on synced `depth == twin` + partial CS + twin_out.
+                {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list7: ID3D12GraphicsCommandList7 = device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let list: ID3D12GraphicsCommandList = list7.cast().unwrap();
+                    let mut events = Vec::new();
+
+                    let pred_addr = record_twin_in(&list, elide.then_some(1));
+                    events.push(TwinPredEvent::TwinIn {
+                        depth: depth_id,
+                        twin: twin_id,
+                        shape,
+                        planar: false,
+                        sub: whole_sub,
+                        pred_addr,
+                    });
+                    dispatch_cs(&list, &pso_partial, 8, 8);
+                    record_twin_out(&list);
+                    events.push(TwinPredEvent::TwinOut {
+                        depth: depth_id,
+                        twin: twin_id,
+                        pooled: false,
+                        shape,
+                        planar: false,
+                        sub: whole_sub,
+                    });
+                    list.Close().unwrap();
+
+                    if elide {
+                        let skipped = replay_twin_pred_events(&events, true, &mut g_sync, &mut c_sync);
+                        assert_eq!(skipped, 1, "stage 2 twin_in must be predicated away");
+                        assert_eq!(std::ptr::read_volatile(pred_base.add(1)), 1u64);
+                    }
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    wait_gpu(&queue, &mut fence_val);
+                    snapshots.push((snapshot_both(&queue, &mut fence_val), "stage2_cross_list_predication_skip"));
+                }
+
+                // Stage 3: DSV clear invalidates `TwinSync` & `TwinUndefined` -> `SetPredication` slot stays 0 -> twin_in executes!
+                {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list7: ID3D12GraphicsCommandList7 = device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let list: ID3D12GraphicsCommandList = list7.cast().unwrap();
+                    let mut undef = TwinUndefined::default();
+                    let mut events = Vec::new();
+
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_ACCESS_NO_ACCESS,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                    );
+                    undef.mark(depth_id, false, 1, &[0]);
+
+                    // ClearDepthStencilView MUST clear `TwinUndefined` AND invalidate `QueueTwinSync`!
+                    list.ClearDepthStencilView(
+                        dsv_heap.GetCPUDescriptorHandleForHeapStart(),
+                        D3D12_CLEAR_FLAG_DEPTH,
+                        0.375,
+                        0,
+                        None,
+                    );
+                    undef.clear_sub(depth_id, &[0]);
+                    events.push(TwinPredEvent::DepthWrite { depth: depth_id, shape, sub: whole_sub });
+
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                    );
+                    assert!(!undef.is_all_undefined(depth_id, &[0]));
+                    let pred_addr = record_twin_in(&list, elide.then_some(2));
+                    events.push(TwinPredEvent::TwinIn {
+                        depth: depth_id,
+                        twin: twin_id,
+                        shape,
+                        planar: false,
+                        sub: whole_sub,
+                        pred_addr,
+                    });
+                    dispatch_cs(&list, &pso_partial, 8, 8);
+                    record_twin_out(&list);
+                    events.push(TwinPredEvent::TwinOut {
+                        depth: depth_id,
+                        twin: twin_id,
+                        pooled: false,
+                        shape,
+                        planar: false,
+                        sub: whole_sub,
+                    });
+                    list.Close().unwrap();
+
+                    if elide {
+                        let skipped = replay_twin_pred_events(&events, true, &mut g_sync, &mut c_sync);
+                        assert_eq!(skipped, 0, "stage 3 twin_in must NOT be skipped after DSV clear");
+                        assert_eq!(std::ptr::read_volatile(pred_base.add(2)), 0u64);
+                    }
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    wait_gpu(&queue, &mut fence_val);
+                    snapshots.push((snapshot_both(&queue, &mut fence_val), "stage3_dsv_clear_executes_twin_in"));
+                }
+
+                let bound_uav = [BoundView {
+                    table_slot: 0,
+                    table_entry: 0,
+                    is_uav: true,
+                    is_placed: false,
+                    depth_id,
+                    desc: Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+                }];
+
+                // Stage 4: Partial dispatch `[7, 8, 1]` (< 64x64) -> `evaluate_pending_for_dispatch` returns `FlushNow`!
+                {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list7: ID3D12GraphicsCommandList7 = device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let list: ID3D12GraphicsCommandList = list7.cast().unwrap();
+
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                    );
+                    list.ClearDepthStencilView(
+                        dsv_heap.GetCPUDescriptorHandleForHeapStart(),
+                        D3D12_CLEAR_FLAG_DEPTH,
+                        0.75,
+                        0,
+                        None,
+                    );
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                    );
+                    let decision = evaluate_pending_for_dispatch(
+                        depth_id,
+                        [SIDE, SIDE],
+                        shape,
+                        false,
+                        false,
+                        whole_sub,
+                        &full_profile,
+                        [7, 8, 1],
+                        &bound_uav,
+                        false,
+                        false,
+                    );
+                    assert_eq!(decision, DispatchDecision::FlushNow);
+                    if !elide || decision != DispatchDecision::Elide {
+                        record_twin_in(&list, None);
+                    }
+                    dispatch_cs(&list, &pso_tile, 7, 8);
+                    record_twin_out(&list);
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    wait_gpu(&queue, &mut fence_val);
+                    snapshots.push((snapshot_both(&queue, &mut fence_val), "stage4_partial_dispatch_flushes"));
+                }
+
+                // Stage 5: Full-coverage write-only dispatch `[8, 8, 1]` -> `evaluate_pending_for_dispatch` returns `Elide`!
+                {
+                    let alloc: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list7: ID3D12GraphicsCommandList7 = device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                        .unwrap();
+                    let list: ID3D12GraphicsCommandList = list7.cast().unwrap();
+
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                    );
+                    list.ClearDepthStencilView(
+                        dsv_heap.GetCPUDescriptorHandleForHeapStart(),
+                        D3D12_CLEAR_FLAG_DEPTH,
+                        0.125,
+                        0,
+                        None,
+                    );
+                    enhanced_depth_barrier(
+                        &list7,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                    );
+                    let decision = evaluate_pending_for_dispatch(
+                        depth_id,
+                        [SIDE, SIDE],
+                        shape,
+                        false,
+                        false,
+                        whole_sub,
+                        &full_profile,
+                        [8, 8, 1],
+                        &bound_uav,
+                        false,
+                        false,
+                    );
+                    assert_eq!(decision, DispatchDecision::Elide);
+                    if !elide {
+                        record_twin_in(&list, None);
+                    }
+                    dispatch_cs(&list, &pso_full, 8, 8);
+                    record_twin_out(&list);
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    wait_gpu(&queue, &mut fence_val);
+                    snapshots.push((snapshot_both(&queue, &mut fence_val), "stage5_full_overwrite_elides"));
+                }
+
+                scratch.Unmap(0, None);
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                assert!(device.GetDeviceRemovedReason().is_ok(), "hardware device removed");
+                snapshots
+            }
+        };
+
+        let baseline = run_pipeline(false);
+        let optimized = run_pipeline(true);
+        assert_eq!(baseline.len(), optimized.len());
+
+        let pixel_f32 = |buf: &[u8], x: usize, y: usize| -> f32 {
+            let off = (y * SIDE as usize + x) * 4;
+            f32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+
+        for ((ref_pair, label_ref), (opt_pair, label_opt)) in baseline.iter().zip(&optimized) {
+            assert_eq!(label_ref, label_opt);
+            assert_eq!(ref_pair[0].len(), BYTES);
+            assert_eq!(ref_pair[1].len(), BYTES);
+            assert_eq!(
+                opt_pair[0], ref_pair[0],
+                "{label_ref}: depth texture bytes diverged between baseline and elided run"
+            );
+            assert_eq!(
+                opt_pair[1], ref_pair[1],
+                "{label_ref}: twin texture bytes diverged between baseline and elided run"
+            );
+            assert_eq!(
+                opt_pair[0], opt_pair[1],
+                "{label_ref}: depth and twin textures must match byte-for-byte after twin_out"
+            );
+        }
+
+        // Spot-check Stage 3 (DSV clear 0.375 -> partial CS on x<32,y<48 -> 0.375*0.5+0.125 = 0.3125; outside = 0.375)
+        assert_eq!(pixel_f32(&optimized[2].0[0], 4, 4), 0.3125);
+        assert_eq!(pixel_f32(&optimized[2].0[0], 48, 56), 0.375);
+
+        // Spot-check Stage 4 (partial dispatch 7x8 groups = 56x64 overwrote x<56 to 0.875, preserved x>=56 at 0.75)
+        assert_eq!(pixel_f32(&optimized[3].0[0], 55, 10), 0.875);
+        assert_eq!(pixel_f32(&optimized[3].0[0], 56, 10), 0.75);
+        assert_eq!(pixel_f32(&optimized[3].0[0], 63, 63), 0.75);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn hardware_host_list_synchronous_reuse_never_poisons_predication_slot() {
+        let Some(host) = host() else { return };
+        let list_a = host.new_list().expect("list_a");
+        let list_b = host.new_list().expect("list_b");
+
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let make_tex = |flags, state| -> ID3D12Resource {
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &default_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 16,
+                            Height: 16,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap()
+            };
+            r.unwrap()
+        };
+        let depth = std::sync::Arc::new(crate::resource::HostTexture::own_for_test(
+            make_tex(
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            0,
+        ));
+        let twin = std::sync::Arc::new(crate::resource::Twin::for_test(std::sync::Arc::new(
+            crate::resource::HostTexture::own_for_test(
+                make_tex(
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+                0x8,
+            ),
+        )));
+
+        // List A records `twin_out` (syncing depth & twin); List B records `twin_in` (allocating a predication slot)
+        // followed by a dummy command so `twin_in` flushes at `close()`.
+        list_a.twin_out(&depth, &twin, crate::barriers::WHOLE);
+        list_a.close();
+
+        list_b.twin_in(&depth, &twin, crate::barriers::WHOLE);
+        list_b.close();
+
+        let pred_addr = {
+            let log = list_b.twin_pred.lock().unwrap();
+            log.events
+                .iter()
+                .find_map(|ev| match *ev {
+                    TwinPredEvent::TwinIn { pred_addr, .. } => pred_addr,
+                    _ => None,
+                })
+                .expect("pred_addr allocated in list_b")
+        };
+
+        // Run `[&list_a, &list_b]` synchronously (`late == false`) and then re-submit `[&list_b]` without `reset()`:
+        // `can_patch_twin_pred` must refuse patching on `!late` so `*pred_addr` remains `0u64` across re-submissions!
+        host.execute(&[&list_a, &list_b]);
+        assert_eq!(unsafe { std::ptr::read_volatile(pred_addr as *const u64) }, 0u64);
+        host.execute(&[&list_b]);
+        assert_eq!(unsafe { std::ptr::read_volatile(pred_addr as *const u64) }, 0u64);
     }
 }

@@ -315,7 +315,7 @@ pub(crate) fn plan_monotonic_wait(
 
 /// Returns true when a wait on a monotonic fence at `value` can be elided
 /// without a persistent per-fence watermark (value is `0`, or `elide` is on
-/// and `completed() >= value`).
+/// and `completed() >= value`, excluding D3D12's `u64::MAX` device-removed sentinel).
 pub(crate) fn should_elide_completed_wait(
     elide: bool,
     value: u64,
@@ -324,7 +324,11 @@ pub(crate) fn should_elide_completed_wait(
     if value == 0 {
         return true;
     }
-    elide && completed() >= value
+    if !elide {
+        return false;
+    }
+    let done = completed();
+    done != u64::MAX && done >= value
 }
 
 /// Per-fence wait watermark tracker that safely handles non-monotonic fence
@@ -2641,6 +2645,7 @@ mod tests {
         assert!(!should_elide_completed_wait(true, 4, || 3));
         assert!(should_elide_completed_wait(true, 4, || 4));
         assert!(should_elide_completed_wait(true, 4, || 9));
+        assert!(!should_elide_completed_wait(true, 4, || u64::MAX));
     }
 
     #[test]

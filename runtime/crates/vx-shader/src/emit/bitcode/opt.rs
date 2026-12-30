@@ -59,6 +59,17 @@
 //!   so it can be measured alone: what it moves is live across the whole
 //!   loop, and the driver's compiler often keeps uniform values in vector
 //!   registers. `REVIVE_SHADER_OPT=767` is the default without it.
+//! - `REVIVE_HOIST_BRANCH_READS` ([`Module::hoist_identical_branch_reads`]):
+//!   identical explicit-LOD / buffer reads at the start of both arms of a
+//!   divergent branch are hoisted above the branch so the wave issues one read
+//!   instead of two serialised half-mask reads (`shadowdev002/EngineHook`,
+//!   `improve/arms.rs`, GPL-3.0-or-later).
+//! - `REVIVE_ONE_LANE_ATOMICS` ([`Module::untie_single_lane_atomics`]):
+//!   combinable uniform-address UAV atomics inside single-lane wave blocks add
+//!   `waveGetLaneIndex() - waveReadLaneFirst(waveGetLaneIndex())` (`== 0`) so
+//!   `amdxc64.dll` does not wrap a single-lane atomic in a redundant wave-atomic
+//!   gather loop (`shadowdev002/EngineHook`, `write/dxil/lower/one_lane.rs`,
+//!   GPL-3.0-or-later).
 //!
 //! Which passes run is `emit::shader_opt()` (`REVIVE_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -850,6 +861,9 @@ impl Module {
                     }
                 }
                 if passes & LOADS != 0 {
+                    if simplify::hoist_branch_reads() && !self.blocks.is_empty() {
+                        changed |= self.hoist_identical_branch_reads();
+                    }
                     if cfg.wide_shifted_loads {
                         changed |= self.reassociate_aligned_add_or();
                     }
@@ -944,6 +958,9 @@ impl Module {
             if abi_wide_loads() {
                 self.local_heap_values();
             }
+            if !self.blocks.is_empty() && simplify::hoist_branch_reads() {
+                self.hoist_identical_branch_reads();
+            }
             self.reassociate_aligned_add_or();
             self.coalesce_raw_loads(cfg.wide_shifted_loads);
             self.coalesce_raw_reads();
@@ -984,6 +1001,9 @@ impl Module {
             if passes & JUMPS != 0 {
                 self.forward();
             }
+        }
+        if passes & FOLD != 0 && simplify::one_lane_atomics() && !self.blocks.is_empty() {
+            self.untie_single_lane_atomics();
         }
         // Last: on the blocks as they are written (a join's size, which blocks are empty).
         if passes & TAILS != 0 {

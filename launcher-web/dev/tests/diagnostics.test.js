@@ -215,6 +215,69 @@ const tests = {
     dataInput.dispatchEvent(new Event('change', { bubbles: true }));
     await until(() => $('[data-key="path-game_data_dir"] .tl-check.warn')?.textContent.includes('Shared legacy VictoryX data folder'), 'warns if legacy shared VictoryX\\game\\data is manually configured');
   },
+
+  async 'Play nudges when recorded shaders exist with an empty 0-entry shader-pack.bin and launches 1-click build'() {
+    overridePlay = (v) => ({
+      ...v,
+      shader_pack_nudge: { show: true, dxc_ready: true },
+      hardware: {
+        ...v.hardware,
+        shader_pack: { present: true, valid: true, entries: 0, size_text: '128 B', dxc_available: true },
+      },
+    });
+    const { api } = await import('../../frontend/js/main.js');
+    api.go('play');
+    const nudge = await until(() => $('[data-key="shader-pack-nudge"]'), 'Play empty shader-pack nudge banner');
+    ok(nudge.textContent.includes('AOT DXC Shader Pack not built yet'), 'nudge headline');
+    ok(nudge.textContent.includes('dxc -O3') && nudge.textContent.includes('lower GPU register pressure'), 'nudge explanation');
+    const hwCard = $('[data-key="hw-ready"]');
+    ok(hwCard && hwCard.textContent.includes('Not built yet') && hwCard.textContent.includes('Action advised'), 'empty 0-entry pack marks hardware card as Not built yet / Action advised');
+
+    invoked.length = 0;
+    nudge.querySelector('[data-act="build-shader-pack"]').click();
+    await until(() => invoked.some(([c]) => c === 'warmup_compile_shader_pack'), '1-click Build shader pack triggers warmup_compile_shader_pack');
+    await until(() => $('.page-warmup'), 'navigates to Warm-up to show live build progress');
+    await origInvoke('warmup_cancel_shader_pack');
+
+    // When DXC is missing, 1-click Build shader pack chains warmup_install_dxc({ buildAfter: true }),
+    // and AMD Radeon GPUs surface the optional 1-click AMD GPU Services (AGS 6.3.1) installer.
+    let agsInstalled = false;
+    overridePlay = (v) => ({
+      ...v,
+      shader_pack_nudge: { show: true, dxc_ready: false },
+      sdk_downloads: {
+        gpu_vendor: 'amd',
+        busy: false,
+        job: { active: false, kind: null, phase: 'idle' },
+        bundles: [
+          {
+            kind: 'ags',
+            name: 'AMD GPU Services (AGS)',
+            version: 'v6.3.1',
+            vendor: 'amd',
+            source: 'GPUOpen AGS_SDK (v6.3.1)',
+            installed: agsInstalled,
+            can_install: true,
+          },
+        ],
+      },
+    });
+    api.go('play');
+    const nudgeNoDxc = await until(() => $('[data-key="shader-pack-nudge"]'), 'Play shader-pack nudge without DXC');
+    ok(nudgeNoDxc.textContent.includes('DXC 1.8.2502'), 'nudge notes automatic DXC 1.8.2502 fetch');
+    const agsBtn = await until(() => $('[data-key="hw-ready"] [data-act="sdk-install"][data-kind="ags"]'), 'Install AMD AGS button');
+    invoked.length = 0;
+    agsInstalled = true;
+    agsBtn.click();
+    await until(() => invoked.some(([c, a]) => c === 'set_launch_option' && a?.what === 'sdk_install' && a?.value === 'ags'), '1-click Install AMD AGS invoked');
+    await until(() => $('[data-key="hw-ready"]')?.textContent.includes('Ready · v6.3.1'), 'AMD AGS shows Ready · v6.3.1 once installed');
+
+    invoked.length = 0;
+    $('[data-key="shader-pack-nudge"] [data-act="build-shader-pack"]').click();
+    await until(() => invoked.some(([c, a]) => c === 'warmup_install_dxc' && a?.buildAfter === true), '1-click Build shader pack triggers warmup_install_dxc with buildAfter: true');
+    await until(() => $('.page-warmup'), 'navigates to Warm-up after chaining DXC install');
+    overridePlay = null;
+  },
 };
 
 async function run() {

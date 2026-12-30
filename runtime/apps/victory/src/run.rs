@@ -449,6 +449,16 @@ pub fn run(
     unsafe { crate::object_room::install(&hash, image.base()) };
     // SAFETY: as above.
     unsafe { crate::title_ends::install(&hash, image.base()) };
+    // Native AVX-512 / AVX2 software occlusion rasterizers (`REVIVE_OCCLUSION_RASTER`,
+    // on by default) and plain-store GPU batch-list 32-bit fill (`REVIVE_BATCH_LIST_FILL`,
+    // on by default). Build 1.0.2.1 only; every byte is compared first.
+    {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { crate::occlusion_raster::install(&hash, image.base(), size) };
+        // SAFETY: as above.
+        unsafe { crate::batch_list_fill::install(&hash, image.base(), size) };
+    }
     // Direct 1:1 mouse camera (`REVIVE_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };
@@ -463,8 +473,8 @@ pub fn run(
     // default), on the known build only.
     vx_hle::modules::placement::title_prio::install(&hash, image.base());
     // The render thread's fence poll asleep on the fence instead of spinning
-    // `Sleep(0)` (`REVIVE_FENCE_POLL_SLEEP=1`, off by default); every byte is
-    // compared first.
+    // `Sleep(0)` (`REVIVE_FENCE_POLL_SLEEP`, on by default; `0` leaves `Sleep(0)`);
+    // every byte is compared first.
     if vx_gpu::fence::poll_sleep() {
         let size = image.info().size_of_image as usize;
         // Its sleeps on the fence are counted where its `Sleep(0)` is
@@ -472,6 +482,10 @@ pub fn run(
         vx_gpu::fence::set_poll_place(vx_loader::fence_poll::SLEEP_PLACE);
         // SAFETY: the mapped title image; no title thread runs yet.
         unsafe { vx_loader::fence_poll::install(image.base(), size, vx_gpu::fence::wait_polled) };
+    } else {
+        tracing::info!(
+            "fence poll (REVIVE_FENCE_POLL_SLEEP=0): left spinning Sleep(0) as the title ships it"
+        );
     }
     // Opt-in user-space SysDependency WaitOnAddress futex (`REVIVE_JOB_FUTEX=1`),
     // installed after `joinwake` so both compose cleanly.

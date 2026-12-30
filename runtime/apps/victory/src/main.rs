@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod batch_list_fill;
 mod census;
 mod constheap;
 mod copyback;
@@ -19,6 +20,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod object_room;
+mod occlusion_raster;
 mod pieces;
 mod pipe_relay;
 mod poolfull;
