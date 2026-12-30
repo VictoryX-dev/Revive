@@ -36,8 +36,9 @@
 #![cfg(windows)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -118,8 +119,48 @@ static GIVEN: AtomicU32 = AtomicU32::new(NONE);
 /// from one of frame generation in the log.
 static ASKED: AtomicBool = AtomicBool::new(false);
 const NONE: u32 = u32::MAX;
+/// Monotonic timestamp (nanoseconds, `>= 1`; `0` before the first tick) of
+/// the most recent [`tick_start`], so [`sync_when_idle`] only touches the
+/// driver during menus, loading screens, or pause (`> 100 ms` without an
+/// `ingame_tick`).
+static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
+const IDLE_SYNC_NS: u64 = 100_000_000;
 /// Serializes the driver's calls (the SDK's are not to overlap).
 static GIVING: Mutex<()> = Mutex::new(());
+
+fn monotonic_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    (START.get_or_init(Instant::now).elapsed().as_nanos() as u64).saturating_add(1)
+}
+
+#[inline]
+fn tick_is_idle(now_ns: u64, last_tick_ns: u64) -> bool {
+    last_tick_ns == 0 || now_ns.saturating_sub(last_tick_ns) > IDLE_SYNC_NS
+}
+
+/// Decides whether the driver needs an `Update(mode)` call now:
+/// - On a simulation tick (`is_tick`): sends `MODE_ON` every tick while
+///   active (required by AMD's SDK for per-frame input pacing), and sends
+///   `MODE_OFF` once when disabling or yielding to frame generation.
+/// - On an origin frame wait (`!is_tick`): syncs enable/disable transitions
+///   only when `ingame_tick` has been idle for `> 100 ms` (`tick_idle`) and
+///   `given != desired_mode`, never emitting per-frame pacing updates from
+///   the submit thread.
+#[inline]
+fn plan_sync(wanted: bool, fg_on: bool, given: u32, is_tick: bool, tick_idle: bool) -> Option<u32> {
+    let run = should_run(wanted, fg_on);
+    let mode = if run { MODE_ON } else { MODE_OFF };
+    if !run && given != MODE_ON {
+        return None;
+    }
+    if is_tick {
+        Some(mode)
+    } else if tick_idle && given != mode {
+        Some(mode)
+    } else {
+        None
+    }
+}
 
 /// Asks for Anti-Lag 2 (`on`) or for it off, from any thread at any time:
 /// the settings do this at start and the menu while the title runs. The
@@ -223,38 +264,24 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     Ok(api)
 }
 
-/// One game tick's start, on the title's update thread, before the tick
-/// reads the pad: on while no frame is generated, told off once when
-/// generation starts. The mode is given at every tick, as the SDK asks.
-///
-/// Outside the game there is no tick, so the driver is not called there;
-/// the last mode it was given stands. Turning the option off (the menu) is
-/// given at the next tick, once, and then nothing.
-pub fn tick_start() {
-    let wanted = wanted();
-    // Off, and the driver is not on (never told, or already told off):
-    // nothing to load or take back. This is all a tick costs without the
-    // option, before and after it was ever on.
-    if !wanted && GIVEN.load(Relaxed) != MODE_ON {
-        return;
-    }
-    let run = should_run(wanted, fg_enabled());
-    let mode = if run { MODE_ON } else { MODE_OFF };
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+/// Applies `mode` (`MODE_ON` or `MODE_OFF`) to the driver under [`GIVING`].
+fn apply_mode_locked(wanted: bool, mode: u32) {
     let given = GIVEN.load(Relaxed);
-    // Off, and the driver already knows (or was never told): nothing more
-    // to say.
+    let run = mode == MODE_ON;
     if !run && given != MODE_ON {
         return;
     }
-    // Only a tick that runs Anti-Lag 2 may create the interface: frame
+    if run && API.get().is_none() && crate::host::host_if_initialized().is_none() {
+        return;
+    }
+    // Only a call that turns Anti-Lag 2 on may create the interface: frame
     // generation starting or the option going off uses the one there is.
     let fresh = run && API.get().is_none();
     let Some(api) = api(run) else {
         return;
     };
-    // An interface made at this tick was given MODE_ON by `create`: that was
-    // this tick's Update, and a second would count as another frame.
+    // An interface made at this call was given MODE_ON by `create`: that was
+    // this frame's Update, and a second would count as another frame.
     let hr = if fresh { HRESULT(0) } else { api.update(mode) };
     if hr.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -270,9 +297,58 @@ pub fn tick_start() {
     GIVEN.store(mode, Relaxed);
 }
 
+/// One game tick's start, on the title's update thread, before the tick
+/// reads the pad: on while no frame is generated, told off once when
+/// generation starts. The mode is given at every tick, as the SDK asks.
+pub fn tick_start() {
+    LAST_TICK_NS.store(monotonic_ns(), Relaxed);
+    let wanted = wanted();
+    if !wanted && GIVEN.load(Relaxed) != MODE_ON {
+        return;
+    }
+    let fg_on = fg_enabled();
+    if plan_sync(wanted, fg_on, GIVEN.load(Relaxed), true, false).is_none() {
+        return;
+    }
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(mode) = plan_sync(wanted, fg_on, GIVEN.load(Relaxed), true, false) {
+        apply_mode_locked(wanted, mode);
+    }
+}
+
+/// Syncs Anti-Lag 2 enable/disable state from `WaitFrameEventX(ORIGIN)` during
+/// menus, pause, or loading screens when `ingame_tick` has not run for
+/// `> 100 ms`. Does not emit per-frame pacing updates once [`GIVEN`] already
+/// matches the target mode.
+pub(crate) fn sync_when_idle() {
+    let wanted = wanted();
+    let given = GIVEN.load(Relaxed);
+    if !wanted && given != MODE_ON {
+        return;
+    }
+    if matches!(API.get(), Some(Err(_))) {
+        return;
+    }
+    let fg_on = fg_enabled();
+    let run = should_run(wanted, fg_on);
+    let desired = if run { MODE_ON } else { MODE_OFF };
+    if given == desired {
+        return;
+    }
+    let now_ns = monotonic_ns();
+    if !tick_is_idle(now_ns, LAST_TICK_NS.load(Relaxed)) {
+        return;
+    }
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let idle = tick_is_idle(monotonic_ns(), LAST_TICK_NS.load(Relaxed));
+    if let Some(mode) = plan_sync(wanted, fg_on, GIVEN.load(Relaxed), false, idle) {
+        apply_mode_locked(wanted, mode);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{set, should_run, wanted};
+    use super::{IDLE_SYNC_NS, MODE_OFF, MODE_ON, NONE, plan_sync, set, should_run, tick_is_idle, wanted};
 
     #[test]
     fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
@@ -287,5 +363,35 @@ mod tests {
         assert!(!should_run(false, true));
         assert!(should_run(true, false));
         assert!(!should_run(true, true));
+    }
+
+    #[test]
+    fn idle_menu_sync_applies_mode_transitions_only_after_100ms_without_ingame_tick() {
+        // Before any ingame_tick (last_tick_ns == 0), tick is considered idle.
+        assert!(tick_is_idle(1, 0));
+        // Within 100 ms of an ingame_tick, not idle; strictly past 100 ms, idle.
+        let t0 = 500_000_000u64;
+        assert!(!tick_is_idle(t0 + 16_666_667, t0));
+        assert!(!tick_is_idle(t0 + IDLE_SYNC_NS, t0));
+        assert!(tick_is_idle(t0 + IDLE_SYNC_NS + 1, t0));
+
+        // Default off: never touches driver on tick or idle.
+        assert_eq!(plan_sync(false, false, NONE, true, false), None);
+        assert_eq!(plan_sync(false, false, NONE, false, true), None);
+
+        // Enabled on main menu / pause (idle > 100 ms): transitions NONE -> MODE_ON once, then stops calling Update.
+        assert_eq!(plan_sync(true, false, NONE, false, true), Some(MODE_ON));
+        assert_eq!(plan_sync(true, false, MODE_ON, false, true), None);
+
+        // Active gameplay (is_tick = true): calls Update(MODE_ON) every tick, while origin wait (!tick_idle) defers.
+        assert_eq!(plan_sync(true, false, MODE_ON, true, false), Some(MODE_ON));
+        assert_eq!(plan_sync(true, false, MODE_OFF, false, false), None);
+        assert_eq!(plan_sync(false, false, MODE_ON, false, false), None);
+
+        // Paused > 100 ms and user turns Frame Generation ON or Anti-Lag 2 OFF: transitions MODE_ON -> MODE_OFF once.
+        assert_eq!(plan_sync(true, true, MODE_ON, false, true), Some(MODE_OFF));
+        assert_eq!(plan_sync(true, true, MODE_OFF, false, true), None);
+        assert_eq!(plan_sync(false, false, MODE_ON, false, true), Some(MODE_OFF));
+        assert_eq!(plan_sync(false, false, MODE_OFF, false, true), None);
     }
 }

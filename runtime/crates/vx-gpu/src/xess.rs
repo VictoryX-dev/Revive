@@ -718,6 +718,11 @@ fn replace_if_outgrown(api: &Api, slot: &mut Arc<Runtime>, ctx: &Context, render
     }
 }
 
+#[inline]
+fn effective_reset(requested_reset: bool, history_valid: bool) -> bool {
+    requested_reset || !history_valid
+}
+
 /// Records XeSS execution into `list`; returns `Ok(actual_reset)` on success.
 pub(crate) fn dispatch(
     ctx: &Context,
@@ -857,7 +862,7 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
-    let actual_reset = d.reset || !s.history_valid;
+    let actual_reset = effective_reset(d.reset, s.history_valid);
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
@@ -951,6 +956,14 @@ mod tests {
         assert_eq!(state.exposure_multiplier, 1.0);
         update_setting(&mut state.exposure_multiplier, 0.5, "exposure", |_| 2);
         assert_eq!(state.exposure_multiplier, 0.5);
+    }
+
+    #[test]
+    fn effective_reset_combines_camera_cut_and_history_validity() {
+        assert!(effective_reset(false, false));
+        assert!(effective_reset(true, false));
+        assert!(effective_reset(true, true));
+        assert!(!effective_reset(false, true));
     }
 
     #[test]

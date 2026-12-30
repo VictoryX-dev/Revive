@@ -27,7 +27,7 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -254,9 +254,19 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
+/// Upper bound on persistent global table slots tracked by the cross-list
+/// shadow cache (`crate::draw`). Any slot index at or past this bound falls
+/// back to the per-list build path.
+pub(crate) const MAX_PERSISTENT: usize = 256;
+
+/// The layout address of persistent table `i` (0 or out of range: `None`).
+pub(crate) fn persistent_layout(i: u32) -> Option<u64> {
+    persistent()?.layouts.get(i as usize).copied().filter(|&l| l != 0)
+}
+
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Acquire))
 }
 
 /// The device is about to write the view descriptors `[dst, dst + len)`
@@ -295,7 +305,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+            p.writes[t.index as usize].fetch_add(1, Release);
         }
     }
 }
@@ -306,10 +316,12 @@ pub(crate) fn written(dst: u64, len: u64) {
 pub(crate) enum N {
     /// Fills noted ([`filled`]).
     Fills,
-    /// Lists built, of transient and of persistent tables, and the entries
-    /// in them.
+    /// Lists built, of transient and of persistent tables, persistent lists
+    /// adopted from the cross-list shadow cache, and the entries in built
+    /// lists.
     BuiltTransient,
     BuiltPersistent,
+    ShadowPersistent,
     Entries,
     /// Of those entries, the ones named by their bytes' place in the heap
     /// view (`crate::draw`'s `bytes_word`); and the views made of such
@@ -438,7 +450,7 @@ fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
 fn text(v: &[f64; COUNTS]) -> String {
     let at = |n: N| v[n as usize];
     format!(
-        "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} entries, {:.0} of \
+        "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} adopted from shadow; {:.0} entries, {:.0} of \
          them views named by their bytes' place in the heap view; {:.1} views made of such bytes for a stage whose program \
          takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
          list owed: none read), {:.0} that made {:.0} entries readable; {:.0} standing lists taken again (a staged slot \
@@ -451,6 +463,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
+        at(N::ShadowPersistent),
         at(N::Entries),
         at(N::Bytes),
         at(N::ByteViews),

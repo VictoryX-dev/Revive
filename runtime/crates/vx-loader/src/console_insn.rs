@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
 };
@@ -526,11 +526,19 @@ thread_local! {
 /// lookup, allocation, or initialization lock is needed on the fault path.
 #[cfg(windows)]
 static DECODE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Whether plain 3-byte `monitorx` and `mwaitx` sites in mapped image code are
+/// patched atomically in place (`VICTORYX_PATCH_MWAITX`, on by default).
+#[cfg(windows)]
+static PATCH_MWAITX_ENABLED: AtomicBool = AtomicBool::new(true);
 
 #[cfg(windows)]
 pub(crate) fn configure_decode_cache() {
     let enabled = std::env::var_os("VICTORYX_INSN_CACHE").is_none_or(|value| value != "0");
     DECODE_CACHE_ENABLED.store(enabled, Relaxed);
+    PATCH_MWAITX_ENABLED.store(
+        vx_core::switch::on_unless_off(mwaitx_patch::SWITCH),
+        Relaxed,
+    );
     insertq_thunk::configure();
 }
 
@@ -550,6 +558,23 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+fn is_patched_mwaitx(rip: u64, room: usize) -> bool {
+    if room < 3 {
+        return false;
+    }
+    // SAFETY: `room >= 3` bytes from `Rip` lie inside its page, which the
+    // processor fetched the faulting instruction from.
+    let b = unsafe {
+        [
+            std::ptr::read_volatile(rip as *const u8),
+            std::ptr::read_volatile((rip as *const u8).add(1)),
+            std::ptr::read_volatile((rip as *const u8).add(2)),
+        ]
+    };
+    matches!(b, mwaitx_patch::MONITORX_NEW | mwaitx_patch::MWAITX_NEW) && mwaitx_patch::resumes(rip)
+}
+
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
 /// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
@@ -561,28 +586,34 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip;
-    // A site being replaced with a call to an SSE2 thunk (`insertq_thunk`)
-    // may still fault on a thread that saw the old instruction before the
-    // patch: if the `E8` call is already in place, resume at it.
+    let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
+    // A site being replaced with a call to an SSE2 thunk (`insertq_thunk`) or
+    // patched in place (`mwaitx_patch`) may still fault on a thread that saw
+    // the old instruction before the patch: if the replacement is already in
+    // place, resume at `ctx.Rip`.
     // SAFETY: `rip` is the faulting instruction's address, readable by the CPU.
-    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+    if (unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip))
+        || is_patched_mwaitx(rip, room)
+    {
         return -1;
     }
     let mut bytes = [0u8; WINDOW];
-    let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from. Volatile byte loads prevent the
-    // compiler from reordering any byte read past the post-read `0xE8` check.
+    // compiler from reordering any byte read past the post-read check.
     for (i, dst) in bytes[..room].iter_mut().enumerate() {
         *dst = unsafe { std::ptr::read_volatile((rip as *const u8).add(i)) };
     }
     // Re-check `rip` after reading `bytes[..room]`: under x86-64 TSO,
-    // `insertq_thunk::exchange` commits all 6–7 call/NOP bytes atomically via
-    // `LOCK CMPXCHG` after publishing `resumes(rip) == true`. If the patch
-    // committed between the initial fast check and the end of the window read,
-    // this ordered load observes `0xE8`, discarding any post-patch or torn
-    // window before decoding or caching and resuming straight at the `call`.
-    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+    // `insertq_thunk` and `mwaitx_patch` commit all replacement bytes
+    // atomically via `LOCK CMPXCHG` / `LOCK CMPXCHG16B` after publishing
+    // `resumes(rip) == true`. If the patch committed between the initial fast
+    // check and the end of the window read, this ordered load observes the
+    // replacement, discarding any post-patch or torn window before decoding or
+    // caching and resuming straight at `ctx.Rip`.
+    if (unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip))
+        || is_patched_mwaitx(rip, room)
+    {
         return -1;
     }
     // Cache only full same-page windows: no stale next-page readability assumption.
@@ -682,8 +713,15 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
-        Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Monitorx => {
+            // SAFETY: `ctx.Rip..next` is the faulting instruction.
+            unsafe { mwaitx_patch::patch(ctx.Rip, next, mwaitx_patch::Kind::Monitorx) };
+        }
+        Op::Mwaitx => {
+            // SAFETY: `ctx.Rip..next` is the faulting instruction.
+            unsafe { mwaitx_patch::patch(ctx.Rip, next, mwaitx_patch::Kind::Mwaitx) };
+            std::hint::spin_loop();
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
@@ -927,6 +965,250 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     replaced
 }
 
+/// Naturally aligned 8- or 16-byte span holding a 3-byte instruction at `at`:
+/// `(start, width)`. Returns `None` when `at..at + 3` crosses a 16-byte
+/// boundary (`(at & 15) >= 14`), leaving those rare sites to decode-cached
+/// emulation so another thread never fetches a torn instruction.
+fn span3(at: u64) -> Option<(u64, usize)> {
+    if (at & 7) <= 5 {
+        Some((at & !7, 8))
+    } else if (at & 15) <= 13 {
+        Some((at & !15, 16))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+mod mwaitx_patch {
+    use super::{
+        AtomicU64, FlushInstructionCache, GetCurrentProcess, MEM_COMMIT, MEM_IMAGE,
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PATCH_MWAITX_ENABLED, REPLACING, VirtualProtect, VirtualQuery,
+        span3,
+    };
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+
+    pub(super) const SWITCH: &str = "VICTORYX_PATCH_MWAITX";
+    const SITES: usize = 256;
+
+    pub(super) const MONITORX_OLD: [u8; 3] = [0x0F, 0x01, 0xFA];
+    /// Canonical 3-byte `nop dword ptr [rax]`: no memory access, register, or flag effect.
+    pub(super) const MONITORX_NEW: [u8; 3] = [0x0F, 0x1F, 0x00];
+    pub(super) const MWAITX_OLD: [u8; 3] = [0x0F, 0x01, 0xFB];
+    /// `pause; nop` (3 bytes): matches `std::hint::spin_loop()` with no register or flag effect.
+    pub(super) const MWAITX_NEW: [u8; 3] = [0xF3, 0x90, 0x90];
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Kind {
+        Monitorx,
+        Mwaitx,
+    }
+
+    impl Kind {
+        fn bytes(self) -> (&'static str, [u8; 3], [u8; 3]) {
+            match self {
+                Kind::Monitorx => ("monitorx", MONITORX_OLD, MONITORX_NEW),
+                Kind::Mwaitx => ("mwaitx", MWAITX_OLD, MWAITX_NEW),
+            }
+        }
+    }
+
+    /// Sites tried: `at << 1 | patched` (`0` when free).
+    static PATCHED_MWAITX: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+
+    pub(super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {
+        if at == 0 {
+            return None;
+        }
+        table
+            .iter()
+            .map(|s| s.load(Acquire))
+            .find(|&v| v != 0 && v >> 1 == at)
+            .map(|v| v & 1 == 1)
+    }
+
+    fn has_free_slot_in(table: &[AtomicU64]) -> bool {
+        table.iter().any(|s| s.load(Acquire) == 0)
+    }
+
+    fn remember_in(table: &[AtomicU64], at: u64, patched: bool) -> bool {
+        if at == 0 {
+            return false;
+        }
+        let value = (at << 1) | u64::from(patched);
+        let mut free: Option<&AtomicU64> = None;
+        for slot in table {
+            let cur = slot.load(Acquire);
+            if cur == 0 {
+                if free.is_none() {
+                    free = Some(slot);
+                }
+            } else if cur >> 1 == at {
+                slot.store(value, Release);
+                return true;
+            }
+        }
+        let Some(slot) = free else {
+            return false;
+        };
+        slot.store(value, Release);
+        true
+    }
+
+    fn forget_patch_in(table: &[AtomicU64], at: u64) {
+        if at == 0 {
+            return;
+        }
+        for s in table {
+            let _ = s.compare_exchange((at << 1) | 1, at << 1, Release, Relaxed);
+        }
+    }
+
+    /// True when `at` was patched in place by this module, so a concurrent
+    /// thread whose `#UD` was raised before the atomic swap can resume at `at`.
+    pub(super) fn resumes(at: u64) -> bool {
+        PATCH_MWAITX_ENABLED.load(Relaxed) && tried_in(&PATCHED_MWAITX, at) == Some(true)
+    }
+
+    /// Atomically patches plain 3-byte `monitorx` or `mwaitx` at `at` in mapped
+    /// image code. Tried at most once per site.
+    ///
+    /// # Safety
+    /// `at..next` is the faulting instruction fetched by the processor.
+    pub(super) unsafe fn patch(at: u64, next: u64, kind: Kind) {
+        if !PATCH_MWAITX_ENABLED.load(Relaxed)
+            || next.wrapping_sub(at) != 3
+            || tried_in(&PATCHED_MWAITX, at).is_some()
+            || !has_free_slot_in(&PATCHED_MWAITX)
+        {
+            return;
+        }
+        if REPLACING.swap(true, Acquire) {
+            return;
+        }
+        if tried_in(&PATCHED_MWAITX, at).is_none() && has_free_slot_in(&PATCHED_MWAITX) {
+            let (name, expected, replacement) = kind.bytes();
+            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
+            match unsafe { replace_in(&PATCHED_MWAITX, at, expected, replacement) } {
+                Ok(()) => tracing::debug!(
+                    at = format_args!("{at:#x}"),
+                    "console instruction: {name} patched in place"
+                ),
+                Err(why) => {
+                    remember_in(&PATCHED_MWAITX, at, false);
+                    tracing::debug!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: {name} left to emulation: {why}"
+                    );
+                }
+            }
+        }
+        REPLACING.store(false, Release);
+    }
+
+    unsafe fn replace_in(
+        table: &[AtomicU64],
+        at: u64,
+        expected: [u8; 3],
+        replacement: [u8; 3],
+    ) -> Result<(), &'static str> {
+        let (start, width) = span3(at).ok_or("its bytes cross a 16-byte boundary")?;
+        if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+            return Err("no 16-byte compare-exchange");
+        }
+        if !in_image_code(at) {
+            return Err("not code of a mapped image");
+        }
+        if !has_free_slot_in(table) {
+            return Err("no slot left to remember it");
+        }
+        let mut old = [0u8; 3];
+        // SAFETY: the whole aligned 8- or 16-byte span lies on `at`'s executable page.
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, old.as_mut_ptr(), 3) };
+        if old != expected {
+            return Err("the instruction changed");
+        }
+        // Publish `resumes(at) == true` before the atomic exchange so any
+        // concurrent `#UD` thread reading the patched bytes resumes at `at`.
+        if !remember_in(table, at, true) {
+            return Err("no slot left to remember it");
+        }
+        // SAFETY: `start..start + width` holds `at..at + 3` in mapped image code.
+        let written = unsafe { exchange(start, width, (at - start) as usize, &expected, &replacement) };
+        if written.is_err() {
+            forget_patch_in(table, at);
+        }
+        written
+    }
+
+    fn in_image_code(at: u64) -> bool {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a writable `MEMORY_BASIC_INFORMATION`.
+        let got = unsafe {
+            VirtualQuery(
+                at as *const _,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        got != 0
+            && info.State == MEM_COMMIT
+            && info.Type == MEM_IMAGE
+            && matches!(
+                info.Protect & 0xFF,
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            )
+    }
+
+    unsafe fn exchange(
+        start: u64,
+        width: usize,
+        offset: usize,
+        old: &[u8; 3],
+        new: &[u8; 3],
+    ) -> Result<(), &'static str> {
+        let word = start as *mut u8;
+        let mut was = 0;
+        // SAFETY: `start..start + width` lies inside one executable image page.
+        if unsafe { VirtualProtect(word.cast(), width, PAGE_EXECUTE_READWRITE, &mut was) } == 0 {
+            return Err("its protection cannot be changed");
+        }
+        let swap = |now: u128, next: u128| -> u128 {
+            if width == 8 {
+                // SAFETY: 8-byte aligned, mapped, and temporarily writable.
+                let cell = unsafe { AtomicU64::from_ptr(word.cast()) };
+                u128::from(
+                    cell.compare_exchange(now as u64, next as u64, SeqCst, SeqCst)
+                        .unwrap_or_else(|v| v),
+                )
+            } else {
+                // SAFETY: 16-byte aligned, mapped, and temporarily writable.
+                unsafe { std::arch::x86_64::cmpxchg16b(word.cast(), now, next, SeqCst, SeqCst) }
+            }
+        };
+        let now = swap(0, 0);
+        let mut bytes = now.to_le_bytes();
+        let result = if bytes[offset..offset + 3] != *old {
+            Err("its bytes are not the instruction's")
+        } else {
+            bytes[offset..offset + 3].copy_from_slice(new);
+            if swap(now, u128::from_le_bytes(bytes)) == now {
+                Ok(())
+            } else {
+                Err("its bytes changed meanwhile")
+            }
+        };
+        // SAFETY: restore the page's prior executable protection and flush I-cache.
+        unsafe {
+            VirtualProtect(word.cast(), width, was, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), word.cast(), width);
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod decode_cache_tests {
     use super::*;
@@ -988,5 +1270,259 @@ mod decode_cache_tests {
             },
         );
         assert_eq!(c.get(rip, &bytes), None);
+    }
+
+    #[test]
+    fn span3_selects_qword_oword_or_none_across_all_16_alignments() {
+        for off in 0..16u64 {
+            let at = 0x1000 + off;
+            let got = span3(at);
+            match off {
+                0..=5 => assert_eq!(got, Some((0x1000, 8)), "offset {off}"),
+                6 | 7 => assert_eq!(got, Some((0x1000, 16)), "offset {off}"),
+                8..=13 => assert_eq!(got, Some((0x1008, 8)), "offset {off}"),
+                14 | 15 => assert_eq!(got, None, "offset {off}"),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn concurrent_24_thread_mwaitx_and_monitorx_faults_patch_atomically_and_honor_switch() {
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
+
+        #[unsafe(naked)]
+        extern "system" fn fixture() {
+            core::arch::naked_asm!(
+                "int3",
+                // k = 0 (+0): 8-byte aligned monitorx (+0) & mwaitx (+3), ret (+6)
+                ".p2align 4, 0xcc",
+                ".byte 0x0f, 0x01, 0xfa",
+                ".byte 0x0f, 0x01, 0xfb",
+                "ret",
+                // k = 1 (+16): 8-byte edge monitorx (+5), ret (+8)
+                ".p2align 4, 0xcc",
+                ".rept 5",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfa",
+                "ret",
+                // k = 2 (+32): upper-qword 8-byte mwaitx (+11), ret (+14)
+                ".p2align 4, 0xcc",
+                ".rept 11",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfb",
+                "ret",
+                // k = 3 (+48): cross-8-byte offset 6 monitorx (+6), ret (+9)
+                ".p2align 4, 0xcc",
+                ".rept 6",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfa",
+                "ret",
+                // k = 4 (+64): cross-8-byte offset 6 mwaitx (+6), ret (+9)
+                ".p2align 4, 0xcc",
+                ".rept 6",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfb",
+                "ret",
+                // k = 5 (+80): cross-8-byte offset 7 monitorx (+7), ret (+10)
+                ".p2align 4, 0xcc",
+                ".rept 7",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfa",
+                "ret",
+                // k = 6 (+96): cross-8-byte offset 7 mwaitx (+7), ret (+10)
+                ".p2align 4, 0xcc",
+                ".rept 7",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfb",
+                "ret",
+                // k = 7..8 (+112, 32 bytes): cross-16-byte offset 14 monitorx (+14), ret (+17)
+                ".p2align 4, 0xcc",
+                ".rept 14",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfa",
+                "ret",
+                // k = 9..10 (+144, 32 bytes): cross-16-byte offset 15 mwaitx (+15), ret (+18)
+                ".p2align 4, 0xcc",
+                ".rept 15",
+                "nop",
+                ".endr",
+                ".byte 0x0f, 0x01, 0xfb",
+                "ret",
+                // k = 11 (+176): disabled-switch sites (`VICTORYX_PATCH_MWAITX=0`)
+                ".p2align 4, 0xcc",
+                ".byte 0x0f, 0x01, 0xfa",
+                ".byte 0x0f, 0x01, 0xfb",
+                ".byte 0x0f, 0x01, 0xfb",
+                "ret",
+            )
+        }
+
+        struct RestoreSwitch(bool);
+        impl Drop for RestoreSwitch {
+            fn drop(&mut self) {
+                PATCH_MWAITX_ENABLED.store(self.0, SeqCst);
+            }
+        }
+
+        let first = (fixture as *const () as u64 + 1).next_multiple_of(16);
+        let has_cmpxchg16b = std::arch::is_x86_feature_detected!("cmpxchg16b");
+
+        let fault_at = |at: u64| -> u64 {
+            let mut ctx = CONTEXT {
+                Rip: at,
+                ..Default::default()
+            };
+            // SAFETY: synthetic fault context pointing at mapped executable fixture bytes.
+            let handled = unsafe { emulate(&mut ctx) };
+            assert_eq!(handled, -1, "emulate failed at {at:#x}");
+            ctx.Rip
+        };
+
+        // 1. Test `VICTORYX_PATCH_MWAITX=0` opt-out under 24-thread oversubscription first.
+        let prev = PATCH_MWAITX_ENABLED.swap(false, SeqCst);
+        let _restore = RestoreSwitch(prev);
+        for (at, expected_old) in [
+            (first + 176, mwaitx_patch::MONITORX_OLD),
+            (first + 176 + 3, mwaitx_patch::MWAITX_OLD),
+            (first + 176 + 6, mwaitx_patch::MWAITX_OLD),
+        ] {
+            // SAFETY: readable 3-byte instruction in `fixture`.
+            let before = unsafe { std::slice::from_raw_parts(at as *const u8, 3) };
+            assert_eq!(before, expected_old);
+            let barrier = std::sync::Barrier::new(24);
+            std::thread::scope(|scope| {
+                for _ in 0..24 {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        assert_eq!(fault_at(at), at + 3);
+                    });
+                }
+            });
+            assert!(!mwaitx_patch::resumes(at));
+            // SAFETY: all 24 threads joined; bytes must remain untouched when disabled.
+            let after = unsafe { std::slice::from_raw_parts(at as *const u8, 3) };
+            assert_eq!(after, expected_old);
+        }
+
+        // 2. Enable `VICTORYX_PATCH_MWAITX=1` and stress 8-byte, cross-8-byte, and cross-16-byte sites.
+        PATCH_MWAITX_ENABLED.store(true, SeqCst);
+        let cases: [(u64, [u8; 3], [u8; 3], bool); 9] = [
+            (first, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, true),
+            (first + 3, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, true),
+            (first + 16 + 5, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, true),
+            (first + 32 + 11, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, true),
+            (first + 48 + 6, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, has_cmpxchg16b),
+            (first + 64 + 6, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, has_cmpxchg16b),
+            (first + 80 + 7, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, has_cmpxchg16b),
+            (first + 96 + 7, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, has_cmpxchg16b),
+            // Cross-16-byte sites (`(at & 15) >= 14`) stay unpatched so no thread ever sees torn bytes.
+            (first + 112 + 14, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_OLD, false),
+        ];
+
+        for (at, expected_old, expected_after, should_patch) in cases {
+            // SAFETY: readable 3-byte instruction in `fixture`.
+            let before = unsafe { std::slice::from_raw_parts(at as *const u8, 3) };
+            assert_eq!(before, expected_old, "fixture mismatch at {at:#x}");
+
+            let barrier = std::sync::Barrier::new(24);
+            std::thread::scope(|scope| {
+                for _ in 0..24 {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let next_rip = fault_at(at);
+                        if should_patch {
+                            assert!(
+                                next_rip == at || next_rip == at + 3,
+                                "unexpected Rip {next_rip:#x} for {at:#x}"
+                            );
+                        } else {
+                            assert_eq!(next_rip, at + 3);
+                        }
+                    });
+                }
+            });
+
+            // If another parallel test held `REPLACING` throughout the 24-thread burst,
+            // wait until `REPLACING` clears and trigger one clean fault to finalize the site.
+            if should_patch && !mwaitx_patch::resumes(at) {
+                while REPLACING.load(Acquire) {
+                    std::thread::yield_now();
+                }
+                let _ = fault_at(at);
+            }
+
+            assert_eq!(mwaitx_patch::resumes(at), should_patch, "resumes mismatch at {at:#x}");
+            assert_eq!(
+                fault_at(at),
+                if should_patch { at } else { at + 3 },
+                "late fault behavior at {at:#x}"
+            );
+            // SAFETY: all writers have finished.
+            let after = unsafe { std::slice::from_raw_parts(at as *const u8, 3) };
+            assert_eq!(after, expected_after, "patched bytes mismatch at {at:#x}");
+        }
+
+        // Also check cross-16-byte `mwaitx` at offset 15 (`first + 144 + 15`).
+        let cross16_mwaitx = first + 144 + 15;
+        let barrier = std::sync::Barrier::new(24);
+        std::thread::scope(|scope| {
+            for _ in 0..24 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(fault_at(cross16_mwaitx), cross16_mwaitx + 3);
+                });
+            }
+        });
+        assert!(!mwaitx_patch::resumes(cross16_mwaitx));
+
+        // 3. Execute patched leaf blocks natively on the CPU (`rax = 0` proves
+        // `0F 1F 00` `nop dword ptr [rax]` never dereferences `rax`, and flags/RSP stay intact).
+        if has_cmpxchg16b {
+            for entry in [
+                first,
+                first + 16,
+                first + 32,
+                first + 48,
+                first + 64,
+                first + 80,
+                first + 96,
+            ] {
+                let (mut rax, mut rcx) = (0u64, 0x1234_5678_9ABC_DEF0u64);
+                let (flags_in, flags_out, rsp_in, rsp_out): (u64, u64, u64, u64);
+                // SAFETY: each block is `nop* -> patched monitorx/mwaitx -> ret`.
+                unsafe {
+                    std::arch::asm!(
+                        "stc",
+                        "pushfq",
+                        "pop {fi}",
+                        "mov {ri}, rsp",
+                        "call {target}",
+                        "mov {ro}, rsp",
+                        "pushfq",
+                        "pop {fo}",
+                        target = in(reg) entry,
+                        inout("rax") rax,
+                        inout("rcx") rcx,
+                        fi = out(reg) flags_in,
+                        fo = out(reg) flags_out,
+                        ri = out(reg) rsp_in,
+                        ro = out(reg) rsp_out,
+                    );
+                }
+                assert_eq!(rax, 0);
+                assert_eq!(rcx, 0x1234_5678_9ABC_DEF0);
+                assert_eq!(flags_out, flags_in);
+                assert_eq!(rsp_out, rsp_in);
+            }
+        }
     }
 }

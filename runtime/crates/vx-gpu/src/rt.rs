@@ -768,9 +768,12 @@ const C_REHYDRATE_COMPACT_SKIPPED: usize = 58;
 const C_INTER_BUILD_BARRIER: usize = 59;
 const C_DECODE_DEDUP: usize = 60;
 const C_POSITIONS_DEDUP: usize = 61;
+/// Non-updatable `PieceToken`-backed BLAS builds/rehydrates skipped in place because [`MAP`] at
+/// `dest` already holds a submitted, unmutated structure with matching [`StaticPieceSig`].
+const C_STATIC_SKIPPED: usize = 62;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 62;
+const C_REFUSED: usize = 63;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -929,11 +932,17 @@ struct Structure {
     build_flags: u32,
     /// Stable geometry/instance signature validated on `PERFORM_UPDATE`.
     geom_sig: u64,
-    /// A static prebuilt bottom level: what it was built from ([`Content`]), shared by every
-    /// name that takes the same structure through the cache ([`BLAS_CACHE`]). `None` for a
-    /// top level, a structure the title builds, updates or copies, and a prebuilt one whose
-    /// inputs the CPU cannot read.
+    /// A static prebuilt or `PieceToken`-backed non-updatable bottom level: what it was built
+    /// from ([`Content`]), shared by every name that takes the same structure through the cache
+    /// ([`BLAS_CACHE`]). `None` for a top level, a structure that takes updates or copies, a
+    /// `built()` structure with `posts`, or one whose inputs the CPU cannot read.
     content: Option<Arc<Content>>,
+    /// Immutable `PieceToken` + inline-transform signature for non-updatable static BLASes
+    /// (`VICTORYX_RT_STATIC_REUSE`), enabling O(1) standing in-place skip.
+    static_sig: Option<Arc<StaticPieceSig>>,
+    /// True when this bottom-level structure has `triangles > 0` and therefore requires a live
+    /// positions [`Range`] to be eligible for standing skip or [`BLAS_CACHE`].
+    needs_positions: bool,
 }
 
 /// A bottom level's packed index buffers decoded at its full build, kept for its updates: an
@@ -3332,7 +3341,7 @@ impl CachedBlas {
     /// structure still in a staging slab waits for its compaction, which would move it from
     /// under another name). Its range and copy are marked shared, were they not already.
     fn of(s: &Structure) -> Option<CachedBlas> {
-        if s.top || s.updatable {
+        if s.top || s.updatable || (s.needs_positions && s.range.is_none()) {
             return None;
         }
         let content = s.content.as_ref().filter(|c| c.sealed())?;
@@ -3391,6 +3400,8 @@ impl CachedBlas {
             build_flags: self.build_flags,
             geom_sig: self.geom_sig,
             content: Some(self.content.clone()),
+            static_sig: None,
+            needs_positions: self.range.is_some(),
         }
     }
 }
@@ -3431,7 +3442,9 @@ const N_SPOILED: usize = 5;
 const N_KEPT: usize = 6;
 /// Structures let go of for the cap.
 const N_LET_GO: usize = 7;
-static BLAS_CACHE_N: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Of `N_SEALED`, those sealed in O(1) via live immutable [`crate::pieces::PieceToken`]s.
+const N_FAST_SEALED: usize = 8;
+static BLAS_CACHE_N: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// A bottom level whose inputs are over this many bytes is not keyed: it is read twice, at the
 /// call and when its build has run.
@@ -3440,13 +3453,177 @@ const CONTENT_MOST_BYTES: u64 = 16 << 20;
 /// The bytes read and hashed at a time.
 const CONTENT_CHUNK: usize = 64 << 10;
 
-/// What a static prebuilt bottom level is built from, as [`ContentPlan::digest`] hashes it.
+/// Domain tag for [`ContentPlan`] outer BLAKE3 key derivation over per-slice BLAKE3 digests.
+const CONTENT_DOMAIN: &[u8] = b"victoryx ray tracing static prebuilt bottom level 2";
+
+/// Whether static non-updatable BLASes backed 100% by immutable [`crate::pieces::PieceToken`]s
+/// skip redundant standing in-place rebuilds and participate in [`BLAS_CACHE`] on
+/// `posts.is_empty()` `built()` calls (`VICTORYX_RT_STATIC_REUSE`, default ON).
+fn static_reuse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on_unless_off("VICTORYX_RT_STATIC_REUSE");
+        tracing::info!(
+            on,
+            "ray tracing: immutable PieceToken standing skip and static drawable BLAS cache reuse (VICTORYX_RT_STATIC_REUSE=0 disables)"
+        );
+        on
+    })
+}
+
+/// Exact per-geometry signature for an immutable [`crate::pieces::PieceToken`]-backed
+/// non-updatable BLAS geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StaticGeomSig {
+    geom_flags: u32,
+    vertex_format: u32,
+    vertex_count: u32,
+    vertex_stride: u64,
+    vb_token: Option<crate::pieces::PieceToken>,
+    index_format: u32,
+    index_count: u32,
+    swap: bool,
+    ib_bytes: u32,
+    ib_token: Option<crate::pieces::PieceToken>,
+    transform: Option<[u32; 12]>,
+}
+
+/// Full structural and input-token signature of a non-updatable BLAS whose every VB and IB
+/// byte range lies inside a live immutable [`crate::pieces::PieceToken`] and whose 3x4
+/// transforms (48 bytes each) were captured inline by value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StaticPieceSig {
+    build_flags: u32,
+    geometries: Box<[StaticGeomSig]>,
+    tokens: Box<[crate::pieces::PieceToken]>,
+}
+
+impl StaticPieceSig {
+    fn new(build_flags: u32, geometries: Vec<StaticGeomSig>) -> Option<Self> {
+        if geometries.is_empty() {
+            return None;
+        }
+        let mut tokens = Vec::with_capacity(geometries.len() * 2);
+        for g in &geometries {
+            if let Some(vb) = g.vb_token {
+                tokens.push(vb);
+            }
+            if let Some(ib) = g.ib_token {
+                tokens.push(ib);
+            }
+        }
+        if tokens.is_empty() {
+            return None;
+        }
+        Some(Self {
+            build_flags,
+            geometries: geometries.into_boxed_slice(),
+            tokens: tokens.into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    fn with_build_flags(&mut self, build_flags: u32) {
+        self.build_flags = build_flags;
+    }
+
+    #[inline]
+    fn tokens_still_valid(&self) -> bool {
+        !self.tokens.is_empty() && crate::pieces::tokens_still_valid(&self.tokens)
+    }
+}
+
+/// Pure predicate checking whether `versions` at `dest` already holds a submitted, unmutated,
+/// non-updatable bottom-level [`Structure`] matching `new_sig` whose [`crate::pieces::PieceToken`]s
+/// are all still valid and whose backing GPU resource is still live.
+fn can_skip_standing_static(
+    dest: u64,
+    versions: &Versions,
+    new_sig: &StaticPieceSig,
+    active_access: Option<&CopyAccess>,
+    block_live: impl FnOnce(u64, usize) -> bool,
+) -> bool {
+    if !versions.pending.is_empty() {
+        return false;
+    }
+    let Some(standing) = versions.submitted.as_ref() else {
+        return false;
+    };
+    if active_access
+        .is_some_and(|a| a.writers.len() > 1 || a.writers.first().is_some_and(|&w| w != standing.list))
+    {
+        return false;
+    }
+    if standing.top
+        || standing.updatable
+        || standing.refitted
+        || standing.size == 0
+        || (standing.needs_positions && standing.range.is_none())
+    {
+        return false;
+    }
+    if standing.static_sig.as_deref() != Some(new_sig) {
+        return false;
+    }
+    if !new_sig.tokens_still_valid() {
+        return false;
+    }
+    match &standing.lease {
+        Some(lease) => lease.len >= standing.size && lease.resource.as_raw() == standing.resource.as_raw(),
+        None => standing.gpu == dest && block_live(dest, standing.resource.as_raw() as usize),
+    }
+}
+
+/// Checks whether [`MAP`] at `dest` currently holds a reusable standing static BLAS matching
+/// `new_sig`, respecting `BLOCKS -> MAP -> COPY_ACCESS` lock ordering even when `lease` is `None`.
+fn standing_static_is_reusable(dest: u64, new_sig: &StaticPieceSig) -> bool {
+    let mut need_block_check: Option<(u64, usize)> = None;
+    {
+        let guard = map_read();
+        let Some(versions) = guard.as_ref().and_then(|m| m.get(&dest)) else {
+            return false;
+        };
+        let access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = can_skip_standing_static(dest, versions, new_sig, access.get(&dest), |_, raw| {
+            if let Some(s) = versions.submitted.as_ref() {
+                need_block_check = Some((s.build, raw));
+            }
+            true
+        });
+        if !ok {
+            return false;
+        }
+    }
+    let Some((expected_build, res_raw)) = need_block_check else {
+        return true;
+    };
+    let block_ok = blocks()
+        .by_gpu
+        .range(..=dest)
+        .next_back()
+        .is_some_and(|(&base, b)| dest < base + b.len && b.resource.as_raw() as usize == res_raw);
+    if !block_ok {
+        return false;
+    }
+    let guard = map_read();
+    guard.as_ref().and_then(|m| m.get(&dest)).is_some_and(|v| {
+        v.pending.is_empty() && v.submitted.as_ref().is_some_and(|s| s.build == expected_build)
+    })
+}
+
+/// What a static bottom level is built from, as [`ContentPlan::digest`] hashes it.
 struct ContentPlan {
     /// The build's flags, each geometry's description, the decodes' parameters and the
     /// transforms' bytes as read at the call: all of the inputs but the buffers.
     meta: Vec<u8>,
     /// The buffers the build reads, in its order: (title address, bytes).
     reads: Vec<(u64, u64)>,
+    /// Recorded during `initial_digest` when EVERY entry in `reads` is backed by an immutable
+    /// [`crate::pieces::PieceToken`], enabling O(1) validation in [`ContentSeal::drop`].
+    tokens: Option<Box<[crate::pieces::PieceToken]>>,
+    /// Per-read live `piece_id` (if any) at `initial_digest` time so fallback `digest()`
+    /// rejects any piece address that was released and reallocated mid-flight.
+    recorded_piece_ids: Box<[Option<u64>]>,
 }
 
 /// A keyed job's content and how to read it again.
@@ -3475,33 +3652,91 @@ fn content_source(at: u64, len: u64) -> Option<u64> {
 }
 
 impl ContentPlan {
+    /// Initial `key_content` digest pass: uses cached per-piece slice BLAKE3 digests via
+    /// [`crate::pieces::immutable_slice_blake3_with_source`] where available and records
+    /// `PieceToken`s for O(1) [`ContentSeal::drop`] validation.
+    fn initial_digest(&mut self) -> Option<(u128, Vec<(u64, u64)>)> {
+        let (key, read_at, tokens, ids) = self.compute_digest(false)?;
+        self.tokens = tokens;
+        self.recorded_piece_ids = ids;
+        Some((key, read_at))
+    }
+
     /// The key of the plan's description and its buffers' bytes as the CPU reads them now,
     /// with where each was read (for [`CONTENT_WATCH`]); `None` when a buffer is not the
-    /// CPU's to read ([`content_source`]) or a page of it is not readable.
+    /// CPU's to read ([`content_source`]), a recorded `piece_id` changed, or a page of it is
+    /// not readable.
     fn digest(&self) -> Option<(u128, Vec<(u64, u64)>)> {
+        let (key, read_at, _, _) = self.compute_digest(true)?;
+        Some((key, read_at))
+    }
+
+    /// O(1) seal check when every buffer range in `self.reads` recorded an immutable
+    /// [`crate::pieces::PieceToken`] and all tokens remain valid when the GPU fence completes.
+    #[inline]
+    fn can_fast_seal(&self) -> bool {
+        self.tokens
+            .as_deref()
+            .is_some_and(|toks| !toks.is_empty() && crate::pieces::tokens_still_valid(toks))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn compute_digest(
+        &self,
+        check_recorded_ids: bool,
+    ) -> Option<(
+        u128,
+        Vec<(u64, u64)>,
+        Option<Box<[crate::pieces::PieceToken]>>,
+        Box<[Option<u64>]>,
+    )> {
         thread_local! {
             static BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"victoryx ray tracing static prebuilt bottom level 1");
+        hasher.update(CONTENT_DOMAIN);
         hasher.update(&(self.meta.len() as u64).to_le_bytes());
         hasher.update(&self.meta);
         let mut read_at = Vec::with_capacity(self.reads.len());
+        let mut collected_tokens = Vec::with_capacity(self.reads.len());
+        let mut all_are_tokens = !self.reads.is_empty();
+        let mut recorded_ids = Vec::with_capacity(self.reads.len());
         let read_all = BYTES.with(|bytes| {
             let mut bytes = bytes.borrow_mut();
             bytes.resize(CONTENT_CHUNK, 0);
-            for &(at, len) in &self.reads {
+            for (idx, &(at, len)) in self.reads.iter().enumerate() {
+                if check_recorded_ids
+                    && let Some(Some(expected_id)) = self.recorded_piece_ids.get(idx)
+                    && crate::pieces::live_id_at(at) != Some(*expected_id)
+                {
+                    return false;
+                }
+                if !check_recorded_ids
+                    && let Some((slice_digest, tok)) = crate::pieces::immutable_slice_blake3(at, len)
+                    && let Some(from) = crate::pieces::token_system(tok)
+                {
+                    hasher.update(&len.to_le_bytes());
+                    hasher.update(&slice_digest);
+                    read_at.push((from, len));
+                    collected_tokens.push(tok);
+                    recorded_ids.push(Some(tok.piece_id));
+                    continue;
+                }
+                all_are_tokens = false;
+                recorded_ids.push(crate::pieces::live_id_at(at));
                 let Some(from) = content_source(at, len) else { return false };
                 hasher.update(&len.to_le_bytes());
+                let mut slice_hasher = blake3::Hasher::new();
                 let mut done = 0u64;
                 while done < len {
                     let n = (len - done).min(CONTENT_CHUNK as u64) as usize;
                     if !crate::host::read_title((from + done) as *const u8, &mut bytes[..n]) {
                         return false;
                     }
-                    hasher.update(&bytes[..n]);
+                    slice_hasher.update(&bytes[..n]);
                     done += n as u64;
                 }
+                hasher.update(slice_hasher.finalize().as_bytes());
                 read_at.push((from, len));
             }
             true
@@ -3512,32 +3747,31 @@ impl ContentPlan {
         let hash = hasher.finalize();
         let mut key = [0u8; 16];
         key.copy_from_slice(&hash.as_bytes()[..16]);
-        Some((u128::from_le_bytes(key), read_at))
+        let tokens = all_are_tokens.then(|| collected_tokens.into_boxed_slice());
+        Some((u128::from_le_bytes(key), read_at, tokens, recorded_ids.into_boxed_slice()))
     }
 }
 
-/// The plan of `job`, just made by [`job`] on this thread (its buffers' host copies are still
-/// in [`COPIES`]): a static bottom level (no update taken or made) with triangles to read, all
-/// of them in copies whose bytes the CPU has ([`content_source`] says where): a copy whose card
-/// buffer is the layer's own holds its bytes itself unless it is a streamed buffer's piece.
-fn content_plan(job: &Job) -> Option<ContentPlan> {
+/// Builds the [`ContentPlan`] for static bottom-level `job` from its input `copies` slice.
+fn content_plan_from_inputs(
+    job: &Job,
+    inputs: &[(Arc<crate::shadow::Shadow>, u64, u64)],
+) -> Option<ContentPlan> {
     if job.top || job.geometries.is_empty() || job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 {
         return None;
     }
-    let reads = COPIES.with(|c| {
-        let c = c.borrow();
-        let inputs = c.get(job.inputs.0..job.inputs.1)?;
-        let mut reads = Vec::with_capacity(inputs.len());
-        let mut bytes = 0u64;
-        for (copy, at, len) in inputs {
-            if copy.only_held() && !crate::pieces::holds(*at, *len) {
-                return None;
-            }
-            bytes = bytes.saturating_add(*len);
-            reads.push((*at, *len));
+    let mut reads = Vec::with_capacity(inputs.len());
+    let mut bytes = 0u64;
+    for (copy, at, len) in inputs {
+        if copy.only_held() && !crate::pieces::holds(*at, *len) {
+            return None;
         }
-        (!reads.is_empty() && bytes <= CONTENT_MOST_BYTES).then_some(reads)
-    })?;
+        bytes = bytes.saturating_add(*len);
+        reads.push((*at, *len));
+    }
+    if reads.is_empty() || bytes > CONTENT_MOST_BYTES {
+        return None;
+    }
     let mut meta: Vec<u8> = Vec::with_capacity(32 + job.geometries.len() * 24 + job.transforms.len() * 52);
     let mut put = |v: u32| meta.extend_from_slice(&v.to_le_bytes());
     put(job.flags);
@@ -3574,7 +3808,24 @@ fn content_plan(job: &Job) -> Option<ContentPlan> {
         }
     }
     put(reads.len() as u32);
-    Some(ContentPlan { meta, reads })
+    Some(ContentPlan {
+        meta,
+        reads,
+        tokens: None,
+        recorded_piece_ids: Box::new([]),
+    })
+}
+
+/// The plan of `job`, just made by [`job`] on this thread (its buffers' host copies are still
+/// in [`COPIES`]): a static bottom level (no update taken or made) with triangles to read, all
+/// of them in copies whose bytes the CPU has ([`content_source`] says where): a copy whose card
+/// buffer is the layer's own holds its bytes itself unless it is a streamed buffer's piece.
+fn content_plan(job: &Job) -> Option<ContentPlan> {
+    COPIES.with(|c| {
+        let c = c.borrow();
+        let inputs = c.get(job.inputs.0..job.inputs.1)?;
+        content_plan_from_inputs(job, inputs)
+    })
 }
 
 /// Contents not sealed yet, with where their buffers were read: a range of streamed memory
@@ -3591,18 +3842,9 @@ fn content_watch() -> std::sync::MutexGuard<'static, Vec<(std::sync::Weak<Conten
     CONTENT_WATCH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Keys static prebuilt `job` ([`Job::content`]): its inputs are read and hashed here, at the
-/// title's call, and watched from before they are read until the content is sealed (a range
-/// taken back while they were read leaves the job unkeyed: `CONTENT_RELEASES` and
-/// `CONTENT_WATCHED` are read and written in one total order, so a release either sees the
-/// watch or is seen here).
-fn key_content(job: &mut Job) {
-    if blas_cache_cap() == 0 || job.top || job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 {
-        return;
-    }
-    let releases = CONTENT_RELEASES.load(Ordering::SeqCst);
-    let keyed = content_plan(job).and_then(|plan| {
-        let (key, read_at) = plan.digest()?;
+fn finish_key_content(job: &mut Job, plan_opt: Option<ContentPlan>, releases: u64) {
+    let keyed = plan_opt.and_then(|mut plan| {
+        let (key, read_at) = plan.initial_digest()?;
         let content = Arc::new(Content::new(key));
         {
             let mut watch = content_watch();
@@ -3618,6 +3860,32 @@ fn key_content(job: &mut Job) {
         BLAS_CACHE_N[N_UNKEYED].fetch_add(1, Ordering::Relaxed);
     }
     job.content = keyed;
+}
+
+/// Keys static `job` ([`Job::content`]): its inputs are read and hashed here, at the
+/// title's call, and watched from before they are read until the content is sealed (a range
+/// taken back while they were read leaves the job unkeyed: `CONTENT_RELEASES` and
+/// `CONTENT_WATCHED` are read and written in one total order, so a release either sees the
+/// watch or is seen here).
+fn key_content(job: &mut Job) {
+    if blas_cache_cap() == 0 || job.top || job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 {
+        return;
+    }
+    let releases = CONTENT_RELEASES.load(Ordering::SeqCst);
+    finish_key_content(job, content_plan(job), releases);
+}
+
+/// Keys `job` inside [`record_jobs`] using `copies` when pre-keying was deferred for a standing
+/// static skip candidate whose destination changed concurrently before recording.
+fn key_content_with_copies(job: &mut Job, copies: &[(Arc<crate::shadow::Shadow>, u64, u64)]) {
+    if blas_cache_cap() == 0 || job.top || job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 {
+        return;
+    }
+    let releases = CONTENT_RELEASES.load(Ordering::SeqCst);
+    let plan = copies
+        .get(job.inputs.0..job.inputs.1)
+        .and_then(|inputs| content_plan_from_inputs(job, inputs));
+    finish_key_content(job, plan, releases);
 }
 
 /// The streaming allocator takes `[from, to)` back ([`released`]): the contents not yet sealed
@@ -3641,15 +3909,21 @@ fn content_released(from: u64, to: u64) {
 }
 
 /// The contents of the keyed builds of one list's submission, dropped once that submission has
-/// run on the card (`crate::host::retire`, as [`CompactReady`]): each is sealed when its inputs,
-/// read again now, are still its key's and nothing spoiled it meanwhile, else spoiled. The
-/// build read its inputs between the two reads.
+/// run on the card (`crate::host::retire`, as [`CompactReady`]): when every byte range in
+/// `plan` recorded a [`crate::pieces::PieceToken`] and all tokens remain valid at fence
+/// completion, verification finishes in O(1) without re-reading or re-hashing buffer memory;
+/// otherwise falls back to a full `plan.digest() == content.key` check.
 struct ContentSeal(Vec<JobContent>);
 
 impl Drop for ContentSeal {
     fn drop(&mut self) {
         for JobContent { content, plan } in self.0.drain(..) {
-            let same = plan.digest().is_some_and(|(key, _)| key == content.key);
+            let fast = plan.can_fast_seal();
+            let same = if fast {
+                true
+            } else {
+                plan.digest().is_some_and(|(key, _)| key == content.key)
+            };
             {
                 let mut watch = content_watch();
                 watch.retain(|(c, _)| c.strong_count() != 0 && !std::ptr::eq(c.as_ptr(), Arc::as_ptr(&content)));
@@ -3657,6 +3931,9 @@ impl Drop for ContentSeal {
             }
             if same && content.seal() {
                 BLAS_CACHE_N[N_SEALED].fetch_add(1, Ordering::Relaxed);
+                if fast {
+                    BLAS_CACHE_N[N_FAST_SEALED].fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 content.spoil();
                 BLAS_CACHE_N[N_SPOILED].fetch_add(1, Ordering::Relaxed);
@@ -3932,6 +4209,8 @@ impl Drop for CompactPublish {
                             // The same structure, compacted: its content goes with it, in a
                             // range written this once (marked before the record is seen).
                             content: cur.content.clone(),
+                            static_sig: cur.static_sig.clone(),
+                            needs_positions: cur.needs_positions,
                         };
                         if compacted.content.is_some()
                             && let Some(lease) = &compacted.lease
@@ -4409,6 +4688,20 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
             Some(span) => Some(Placement::Block { resource, span: Some(Arc::new(span)), capacity: need }),
             None => refuse(None),
         },
+    }
+}
+
+/// Validates that `dest` lies in a live handed-out title arena/block range (`range_at`), then
+/// places a static `PieceToken`-backed `built()` BLAS in [`Placement::Slab`] so its layer-owned
+/// [`Lease`] can outlive `dest` in [`BLAS_CACHE`] without mapping unused sparse `Block` tiles.
+fn placed_static_slab(dest: u64) -> Option<Placement> {
+    match range_at(dest) {
+        None | Some((_, 0, _)) => {
+            C[C_UNPLACED].fetch_add(1, Ordering::Relaxed);
+            discard(dest);
+            None
+        }
+        Some(_) => Some(Placement::Slab),
     }
 }
 
@@ -4937,9 +5230,15 @@ struct Job {
     /// Bottom level: where its buffers' host copies stand in this thread's [`COPIES`], from
     /// [`job`] until [`record`] takes them.
     inputs: (usize, usize),
-    /// A static prebuilt bottom level's content, keyed at the call ([`key_content`]); `None`
+    /// A static bottom level's content, keyed at the call ([`key_content`]); `None`
     /// for any other job, with the cache off, or with inputs the CPU cannot read.
     content: Option<JobContent>,
+    /// True when pre-keying was deferred because [`MAP`] already held a matching standing
+    /// [`StaticPieceSig`] at the call site.
+    deferred_key: bool,
+    /// Immutable `PieceToken` signature when all VB/IB inputs of this non-updatable BLAS are
+    /// backed by live immutable [`crate::pieces::PieceToken`]s (`VICTORYX_RT_STATIC_REUSE`).
+    static_sig: Option<Arc<StaticPieceSig>>,
     /// The structure of the same content this job's name takes in place of a build
     /// ([`blas_cache_claim`]).
     alias: Option<CachedBlas>,
@@ -4955,6 +5254,24 @@ impl Job {
     #[inline]
     fn scratch_size(&self, updating: bool) -> u64 {
         if updating { self.info.UpdateScratchDataSizeInBytes } else { self.info.ScratchDataSizeInBytes }
+    }
+}
+
+/// Finalizes [`Job::static_sig`] once build flags and post-build asks are resolved: clears it
+/// whenever `enabled` is false, the structure is a TLAS, updatable/refit, empty, or requests
+/// title post-build information (`!job.posts.is_empty()`).
+fn finalize_static_sig(job: &mut Job, enabled: bool) {
+    if !enabled
+        || job.top
+        || !job.posts.is_empty()
+        || (job.flags & (ALLOW_UPDATE | PERFORM_UPDATE)) != 0
+        || job.geometries.is_empty()
+    {
+        job.static_sig = None;
+        return;
+    }
+    if let Some(sig) = job.static_sig.as_mut() {
+        Arc::make_mut(sig).with_build_flags(job.flags & !PERFORM_UPDATE);
     }
 }
 
@@ -4996,11 +5313,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     }
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let amd = host_is_amd();
+    let reuse_static = static_reuse_enabled();
+    let cache_static_builds = reuse_static && blas_cache_cap() > 0;
     let mut jobs = Vec::with_capacity(count as usize);
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
+        let repeated_dest = jobs.iter().any(|j: &Job| j.dest == dest);
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -5011,7 +5331,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // this call builds before: its source is that build, not the one standing now.
             if let Some((standing, _)) = source {
                 let flags = inherited_update_flags(job.flags, standing, job.top, job.geom_sig, amd);
-                if flags != job.flags && !jobs.iter().any(|j: &Job| j.dest == dest) {
+                if flags != job.flags && !repeated_dest {
                     let asked = (job.flags, job.info);
                     job.flags = flags;
                     size_job(ready, &mut job);
@@ -5038,9 +5358,22 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let scratch_need = job.scratch_size(standing.is_some());
             let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
+            finalize_static_sig(&mut job, reuse_static);
+            let placement = if cache_static_builds && job.static_sig.is_some() {
+                placed_static_slab(dest)
+            } else {
+                placed(dest, need, job.top, what)
+            };
+            let Some(placement) = placement else { continue };
             job.placement = placement;
             job.scratch = Some(scratch);
+            if cache_static_builds && let Some(sig) = job.static_sig.as_deref() {
+                if !repeated_dest && standing_static_is_reusable(dest, sig) {
+                    job.deferred_key = true;
+                } else {
+                    key_content(&mut job);
+                }
+            }
             jobs.push(job);
         }
     }
@@ -5163,9 +5496,11 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
     let compact_rehydrates = rehydrate_compact();
     let fast_trace = static_blas_fast_trace();
+    let reuse_static = static_reuse_enabled();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let repeated_dest = jobs.iter().any(|prev: &Job| prev.dest == dest);
         if let Some(mut job) = job(dest, d + 8) {
             // Rehydrated prebuilt BLASes are static non-updating world geometry; strip
             // `PERFORM_UPDATE` and promote to `PREFER_FAST_TRACE` where enabled (NVIDIA default),
@@ -5180,11 +5515,22 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                 job.flags = base;
                 size_job(ready, &mut job);
             }
+            finalize_static_sig(&mut job, reuse_static);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             // Its flags are final: a static one is keyed by what it is built from, for the
-            // structures kept by content ([`BLAS_CACHE`]).
-            key_content(&mut job);
+            // structures kept by content ([`BLAS_CACHE`]), unless a matching standing structure
+            // already allows skipping this job in place.
+            let skip_prekey = !repeated_dest
+                && job
+                    .static_sig
+                    .as_deref()
+                    .is_some_and(|sig| standing_static_is_reusable(dest, sig));
+            if skip_prekey {
+                job.deferred_key = true;
+            } else {
+                key_content(&mut job);
+            }
             jobs.push(job);
         }
     }
@@ -5369,6 +5715,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                     geom_sig: from_geom_sig,
                     // The title's own copy, in memory it gave: not the cache's to share.
                     content: None,
+                    static_sig: None,
+                    needs_positions: from.needs_positions,
                 },
             );
         }
@@ -5476,6 +5824,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         geom_sig: 0,
         inputs: (0, 0),
         content: None,
+        deferred_key: false,
+        static_sig: None,
         alias: None,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
@@ -5512,9 +5862,12 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
+    let geom_cap = count.min(MOST_GEOMETRIES) as usize;
+    let mut static_geoms = (static_reuse_enabled() && (flags & ALLOW_UPDATE) == 0)
+        .then(|| Vec::with_capacity(geom_cap));
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
+        match geometry(at + i * 56, &mut copies, static_geoms.is_some()) {
+            Ok((g, decode, positions, transform, static_geom, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
@@ -5526,6 +5879,12 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 if let Some((at, bytes)) = transform {
                     job.transforms.push((job.geometries.len(), at, bytes));
                 }
+                if let Some(vec) = &mut static_geoms {
+                    match static_geom {
+                        Some(gs) => vec.push(gs),
+                        None => static_geoms = None,
+                    }
+                }
                 job.geometries.push(g);
                 #[cfg(feature = "diagnostics")]
                 job.sources.push(seen);
@@ -5535,6 +5894,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             Err(r) => return refuse(r),
         }
     }
+    job.static_sig = static_geoms
+        .and_then(|geoms| StaticPieceSig::new(flags & !PERFORM_UPDATE, geoms))
+        .map(Arc::new);
     job.inputs = COPIES.with(|c| {
         let mut c = c.borrow_mut();
         let from = c.len();
@@ -5908,12 +6270,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    want_static_sig: bool,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
         Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
+        Option<StaticGeomSig>,
         Seen,
     ),
     Refusal,
@@ -5941,9 +6305,11 @@ fn geometry(
     // the vertex buffer, is read with the vertices from the same host copy.
     let quantised = vertex_format == 16;
     let mut positions = None;
+    let mut vb_token = None;
+    let mut sig_ok = want_static_sig;
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
-        let gpu = if quantised {
+        let (gpu, read_at, read_len) = if quantised {
             let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
             // Readable title memory: a page that is not reads as zeros in a
             // copy. A piece's address is not memory: its system copy is
@@ -5951,12 +6317,16 @@ fn geometry(
             // buffer's piece is counted.
             crate::pieces::header(header, vb);
             read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
-            copy_of(header, HEADER + len)? + HEADER
+            (copy_of(header, HEADER + len)? + HEADER, header, HEADER + len)
         } else {
-            copy_of(vb, len)?
+            (copy_of(vb, len)?, vb, len)
         };
         if gpu % comp != 0 {
             return Err(Refusal::Alignment);
+        }
+        if sig_ok {
+            vb_token = crate::pieces::immutable_token(read_at, read_len);
+            sig_ok = vb_token.is_some();
         }
         if quantised {
             let header = gpu - HEADER;
@@ -5969,13 +6339,20 @@ fn geometry(
     } else {
         0
     };
+    let mut ib_token = None;
+    let mut ib_bytes_sig = 0u32;
     let (index_gpu, decode) = match index_format {
         0 => (0, None),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
-            let gpu = copy_of(ib, u64::from(indices) * size)?;
+            let ib_len = u64::from(indices) * size;
+            let gpu = copy_of(ib, ib_len)?;
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
+            }
+            if sig_ok {
+                ib_token = crate::pieces::immutable_token(ib, ib_len);
+                sig_ok = ib_token.is_some();
             }
             (gpu, None)
         }
@@ -5989,14 +6366,33 @@ fn geometry(
                 .ok()
                 .filter(|&n| n <= u32::MAX - 16)
                 .ok_or(Refusal::Unreadable)?;
-            let gpu = copy_of(ib, len)?;
+            let read_len = crate::pieces::clamp_packed_len(ib, len);
+            let gpu = copy_of(ib, read_len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
+            }
+            if sig_ok {
+                ib_token = crate::pieces::immutable_token(ib, read_len);
+                sig_ok = ib_token.is_some();
+                ib_bytes_sig = ib_bytes;
             }
             // (the decoded buffer's address is set when it is made)
             (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
+    let static_geom = sig_ok.then(|| StaticGeomSig {
+        geom_flags: desc.Flags.0 as u32,
+        vertex_format,
+        vertex_count: vertices,
+        vertex_stride: stride,
+        vb_token,
+        index_format,
+        index_count: indices,
+        swap,
+        ib_bytes: ib_bytes_sig,
+        ib_token,
+        transform: transform_bytes.map(|(_, words)| words),
+    });
     // SAFETY: triangle descriptions (`describe` makes only those).
     unsafe {
         let t = &mut desc.Anonymous.Triangles;
@@ -6018,7 +6414,7 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Ok((desc, decode, positions, transform_bytes, static_geom, seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -6514,11 +6910,41 @@ fn record_jobs(
     // Drain any amortized batch of fence-completed static `rehydrated()` BLAS compactions
     // into persistent `SLABS` (1 atomic load fast path when queue is empty).
     drain_rehydrate_compactions(&l4, l);
-    // A static prebuilt structure whose content is kept takes the kept structure: its job
-    // decodes, places and builds nothing ([`BLAS_CACHE`]).
-    if rehydrate {
-        blas_cache_claim(&mut jobs);
+    // Standing in-place skip (`VICTORYX_RT_STATIC_REUSE`): when [`MAP`] at `job.dest` already
+    // holds a submitted, unmutated non-updatable structure with an identical [`StaticPieceSig`],
+    // valid `PieceToken`s, and a live backing resource, skip `DECODE` / `POSITIONS` / `TRIANGLES`
+    // and `BuildRaytracingAccelerationStructure` completely.
+    if static_reuse_enabled() && jobs.iter().any(|j| j.static_sig.is_some()) {
+        let mut mutated_dests = crate::host::FastSet::default();
+        let mut skipped = 0u64;
+        jobs.retain(|j| {
+            if !mutated_dests.contains(&j.dest)
+                && let Some(sig) = j.static_sig.as_deref()
+                && standing_static_is_reusable(j.dest, sig)
+            {
+                skipped += 1;
+                return false;
+            }
+            mutated_dests.insert(j.dest);
+            true
+        });
+        if skipped != 0 {
+            C[C_STATIC_SKIPPED].fetch_add(skipped, Ordering::Relaxed);
+        }
+        if jobs.is_empty() {
+            return false;
+        }
+        for j in &mut jobs {
+            if j.deferred_key {
+                j.deferred_key = false;
+                key_content_with_copies(j, copies);
+            }
+        }
     }
+    // A static structure (`rehydrated()` or `posts.is_empty()` `PieceToken`-backed `built()`)
+    // whose content is kept takes the kept structure: its job decodes, places and builds
+    // nothing ([`BLAS_CACHE`]).
+    blas_cache_claim(&mut jobs);
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -6793,6 +7219,8 @@ fn record_jobs(
             // build, and published with the batch (in job order, against the same standing
             // generation); nothing is placed, sized, built or queried.
             if let Some(kept) = job.alias.take() {
+                let mut structure = kept.structure();
+                structure.static_sig = job.static_sig.take();
                 accepted.push(AcceptedBuild {
                     k,
                     dest: job.dest,
@@ -6803,10 +7231,10 @@ fn record_jobs(
                     keep_whole: false,
                     updating: false,
                     do_rehydrate_compact: false,
-                    counter: C_REHYDRATES,
+                    counter: if rehydrate { C_REHYDRATES } else { C_BUILDS },
                     desc: Default::default(),
                     alias: true,
-                    structure: kept.structure(),
+                    structure,
                 });
                 continue;
             }
@@ -6934,8 +7362,8 @@ fn record_jobs(
             };
             // A bottom level's copy: in its own range again where its structure is built in
             // place (an update always is) and the range is large enough and unshared, else a new one.
-            let range = if job.top {
-                job.array.clone()
+            let (range, needs_positions) = if job.top {
+                (job.array.clone(), false)
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
                 let own = previous
@@ -6943,14 +7371,15 @@ fn record_jobs(
                     .filter(|s| !s.top && s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len && !r.shared.load(Ordering::Acquire));
-                if triangles == 0 {
+                let r = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     Some(own)
                 } else {
                     allocate(len, triangles, false)
-                }
+                };
+                (r, triangles > 0)
             };
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
@@ -6965,6 +7394,10 @@ fn record_jobs(
                 .as_ref()
                 .filter(|_| !updating && flags == job.flags && lease.is_some())
                 .map(|keyed| keyed.content.clone());
+            let static_sig = job
+                .static_sig
+                .take()
+                .filter(|_| !updating && flags == job.flags);
             if content.is_some() {
                 if let Some(lease) = &lease {
                     lease.shared.store(true, Ordering::Release);
@@ -7012,6 +7445,8 @@ fn record_jobs(
                     build_flags: flags & !PERFORM_UPDATE,
                     geom_sig,
                     content,
+                    static_sig,
+                    needs_positions,
                 },
             });
         }
@@ -9198,19 +9633,21 @@ pub(crate) fn report(frames: f64) {
         );
     }
     {
-        let n: [u64; 8] = std::array::from_fn(|i| BLAS_CACHE_N[i].swap(0, Ordering::Relaxed));
+        let n: [u64; 9] = std::array::from_fn(|i| BLAS_CACHE_N[i].swap(0, Ordering::Relaxed));
         let (kept, kept_bytes) = {
             let cache = blas_cache();
             (cache.len(), cache.bytes)
         };
+        let static_skipped = per(C_STATIC_SKIPPED);
         let per = |i: usize| n[i] as f64 / frames;
         tracing::debug!(
-            "  host ray tracing, static prebuilt structures kept by content (VICTORYX_RT_BLAS_CACHE, cap {} MB): kept \
-             past their names {kept} ({:.1} MB); per frame: rehydrates that took a kept structure, nothing built \
-             {:.2} (claimed from the one standing at their own name {:.2}), keyed builds {:.2}, static rehydrates \
-             not keyed (inputs not the CPU's to read, or over {} MB) {:.2}, contents sealed {:.2}, spoiled (inputs \
-             changed or taken back before the build ran, or its list ran again) {:.2}, structures kept at their \
-             name's end {:.2}, let go of for the cap {:.2}",
+            "  host ray tracing, static structures kept by content and PieceToken standing skip (VICTORYX_RT_BLAS_CACHE, \
+             cap {} MB; VICTORYX_RT_STATIC_REUSE): kept past their names {kept} ({:.1} MB); per frame: standing \
+             PieceToken skips {static_skipped:.2}, jobs that took a kept structure with nothing built {:.2} \
+             (claimed from the one standing at their own name {:.2}), keyed builds {:.2}, static jobs not keyed \
+             (inputs not the CPU's to read, or over {} MB) {:.2}, contents sealed {:.2} (O(1) PieceToken-sealed \
+             {:.2}), spoiled (inputs changed or taken back before the build ran, or its list ran again) {:.2}, \
+             structures kept at their name's end {:.2}, let go of for the cap {:.2}",
             blas_cache_cap() >> 20,
             kept_bytes as f64 / (1 << 20) as f64,
             per(N_SERVED),
@@ -9219,6 +9656,7 @@ pub(crate) fn report(frames: f64) {
             CONTENT_MOST_BYTES >> 20,
             per(N_UNKEYED),
             per(N_SEALED),
+            per(N_FAST_SEALED),
             per(N_SPOILED),
             per(N_KEPT),
             per(N_LET_GO),
@@ -11222,6 +11660,8 @@ mod cpu_overhaul_tests {
             updated: None,
             indices: None,
             content: None,
+            static_sig: None,
+            needs_positions: false,
         }
     }
 
@@ -12963,5 +13403,510 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 old_live_ms / new_live_ms.max(1e-6)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod static_piece_reuse_tests {
+    use super::{
+        ALLOW_COMPACTION, ALLOW_UPDATE, BLAS_CACHE_N, CachedBlas, Content, ContentPlan,
+        ContentSeal, CopyAccess, Job, JobContent, Lease, N_FAST_SEALED, PERFORM_UPDATE,
+        PREFER_FAST_TRACE, Range, StaticGeomSig, StaticPieceSig, Structure, Versions,
+        can_skip_standing_static, finalize_static_sig,
+    };
+    use crate::pieces::{self, test_support::TestPiecesScope};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIFactory4};
+
+    fn warp_device_and_buffer() -> Option<(ID3D12Device, ID3D12Resource)> {
+        // SAFETY: enumerates WARP software adapter and creates a 4 KiB buffer for unit testing.
+        unsafe {
+            let factory: IDXGIFactory4 =
+                CreateDXGIFactory2(windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let warp = factory.EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>().ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            let device = device?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 4096,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                .ok()?;
+            Some((device, buf?))
+        }
+    }
+
+    fn sample_geom_sig(
+        vb_tok: Option<pieces::PieceToken>,
+        ib_tok: Option<pieces::PieceToken>,
+        transform: Option<[u32; 12]>,
+    ) -> StaticGeomSig {
+        StaticGeomSig {
+            geom_flags: 1,
+            vertex_format: 6,
+            vertex_count: 64,
+            vertex_stride: 12,
+            vb_token: vb_tok,
+            index_format: 57,
+            index_count: 192,
+            swap: false,
+            ib_bytes: 0,
+            ib_token: ib_tok,
+            transform,
+        }
+    }
+
+    #[test]
+    fn content_plan_digest_is_equivalent_across_placed_piece_vertex_copy_and_raw_memory() {
+        let mut scope = TestPiecesScope::new();
+        let vb_bytes: Vec<u8> = (0..768u32).map(|i| ((i * 37 + 5) & 0xFF) as u8).collect();
+        let ib_bytes: Vec<u8> = (0..384u32).map(|i| ((i * 91 + 13) & 0xFF) as u8).collect();
+        let meta = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        let vb_placed = scope.add_placed(0xE001, vb_bytes.as_ptr() as usize, vb_bytes.len());
+        let ib_placed = scope.add_placed(0xE002, ib_bytes.as_ptr() as usize, ib_bytes.len());
+        let vb_vcopy = scope.add_vertex_copy(0xE003, vb_bytes.as_ptr() as usize, vb_bytes.len());
+
+        let mut plan_placed = ContentPlan {
+            meta: meta.clone(),
+            reads: vec![(vb_placed, vb_bytes.len() as u64), (ib_placed, ib_bytes.len() as u64)],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_placed, watch_placed) = plan_placed.initial_digest().expect("placed digest");
+        assert!(plan_placed.tokens.is_some(), "100% Placed plan must record PieceTokens");
+        assert!(plan_placed.can_fast_seal());
+        assert_eq!(
+            watch_placed,
+            vec![
+                (vb_bytes.as_ptr() as u64, vb_bytes.len() as u64),
+                (ib_bytes.as_ptr() as u64, ib_bytes.len() as u64),
+            ]
+        );
+
+        // Fallback `digest()` on the same plan yields the exact same 128-bit key.
+        let (key_rehash, _) = plan_placed.digest().expect("fallback digest");
+        assert_eq!(key_placed, key_rehash);
+
+        // Hybrid `VertexCopy` + `Placed` yields the exact same key, with `tokens == None`.
+        let mut plan_vcopy = ContentPlan {
+            meta: meta.clone(),
+            reads: vec![(vb_vcopy, vb_bytes.len() as u64), (ib_placed, ib_bytes.len() as u64)],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_vcopy, _) = plan_vcopy.initial_digest().expect("vertex copy digest");
+        assert_eq!(key_vcopy, key_placed);
+        assert!(plan_vcopy.tokens.is_none(), "VertexCopy must never enable O(1) PieceToken seal");
+        assert!(!plan_vcopy.can_fast_seal());
+
+        // Plain non-piece memory yields the exact same key, with `tokens == None`.
+        let mut plan_raw = ContentPlan {
+            meta,
+            reads: vec![
+                (vb_bytes.as_ptr() as u64, vb_bytes.len() as u64),
+                (ib_bytes.as_ptr() as u64, ib_bytes.len() as u64),
+            ],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_raw, _) = plan_raw.initial_digest().expect("raw memory digest");
+        assert_eq!(key_raw, key_placed);
+        assert!(plan_raw.tokens.is_none());
+    }
+
+    #[test]
+    fn content_seal_o1_fast_path_and_mid_flight_release_or_mutation_fallbacks() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+
+        let mut scope = TestPiecesScope::new();
+        let page_len = 8192usize;
+        // SAFETY: test-owned VirtualAlloc region freed before return.
+        let mem = unsafe {
+            VirtualAlloc(std::ptr::null(), page_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        assert!(!mem.is_null());
+        // SAFETY: `mem` is valid and writable for `page_len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(mem, page_len) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((i * 53 + 9) & 0xFF) as u8;
+        }
+
+        // 1. O(1) fast seal: even with backing memory protected `PAGE_NOACCESS` after `initial_digest`,
+        //    `ContentSeal::drop` validates via `PieceToken`s without reading memory!
+        let vb_piece = scope.add_placed(0xF001, mem as usize, 4096);
+        let ib_piece = scope.add_placed(0xF002, mem as usize + 4096, 2048);
+        let mut plan_fast = ContentPlan {
+            meta: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            reads: vec![(vb_piece, 4096), (ib_piece, 2048)],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_fast, _) = plan_fast.initial_digest().unwrap();
+        let content_fast = Arc::new(Content::new(key_fast));
+
+        let mut old_prot = 0u32;
+        // SAFETY: `mem` is our `VirtualAlloc` allocation of `page_len` bytes.
+        assert_ne!(unsafe { VirtualProtect(mem.cast(), page_len, PAGE_NOACCESS, &mut old_prot) }, 0);
+        let fast_before = BLAS_CACHE_N[N_FAST_SEALED].load(Ordering::Relaxed);
+        drop(ContentSeal(vec![JobContent {
+            content: content_fast.clone(),
+            plan: plan_fast,
+        }]));
+        assert!(content_fast.sealed(), "O(1) PieceToken seal must succeed without re-reading memory");
+        assert!(BLAS_CACHE_N[N_FAST_SEALED].load(Ordering::Relaxed) > fast_before);
+
+        // Restore `PAGE_READWRITE` for fallback tests.
+        // SAFETY: `mem` is our `VirtualAlloc` allocation.
+        assert_ne!(unsafe { VirtualProtect(mem.cast(), page_len, PAGE_READWRITE, &mut old_prot) }, 0);
+
+        // 2. Mid-flight piece release invalidates `PieceToken`s; fallback `plan.digest()` rejects and spoils.
+        let mut plan_released = ContentPlan {
+            meta: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            reads: vec![(vb_piece, 4096), (ib_piece, 2048)],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_rel, _) = plan_released.initial_digest().unwrap();
+        let content_rel = Arc::new(Content::new(key_rel));
+        assert!(plan_released.can_fast_seal());
+        pieces::ended(0xF002, mem as usize + 4096);
+        assert!(!plan_released.can_fast_seal());
+        drop(ContentSeal(vec![JobContent {
+            content: content_rel.clone(),
+            plan: plan_released,
+        }]));
+        assert!(!content_rel.sealed(), "mid-flight piece release must spoil ContentSeal");
+
+        // 3. Mid-flight same-slot ABA piece recreation with identical bytes MUST still spoil!
+        let aba_addr = scope.add_placed(0xF003, mem as usize, 2048);
+        let mut plan_aba = ContentPlan {
+            meta: vec![1, 2, 3, 4],
+            reads: vec![(aba_addr, 2048)],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_aba, _) = plan_aba.initial_digest().unwrap();
+        let content_aba = Arc::new(Content::new(key_aba));
+        let slot_off = aba_addr - (aba_addr & !(pieces::LARGE - 1));
+        pieces::unmade(aba_addr);
+        // Recreate a brand-new placed piece at the exact same slot & offset over the exact same bytes.
+        let recreated = scope.add_placed_at_offset(0, slot_off, 0xF004, mem as usize, 2048);
+        assert_eq!(recreated, aba_addr);
+        assert!(!plan_aba.can_fast_seal());
+        drop(ContentSeal(vec![JobContent {
+            content: content_aba.clone(),
+            plan: plan_aba,
+        }]));
+        assert!(!content_aba.sealed(), "same-slot ABA piece recreation mid-flight must spoil");
+
+        // 4. Non-PieceToken raw memory fallback seals when unchanged and spoils when mutated.
+        let mut raw_buf = vec![0x5Au8; 1024];
+        let mut plan_raw_ok = ContentPlan {
+            meta: vec![9, 9, 9, 9],
+            reads: vec![(raw_buf.as_ptr() as u64, raw_buf.len() as u64)],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_raw_ok, _) = plan_raw_ok.initial_digest().unwrap();
+        let content_raw_ok = Arc::new(Content::new(key_raw_ok));
+        drop(ContentSeal(vec![JobContent {
+            content: content_raw_ok.clone(),
+            plan: plan_raw_ok,
+        }]));
+        assert!(content_raw_ok.sealed());
+
+        let mut plan_raw_mut = ContentPlan {
+            meta: vec![9, 9, 9, 9],
+            reads: vec![(raw_buf.as_ptr() as u64, raw_buf.len() as u64)],
+            tokens: None,
+            recorded_piece_ids: Box::new([]),
+        };
+        let (key_raw_mut, _) = plan_raw_mut.initial_digest().unwrap();
+        let content_raw_mut = Arc::new(Content::new(key_raw_mut));
+        raw_buf[511] ^= 0x01;
+        drop(ContentSeal(vec![JobContent {
+            content: content_raw_mut.clone(),
+            plan: plan_raw_mut,
+        }]));
+        assert!(!content_raw_mut.sealed(), "1-bit mutation before fence must spoil fallback ContentSeal");
+
+        // SAFETY: frees the test's `VirtualAlloc` region.
+        unsafe {
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn static_piece_sig_detects_every_field_change_and_finalize_gates_invariants() {
+        let mut scope = TestPiecesScope::new();
+        let vb = vec![1u8; 1024];
+        let ib = vec![2u8; 512];
+        let vb_addr = scope.add_placed(0x9101, vb.as_ptr() as usize, vb.len());
+        let ib_addr = scope.add_placed(0x9102, ib.as_ptr() as usize, ib.len());
+
+        let vb_tok = pieces::immutable_token(vb_addr, 768).unwrap();
+        let ib_tok = pieces::immutable_token(ib_addr, 384).unwrap();
+        let xform = [
+            0x3F80_0000u32, 0, 0, 0x4120_0000,
+            0, 0x3F80_0000, 0, 0x40A0_0000,
+            0, 0, 0x3F80_0000, 0,
+        ];
+
+        let base_geom = sample_geom_sig(Some(vb_tok), Some(ib_tok), Some(xform));
+        let sig_a = StaticPieceSig::new(PREFER_FAST_TRACE, vec![base_geom.clone()]).unwrap();
+        let sig_b = StaticPieceSig::new(PREFER_FAST_TRACE, vec![base_geom.clone()]).unwrap();
+        assert_eq!(sig_a, sig_b);
+        assert!(sig_a.tokens_still_valid());
+
+        // Any build flag, geometry flag, format, count, stride, swap, ib_bytes, or 1-bit transform change mismatches.
+        assert_ne!(
+            sig_a,
+            StaticPieceSig::new(PREFER_FAST_TRACE | ALLOW_COMPACTION, vec![base_geom.clone()]).unwrap()
+        );
+        let mut g_flag = base_geom.clone();
+        g_flag.geom_flags ^= 1;
+        assert_ne!(sig_a, StaticPieceSig::new(PREFER_FAST_TRACE, vec![g_flag]).unwrap());
+
+        let mut g_stride = base_geom.clone();
+        g_stride.vertex_stride = 16;
+        assert_ne!(sig_a, StaticPieceSig::new(PREFER_FAST_TRACE, vec![g_stride]).unwrap());
+
+        let mut g_swap = base_geom.clone();
+        g_swap.swap = true;
+        assert_ne!(sig_a, StaticPieceSig::new(PREFER_FAST_TRACE, vec![g_swap]).unwrap());
+
+        let mut xform_mut = xform;
+        xform_mut[11] ^= 1;
+        let g_xform = sample_geom_sig(Some(vb_tok), Some(ib_tok), Some(xform_mut));
+        assert_ne!(sig_a, StaticPieceSig::new(PREFER_FAST_TRACE, vec![g_xform]).unwrap());
+        let g_no_xform = sample_geom_sig(Some(vb_tok), Some(ib_tok), None);
+        assert_ne!(sig_a, StaticPieceSig::new(PREFER_FAST_TRACE, vec![g_no_xform]).unwrap());
+
+        // `finalize_static_sig` rejects disabled switch, TLAS, non-empty `posts`, `ALLOW_UPDATE`, `PERFORM_UPDATE`.
+        let mk_job = |top: bool, flags: u32, posts: Vec<u64>| Job {
+            dest: 0x5000,
+            top,
+            flags,
+            count: 1,
+            geometries: vec![D3D12_RAYTRACING_GEOMETRY_DESC::default()],
+            decodes: Vec::new(),
+            kept: None,
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: Default::default(),
+            placement: super::Placement::Slab,
+            scratch: None,
+            posts,
+            geom_sig: 0,
+            inputs: (0, 0),
+            content: None,
+            deferred_key: false,
+            static_sig: Some(Arc::new(sig_a.clone())),
+            alias: None,
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        };
+
+        let mut ok_job = mk_job(false, PREFER_FAST_TRACE | ALLOW_COMPACTION, Vec::new());
+        finalize_static_sig(&mut ok_job, true);
+        assert_eq!(
+            ok_job.static_sig.as_ref().unwrap().build_flags,
+            PREFER_FAST_TRACE | ALLOW_COMPACTION
+        );
+
+        let mut off_job = mk_job(false, PREFER_FAST_TRACE, Vec::new());
+        finalize_static_sig(&mut off_job, false);
+        assert!(off_job.static_sig.is_none());
+
+        let mut posts_job = mk_job(false, PREFER_FAST_TRACE | ALLOW_COMPACTION, vec![0x9000]);
+        finalize_static_sig(&mut posts_job, true);
+        assert!(posts_job.static_sig.is_none(), "non-empty posts must never skip built()");
+
+        let mut upd_job = mk_job(false, ALLOW_UPDATE, Vec::new());
+        finalize_static_sig(&mut upd_job, true);
+        assert!(upd_job.static_sig.is_none());
+
+        let mut refit_job = mk_job(false, PERFORM_UPDATE, Vec::new());
+        finalize_static_sig(&mut refit_job, true);
+        assert!(refit_job.static_sig.is_none());
+
+        let mut top_job = mk_job(true, PREFER_FAST_TRACE, Vec::new());
+        finalize_static_sig(&mut top_job, true);
+        assert!(top_job.static_sig.is_none());
+
+        // `gpu_written` immediately invalidates `sig_a.tokens_still_valid()`.
+        pieces::gpu_written(ib_addr, 16);
+        assert!(!sig_a.tokens_still_valid());
+    }
+
+    #[test]
+    fn standing_in_place_skip_and_cached_blas_positions_invariants() {
+        let Some((_dev, res)) = warp_device_and_buffer() else {
+            eprintln!("no WARP device: standing skip & CachedBlas check skipped");
+            return;
+        };
+        let mut scope = TestPiecesScope::new();
+        let vb = vec![0x12u8; 1024];
+        let ib = vec![0x34u8; 512];
+        let vb_addr = scope.add_placed(0x9201, vb.as_ptr() as usize, vb.len());
+        let ib_addr = scope.add_placed(0x9202, ib.as_ptr() as usize, ib.len());
+        let vb_tok = pieces::immutable_token(vb_addr, 1024).unwrap();
+        let ib_tok = pieces::immutable_token(ib_addr, 512).unwrap();
+
+        let sig = Arc::new(
+            StaticPieceSig::new(
+                PREFER_FAST_TRACE,
+                vec![sample_geom_sig(Some(vb_tok), Some(ib_tok), None)],
+            )
+            .unwrap(),
+        );
+        // Synthetic non-pool `Range` (`POOL` is `None` in unit tests, so `Range::drop` is a safe no-op)
+        // and non-slab `Lease`? Note: `Lease::drop` accesses `SLABS`, so for `CachedBlas` we insert a
+        // matching dummy `Slab` entry or test `Placement::Block` (`lease: None`) for standing skip first!
+        let pos_range = Arc::new(Range {
+            at: 256,
+            len: 1024,
+            triangles: 24,
+            array: false,
+            span: None,
+            shared: AtomicBool::new(false),
+        });
+
+        let dest = 0x7E00_1000u64;
+        let mk_structure = |range: Option<Arc<Range>>, needs_positions: bool| Structure {
+            resource: res.clone(),
+            gpu: dest,
+            size: 2048,
+            lease: None,
+            span: None,
+            top: false,
+            updatable: false,
+            holds: None,
+            range,
+            ranges: None,
+            compactable: false,
+            compacted: None,
+            refitted: false,
+            updated: None,
+            indices: None,
+            build_flags: PREFER_FAST_TRACE,
+            geom_sig: 0x1234,
+            content: None,
+            static_sig: Some(sig.clone()),
+            needs_positions,
+        };
+
+        let mut versions: Versions = Versions::new();
+        let g = versions.record_on(mk_structure(Some(pos_range.clone()), true), false, 77);
+        // Unsubmitted (`pending` non-empty, `submitted` None) MUST NOT skip!
+        assert!(!can_skip_standing_static(dest, &versions, &sig, None, |_, _| true));
+
+        versions.submit(&g, false).unwrap();
+        // Submitted, matching `sig`, valid tokens, live block, and present `positions` range -> SKIPS!
+        assert!(can_skip_standing_static(dest, &versions, &sig, None, |d, _| d == dest));
+        // Dead backing block -> MUST NOT skip!
+        assert!(!can_skip_standing_static(dest, &versions, &sig, None, |_, _| false));
+        // Active foreign writer in `CopyAccess` -> MUST NOT skip!
+        let mut foreign_access = CopyAccess::default();
+        assert!(foreign_access.write(88));
+        assert!(!can_skip_standing_static(dest, &versions, &sig, Some(&foreign_access), |_, _| true));
+        // Same-list writer in `CopyAccess` -> allowed!
+        let mut own_access = CopyAccess::default();
+        assert!(own_access.write(77));
+        assert!(can_skip_standing_static(dest, &versions, &sig, Some(&own_access), |_, _| true));
+
+        // Pending replacement recorded on top of `submitted` -> MUST NOT skip!
+        let p = versions.record_on(mk_structure(Some(pos_range.clone()), true), true, 78);
+        assert!(!can_skip_standing_static(dest, &versions, &sig, None, |_, _| true));
+        versions.take_pending(&p).unwrap();
+        assert!(can_skip_standing_static(dest, &versions, &sig, None, |_, _| true));
+
+        // Missing `positions` range when `needs_positions == true` -> MUST NOT skip and MUST NOT enter `CachedBlas`!
+        let mut missing_pos_versions: Versions = Versions::new();
+        let g_nopos = missing_pos_versions.record_on(mk_structure(None, true), false, 77);
+        missing_pos_versions.submit(&g_nopos, false).unwrap();
+        assert!(!can_skip_standing_static(dest, &missing_pos_versions, &sig, None, |_, _| true));
+
+        // Verify `CachedBlas` carries the decoded `positions` `Range` and marks both `lease` & `range` shared.
+        let slab_id = {
+            let mut s = super::slabs();
+            let id = s.next;
+            s.next += 1;
+            let mut free = super::Runs::new(4096);
+            let _ = free.take(2048);
+            let max_free = free.max_free();
+            s.leases += 1;
+            s.leased += 2048;
+            s.by_id.insert(
+                id,
+                super::Slab {
+                    resource: res.clone(),
+                    gpu: 0x9_0000_0000,
+                    len: 4096,
+                    free,
+                    used: 2048,
+                    max_free,
+                    compacted: false,
+                },
+            );
+            id
+        };
+        let lease = Arc::new(Lease {
+            slab: slab_id,
+            at: 0,
+            len: 2048,
+            resource: res.clone(),
+            gpu: 0x9_0000_0000,
+            staging: false,
+            compacted: false,
+            shared: AtomicBool::new(false),
+        });
+        let sealed_content = Arc::new(Content::new(0xCAFE_BABE_1234_5678));
+        assert!(sealed_content.seal());
+
+        let mut slab_struct = mk_structure(None, true);
+        slab_struct.lease = Some(lease.clone());
+        slab_struct.gpu = lease.gpu;
+        slab_struct.content = Some(sealed_content.clone());
+        assert!(
+            CachedBlas::of(&slab_struct).is_none(),
+            "triangle BLAS missing positions Range must never be cached in BLAS_CACHE"
+        );
+
+        slab_struct.range = Some(pos_range.clone());
+        let cached = CachedBlas::of(&slab_struct).expect("complete slab BLAS with positions Range");
+        assert!(lease.shared.load(Ordering::Acquire));
+        assert!(pos_range.shared.load(Ordering::Acquire));
+        assert_eq!(cached.bytes(), 2048 + 1024);
+        let restored = cached.structure();
+        assert!(Arc::ptr_eq(restored.range.as_ref().unwrap(), &pos_range));
+        assert!(restored.needs_positions);
+
+        // Invalidating `filled` on `vb` immediately disables standing skip!
+        pieces::filled(vb.as_ptr() as usize, 64);
+        assert!(!can_skip_standing_static(dest, &versions, &sig, None, |_, _| true));
     }
 }

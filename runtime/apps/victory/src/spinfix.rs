@@ -1,7 +1,7 @@
 //! The title's recursive lock, its job-queue pop and its frame heaps'
 //! allocator, each done as the title does it but kinder to a PC's cores
-//! (`VICTORYX_TTAS_SPINFIX`, off by default; `1`/`all` or any of
-//! `lock,pop,heap`).
+//! (`VICTORYX_TTAS_SPINFIX`, `heap` on by default; `0`/`off` for none,
+//! `1`/`all` for all three, or any of `lock,pop,heap`).
 //!
 //! - `lock` (title+0x4B40, `sys_cs_lock`): the title tries a locked
 //!   compare-exchange on every spin, which on a PC with many cores keeps the
@@ -22,9 +22,9 @@
 //!   same bump of the heap's packed state; anything it does not cover, and a
 //!   full heap, goes to the title's function.
 //!
-//! Every result is the title's; only how long a waiting thread spins and how
-//! hard it presses on the cache line change. That is timing, hence off until
-//! an A/B on frame-time lows and hitches says otherwise.
+//! Every result is the title's; `heap` is pure deterministic arithmetic and
+//! enabled by default, while `lock` and `pop` alter spin backoff timing and
+//! stay opt-in unless asked for.
 //!
 //! Ported from larp-more-better/larp-more-better 2f3d9c9
 //! (`apps/larp/src/hooks.rs`, its spin fixes; GPL-3.0-or-later).
@@ -49,15 +49,18 @@ struct Parts {
     heap: bool,
 }
 
-/// `VICTORYX_TTAS_SPINFIX`: unset, empty or `0` none; `1`/`all` all three;
-/// otherwise a comma list of `lock`, `pop`, `heap`. A word it does not
-/// know is returned so it can be said.
+/// `VICTORYX_TTAS_SPINFIX`: unset or empty enables `heap` only; `0`/`off`
+/// disables all three; `1`/`all` enables all three; otherwise a comma list of
+/// `lock`, `pop`, `heap`. A word it does not know is returned so it can be
+/// said.
 fn parse(value: Option<&str>) -> (Parts, Vec<String>) {
     let mut parts = Parts::default();
     let mut unknown = Vec::new();
-    let value = value.map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
-    match value.as_str() {
-        "" | "0" | "off" | "false" | "no" => {}
+    let Some(raw) = value.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+        return (Parts { lock: false, pop: false, heap: true }, unknown);
+    };
+    match raw.as_str() {
+        "0" | "off" | "false" | "no" => {}
         "1" | "on" | "true" | "yes" | "all" => parts = Parts { lock: true, pop: true, heap: true },
         list => {
             for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
@@ -394,14 +397,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_parts_are_none_unless_asked() {
+    fn heap_is_default_and_explicit_overrides_select_requested_parts() {
         let none = Parts::default();
+        let heap_only = Parts { lock: false, pop: false, heap: true };
         let all = Parts { lock: true, pop: true, heap: true };
-        assert_eq!(parse(None).0, none);
-        assert_eq!(parse(Some("0")).0, none);
-        assert_eq!(parse(Some("1")).0, all);
-        assert_eq!(parse(Some("all")).0, all);
+        assert_eq!(parse(None).0, heap_only);
+        assert_eq!(parse(Some("")).0, heap_only);
+        assert_eq!(parse(Some("   ")).0, heap_only);
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(parse(Some(off)).0, none, "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", "all", " ALL "] {
+            assert_eq!(parse(Some(on)).0, all, "{on:?}");
+        }
+        assert_eq!(parse(Some("lock")).0, Parts { lock: true, pop: false, heap: false });
+        assert_eq!(parse(Some("pop")).0, Parts { lock: false, pop: true, heap: false });
+        assert_eq!(parse(Some("heap")).0, heap_only);
         assert_eq!(parse(Some("lock, heap")).0, Parts { lock: true, pop: false, heap: true });
+        assert_eq!(parse(Some("lock, pop")).0, Parts { lock: true, pop: true, heap: false });
         let (parts, unknown) = parse(Some("pop,spin"));
         assert_eq!(parts, Parts { lock: false, pop: true, heap: false });
         assert_eq!(unknown, ["spin"]);

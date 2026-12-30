@@ -1033,8 +1033,97 @@ const NOT_WATCHED: u8 = 2;
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let yes = std::arch::is_x86_feature_detected!("avx2");
+            STATE.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+    let len = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len <= a.len(), b.len()`; unaligned loads allowed.
+        let (m0, m1) = unsafe {
+            let a0 = _mm256_loadu_si256(ap.add(i).cast::<__m256i>());
+            let b0 = _mm256_loadu_si256(bp.add(i).cast::<__m256i>());
+            let a1 = _mm256_loadu_si256(ap.add(i + 32).cast::<__m256i>());
+            let b1 = _mm256_loadu_si256(bp.add(i + 32).cast::<__m256i>());
+            (
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, b0)) as u32,
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a1, b1)) as u32,
+            )
+        };
+        if (m0 & m1) != u32::MAX {
+            if m0 != u32::MAX {
+                return Some(i + (!m0).trailing_zeros() as usize);
+            }
+            return Some(i + 32 + (!m1).trailing_zeros() as usize);
+        }
+        i += 64;
+    }
+    if i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let m = unsafe {
+            let av = _mm256_loadu_si256(ap.add(i).cast::<__m256i>());
+            let bv = _mm256_loadu_si256(bp.add(i).cast::<__m256i>());
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(av, bv)) as u32
+        };
+        if m != u32::MAX {
+            return Some(i + (!m).trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let (aw, bw) = unsafe {
+            (
+                (ap.add(i) as *const u64).read_unaligned(),
+                (bp.add(i) as *const u64).read_unaligned(),
+            )
+        };
+        if aw != bw {
+            return Some(i + ((aw ^ bw).trailing_zeros() as usize / 8));
+        }
+        i += 8;
+    }
+    while i < len {
+        if a[i] != b[i] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= 32 && has_avx2() {
+        // SAFETY: runtime AVX2 check passed.
+        return unsafe { first_difference_avx2(a, b) };
+    }
+    first_difference_scalar(a, b)
+}
+
+fn first_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -2094,9 +2183,49 @@ pub(crate) unsafe fn diff_copy_wb(dst: *mut u8, src: &[u8]) -> usize {
 /// The bytes of one of the CPU's write-combining buffers.
 const WC_LINE: usize = 64;
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn differing_lines_avx2(a: &[u8], b: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+    let lines = a.len().min(b.len()) / WC_LINE;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut k = 0usize;
+    while k < lines {
+        let off = k * WC_LINE;
+        // SAFETY: `off + 64 <= lines * WC_LINE <= a.len(), b.len()`.
+        let same = unsafe {
+            let a0 = _mm256_loadu_si256(ap.add(off).cast::<__m256i>());
+            let b0 = _mm256_loadu_si256(bp.add(off).cast::<__m256i>());
+            let a1 = _mm256_loadu_si256(ap.add(off + 32).cast::<__m256i>());
+            let b1 = _mm256_loadu_si256(bp.add(off + 32).cast::<__m256i>());
+            _mm256_movemask_epi8(_mm256_and_si256(
+                _mm256_cmpeq_epi8(a0, b0),
+                _mm256_cmpeq_epi8(a1, b1),
+            )) == -1
+        };
+        if same {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
+
 /// How many whole [`WC_LINE`]s from the first of `a` and `b` on differ, each
 /// of them in some byte.
 fn differing_lines(a: &[u8], b: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= WC_LINE && has_avx2() {
+        // SAFETY: runtime AVX2 check passed.
+        return unsafe { differing_lines_avx2(a, b) };
+    }
+    differing_lines_scalar(a, b)
+}
+
+fn differing_lines_scalar(a: &[u8], b: &[u8]) -> usize {
     let (a, b) = (a.as_chunks::<WC_LINE>().0, b.as_chunks::<WC_LINE>().0);
     a.iter().zip(b).take_while(|(a, b)| a != b).count()
 }
@@ -7635,10 +7764,33 @@ mod tests {
             // One byte of a line is enough for it to differ.
             let differs: Vec<u8> = (0..len).map(|i| if i % 64 == 33 { 2 } else { 1 }).collect();
             assert_eq!(differing_lines(&a, &differs), len / 64, "len={len}");
+            assert_eq!(differing_lines_scalar(&a, &differs), len / 64, "len={len}");
             for equal in 0..len / 64 {
                 let mut b = differs.clone();
                 b[equal * 64 + 33] = 1;
                 assert_eq!(differing_lines(&a, &b), equal, "len={len}");
+                assert_eq!(differing_lines_scalar(&a, &b), equal, "len={len}");
+            }
+        }
+        // Verify every byte lane 0..64 and unaligned slice offsets match scalar reference.
+        let base = vec![0x5Au8; 320];
+        for skew in 0..17usize {
+            let a = &base[skew..skew + 259];
+            assert_eq!(first_difference(a, a), None);
+            for pos in 0..a.len() {
+                let mut b = a.to_vec();
+                b[pos] ^= 0x01;
+                assert_eq!(first_difference(a, &b), Some(pos), "skew={skew} pos={pos}");
+                assert_eq!(
+                    first_difference(a, &b),
+                    first_difference_scalar(a, &b),
+                    "skew={skew} pos={pos}"
+                );
+                assert_eq!(
+                    differing_lines(a, &b),
+                    differing_lines_scalar(a, &b),
+                    "skew={skew} pos={pos}"
+                );
             }
         }
     }

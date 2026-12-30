@@ -410,6 +410,204 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// Monotonic counter bumped whenever the active camera view mode toggles
+/// (e.g. first-person / third-person switch on the camera selector hook).
+static VIEW_MODE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Notes a camera view-mode toggle so the next upscaler dispatch resets
+/// temporal history across all upscalers and frame generators.
+pub fn note_view_mode_toggle() {
+    VIEW_MODE_GEN.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn view_mode_generation() -> u64 {
+    VIEW_MODE_GEN.load(Relaxed)
+}
+
+fn parse_camera_cut_reset_var(name: &str) -> bool {
+    vx_core::switch::on_unless_off(name)
+}
+
+/// Whether engine camera-cut / motion-discontinuity detection forces a
+/// temporal reset across upscalers and frame generation
+/// (`VICTORYX_CAMERA_CUT_RESET`, default on).
+pub(crate) fn camera_cut_reset_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_camera_cut_reset_var("VICTORYX_CAMERA_CUT_RESET"))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CameraSnapshot {
+    at: [f32; 3],
+    fwd: [f32; 3],
+    fov_degrees: f32,
+}
+
+impl CameraSnapshot {
+    fn from_camera(camera: &Camera) -> Option<Self> {
+        let at = [camera.matrix[3][0], camera.matrix[3][1], camera.matrix[3][2]];
+        let fwd = [-camera.matrix[2][0], -camera.matrix[2][1], -camera.matrix[2][2]];
+        if !at.iter().chain(&fwd).all(|v| v.is_finite())
+            || !camera.fov_degrees.is_finite()
+            || !(0.5..=179.5).contains(&camera.fov_degrees)
+        {
+            return None;
+        }
+        let len_sq = fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2];
+        if !(len_sq > 1e-6 && len_sq.is_finite()) {
+            return None;
+        }
+        let inv_len = len_sq.sqrt().recip();
+        Some(Self {
+            at,
+            fwd: [fwd[0] * inv_len, fwd[1] * inv_len, fwd[2] * inv_len],
+            fov_degrees: camera.fov_degrees,
+        })
+    }
+}
+
+/// Per-context camera-cut and view-mode discontinuity detector shared across
+/// DLSS SR, DLSS RR, FSR 3.1/4, DittoSR, XeSS, and frame generation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CameraCutTracker {
+    prev_camera: Option<CameraSnapshot>,
+    prev_view_mode_gen: Option<u64>,
+}
+
+impl CameraCutTracker {
+    pub(crate) fn observe(
+        &mut self,
+        enabled: bool,
+        camera: Option<&Camera>,
+        frame_time_delta_ms: f32,
+        view_mode_gen: u64,
+    ) -> bool {
+        let view_toggled = self
+            .prev_view_mode_gen
+            .replace(view_mode_gen)
+            .is_some_and(|prev| prev != view_mode_gen);
+        let camera_cut = match camera.and_then(CameraSnapshot::from_camera) {
+            Some(now) => match self.prev_camera.replace(now) {
+                Some(prev) => {
+                    let dt_ms = if frame_time_delta_ms.is_finite() && frame_time_delta_ms > 0.0 {
+                        frame_time_delta_ms
+                    } else {
+                        16.6667
+                    };
+                    let dt_scale = (dt_ms / 16.6667).clamp(1.0, 8.0);
+                    let dx = now.at[0] - prev.at[0];
+                    let dy = now.at[1] - prev.at[1];
+                    let dz = now.at[2] - prev.at[2];
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+                    let dot = now.fwd[0] * prev.fwd[0]
+                        + now.fwd[1] * prev.fwd[1]
+                        + now.fwd[2] * prev.fwd[2];
+                    let fov_delta = (now.fov_degrees - prev.fov_degrees).abs();
+                    !dist_sq.is_finite()
+                        || dist_sq > 25.0 * dt_scale * dt_scale
+                        || dot < 0.25
+                        || fov_delta > 15.0
+                }
+                None => false,
+            },
+            None => false,
+        };
+        enabled && (view_toggled || camera_cut)
+    }
+}
+
+#[cfg(test)]
+mod camera_cut_tests {
+    use super::{Camera, CameraCutTracker, parse_camera_cut_reset_var};
+
+    fn test_camera(at: [f32; 3], yaw_deg: f32, fov_degrees: f32) -> Camera {
+        let yaw = yaw_deg.to_radians();
+        // Forward in XY plane: (sin(yaw), cos(yaw), 0) -> back = -forward.
+        let fwd = [yaw.sin(), yaw.cos(), 0.0];
+        let right = [yaw.cos(), -yaw.sin(), 0.0];
+        Camera {
+            matrix: [
+                [right[0], right[1], right[2], 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [-fwd[0], -fwd[1], -fwd[2], 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ],
+            near: 0.1,
+            far: 5000.0,
+            fov_degrees,
+            aspect: 16.0 / 9.0,
+        }
+    }
+
+    #[test]
+    fn high_speed_travel_at_60hz_and_low_fps_never_false_triggers() {
+        let mut tracker = CameraCutTracker::default();
+        // Initial dispatch seeds baseline without synthetic cut.
+        assert!(!tracker.observe(true, Some(&test_camera([0.0, 0.0, 0.0], 0.0, 60.0)), 16.6667, 0));
+        // 4.8 m at 60 Hz (172.8 m/s = 622 km/h): below 5 m threshold.
+        assert!(!tracker.observe(true, Some(&test_camera([0.0, 4.8, 0.0], 10.0, 60.0)), 16.6667, 0));
+        // 18.0 m at 15 Hz (66.67 ms -> dt_scale = 4.0 -> threshold = 20 m): no false cut!
+        assert!(!tracker.observe(true, Some(&test_camera([0.0, 22.8, 0.0], 20.0, 62.0)), 66.6668, 0));
+        // 38.0 m during a 150 ms frame hitch (dt_scale clamped to 8.0 -> threshold = 40 m): no false cut!
+        assert!(!tracker.observe(true, Some(&test_camera([0.0, 60.8, 0.0], 90.0, 65.0)), 150.0, 0));
+    }
+
+    #[test]
+    fn teleport_snap_fov_cut_and_view_mode_toggle_each_trigger_reset() {
+        let mut tracker = CameraCutTracker::default();
+        let base = test_camera([100.0, 200.0, 10.0], 0.0, 60.0);
+        assert!(!tracker.observe(true, Some(&base), 16.6667, 0));
+
+        // 1. > 5 m instant teleport at 60 Hz (5.1 m -> dist_sq = 26.01 > 25.0).
+        let teleported = test_camera([105.1, 200.0, 10.0], 0.0, 60.0);
+        assert!(tracker.observe(true, Some(&teleported), 16.6667, 0));
+        // Next steady frame does not re-trigger.
+        assert!(!tracker.observe(true, Some(&teleported), 16.6667, 0));
+
+        // 2. > ~75.5 deg single-frame camera snap (80 deg -> dot = cos(80 deg) = 0.1736 < 0.25).
+        let snapped = test_camera([105.1, 200.0, 10.0], 80.0, 60.0);
+        assert!(tracker.observe(true, Some(&snapped), 16.6667, 0));
+        // Fast 70 deg mouse flick from 80 -> 150 deg (cos(70 deg) = 0.342 >= 0.25): no cut.
+        let flicked = test_camera([105.1, 200.0, 10.0], 150.0, 60.0);
+        assert!(!tracker.observe(true, Some(&flicked), 16.6667, 0));
+
+        // 3. > 15 deg single-frame FOV jump (60 -> 44.5 deg = 15.5 deg > 15.0).
+        let zoomed = test_camera([105.1, 200.0, 10.0], 150.0, 44.5);
+        assert!(tracker.observe(true, Some(&zoomed), 16.6667, 0));
+        // Smooth 14 deg FOV step (44.5 -> 58.5 deg): no cut.
+        let smooth_zoom = test_camera([105.1, 200.0, 10.0], 150.0, 58.5);
+        assert!(!tracker.observe(true, Some(&smooth_zoom), 16.6667, 0));
+
+        // 4. First-person / third-person view-mode toggle bumps generation counter.
+        assert!(tracker.observe(true, Some(&smooth_zoom), 16.6667, 1));
+        assert!(!tracker.observe(true, Some(&smooth_zoom), 16.6667, 1));
+    }
+
+    #[test]
+    fn camera_cut_reset_honors_disable_switch() {
+        const VAR: &str = "VICTORYX_TEST_CAMERA_CUT_RESET_SWITCH";
+        // SAFETY: test-exclusive environment variable name.
+        unsafe { std::env::remove_var(VAR) };
+        assert!(parse_camera_cut_reset_var(VAR));
+        // SAFETY: test-exclusive environment variable name.
+        unsafe { std::env::set_var(VAR, "0") };
+        assert!(!parse_camera_cut_reset_var(VAR));
+        // SAFETY: test-exclusive environment variable name.
+        unsafe { std::env::set_var(VAR, "off") };
+        assert!(!parse_camera_cut_reset_var(VAR));
+        // SAFETY: test-exclusive environment variable name.
+        unsafe { std::env::set_var(VAR, "1") };
+        assert!(parse_camera_cut_reset_var(VAR));
+        // SAFETY: test-exclusive environment variable name.
+        unsafe { std::env::remove_var(VAR) };
+
+        let mut tracker = CameraCutTracker::default();
+        assert!(!tracker.observe(false, Some(&test_camera([0.0; 3], 0.0, 60.0)), 16.6667, 0));
+        // Large teleport + 180 deg snap + 40 deg FOV jump + view-mode toggle all suppressed when off.
+        assert!(!tracker.observe(false, Some(&test_camera([500.0, 0.0, 0.0], 180.0, 20.0)), 16.6667, 1));
+    }
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:

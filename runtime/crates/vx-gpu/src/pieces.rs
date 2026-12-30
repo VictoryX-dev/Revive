@@ -240,6 +240,29 @@ fn kind_of(vtable: usize) -> Kind {
     }
 }
 
+/// Inline cache capacity per [`Piece`] for slice BLAKE3 digests (`(sub_offset, len) -> [u8; 32]`).
+const PIECE_DIGEST_SLOTS: usize = 4;
+
+/// Chunk size for in-place `safecopy` hashing in [`immutable_slice_blake3`].
+const SLICE_HASH_CHUNK: usize = 64 << 10;
+
+/// Proof token naming an immutable byte subrange `[sub_offset, sub_offset + len)` inside a
+/// single live, unwritten [`Kind::Placed`] piece at a specific [`Piece::fill_gen`] epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PieceToken {
+    pub piece_id: u64,
+    pub sub_offset: u64,
+    pub len: u64,
+    pub fill_gen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedSliceDigest {
+    sub_offset: u64,
+    len: u64,
+    digest: [u8; 32],
+}
+
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
     id: u64,
@@ -254,10 +277,15 @@ struct Piece {
     object: usize,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     bind: u16,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Incremented on every [`filled`] mutation meeting this piece's system range so any
+    /// prior [`PieceToken`] is invalidated immediately.
+    fill_gen: u64,
+    /// Small inline ring cache of BLAKE3 digests for sub-slices of this piece.
+    digests: [Option<CachedSliceDigest>; PIECE_DIGEST_SLOTS],
+    digest_next: u8,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -269,6 +297,41 @@ struct Piece {
 impl Piece {
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
+    }
+
+    #[inline]
+    fn is_immutable_placed(&self) -> bool {
+        self.kind == Kind::Placed && !self.written
+    }
+
+    #[inline]
+    fn cached_digest(&self, sub_offset: u64, len: u64) -> Option<[u8; 32]> {
+        self.digests
+            .iter()
+            .flatten()
+            .find_map(|e| (e.sub_offset == sub_offset && e.len == len).then_some(e.digest))
+    }
+
+    #[inline]
+    fn store_digest(&mut self, sub_offset: u64, len: u64, digest: [u8; 32]) {
+        if let Some(slot) = self
+            .digests
+            .iter_mut()
+            .flatten()
+            .find(|e| e.sub_offset == sub_offset && e.len == len)
+        {
+            slot.digest = digest;
+            return;
+        }
+        let idx = usize::from(self.digest_next) % PIECE_DIGEST_SLOTS;
+        self.digests[idx] = Some(CachedSliceDigest { sub_offset, len, digest });
+        self.digest_next = ((idx + 1) % PIECE_DIGEST_SLOTS) as u8;
+    }
+
+    #[inline]
+    fn clear_digests(&mut self) {
+        self.digests = [None; PIECE_DIGEST_SLOTS];
+        self.digest_next = 0;
     }
 }
 
@@ -319,6 +382,8 @@ struct State {
     taken: Vec<bool>,
     /// By address.
     pieces: BTreeMap<u64, Piece>,
+    /// By unique monotonic [`Piece::id`] (`id -> address`) for O(1) [`PieceToken`] revalidation.
+    by_id: crate::host::FastMap<u64, u64>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
     by_system: crate::host::FastMap<usize, Vec<u64>>,
@@ -548,6 +613,7 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        self.by_id.remove(&p.id);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -565,6 +631,99 @@ impl State {
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_piece(
+        &mut self,
+        address: u64,
+        slot: u32,
+        offset: u64,
+        plen: u64,
+        system: usize,
+        len: usize,
+        object: usize,
+        bind: u16,
+        kind: Kind,
+        span: Option<crate::sparse::Span>,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.pieces.insert(
+            address,
+            Piece {
+                id,
+                slot,
+                offset,
+                len: plen,
+                system,
+                used: len,
+                object,
+                bind,
+                kind,
+                written: false,
+                fill_gen: 0,
+                digests: [None; PIECE_DIGEST_SLOTS],
+                digest_next: 0,
+                span,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        self.by_id.insert(id, address);
+        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
+            self.by_system.entry(part).or_default().push(address);
+        }
+        self.by_object.insert(object, address);
+        id
+    }
+
+    /// Resolves `[at, at + len)` to `(PieceToken, system_addr)` iff the entire byte range lies
+    /// strictly inside `[piece_addr, piece_addr + piece.used)` of a single live, unwritten
+    /// [`Kind::Placed`] piece.
+    fn immutable_token_at(&self, at: u64, len: u64) -> Option<(PieceToken, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let _ = at.checked_add(len)?;
+        let (piece_addr, p) = self.at(at)?;
+        if !p.is_immutable_placed() {
+            return None;
+        }
+        let sub_offset = at - *piece_addr;
+        let end = sub_offset.checked_add(len)?;
+        if end > p.used as u64 {
+            return None;
+        }
+        let sys_at = (p.system as u64).checked_add(sub_offset)?;
+        Some((
+            PieceToken {
+                piece_id: p.id,
+                sub_offset,
+                len,
+                fill_gen: p.fill_gen,
+            },
+            sys_at,
+        ))
+    }
+
+    /// O(1) validation that `tok` still names the same live, unwritten, un-refilled
+    /// [`Kind::Placed`] piece.
+    #[inline]
+    fn is_token_valid(&self, tok: PieceToken) -> bool {
+        if tok.len == 0 {
+            return false;
+        }
+        let Some(&addr) = self.by_id.get(&tok.piece_id) else {
+            return false;
+        };
+        let Some(p) = self.pieces.get(&addr) else {
+            return false;
+        };
+        p.id == tok.piece_id
+            && p.is_immutable_placed()
+            && p.fill_gen == tok.fill_gen
+            && tok.sub_offset.checked_add(tok.len).is_some_and(|end| end <= p.used as u64)
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -724,30 +883,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             return None;
         };
         let address = slot_address(slot) + offset;
-        s.next_id += 1;
-        let id = s.next_id;
-        s.pieces.insert(
-            address,
-            Piece {
-                id,
-                slot,
-                offset,
-                len: plen,
-                system,
-                used: len,
-                object,
-                bind,
-                kind,
-                written: false,
-                span,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
-            },
-        );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
-        }
-        s.by_object.insert(object, address);
+        let id = s.insert_piece(address, slot, offset, plen, system, len, object, bind, kind, span);
         (address, id)
     };
     if !settled_drop.is_empty() {
@@ -898,6 +1034,8 @@ pub(crate) fn filled(system: usize, len: usize) {
             .into_iter()
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
+                p.fill_gen = p.fill_gen.wrapping_add(1);
+                p.clear_digests();
                 #[cfg(feature = "diagnostics")]
                 if p.bound {
                     add(FILLED_BOUND, 1);
@@ -1037,6 +1175,151 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     Some(p.system as u64 + (at - a))
 }
 
+/// Returns an immutable [`PieceToken`] iff `[at, at + len)` lies completely within `[addr, addr + used)`
+/// of a single live, unwritten [`Kind::Placed`] piece.
+pub(crate) fn immutable_token(at: u64, len: u64) -> Option<PieceToken> {
+    if len == 0 || !holds(at, len) {
+        return None;
+    }
+    let g = state();
+    g.as_ref()?.immutable_token_at(at, len).map(|(tok, _)| tok)
+}
+
+/// Checks in O(1) whether `tok` still names the same live, unwritten, un-refilled
+/// [`Kind::Placed`] piece.
+pub(crate) fn token_still_valid(tok: PieceToken) -> bool {
+    if RANGE[1].load(Relaxed) == 0 || tok.len == 0 {
+        return false;
+    }
+    let g = state();
+    g.as_ref().is_some_and(|s| s.is_token_valid(tok))
+}
+
+/// Checks in one `STATE` lock acquisition whether every token in `toks` is still valid.
+pub(crate) fn tokens_still_valid(toks: &[PieceToken]) -> bool {
+    match toks {
+        [] => true,
+        [only] => token_still_valid(*only),
+        many => {
+            if RANGE[1].load(Relaxed) == 0 {
+                return false;
+            }
+            let g = state();
+            let Some(s) = g.as_ref() else { return false };
+            many.iter().all(|&tok| s.is_token_valid(tok))
+        }
+    }
+}
+
+/// Resolves the live system-copy address of `tok` by its exact `piece_id` (`None` if invalidated).
+pub(crate) fn token_system(tok: PieceToken) -> Option<u64> {
+    if RANGE[1].load(Relaxed) == 0 || tok.len == 0 {
+        return None;
+    }
+    let g = state();
+    let s = g.as_ref()?;
+    if !s.is_token_valid(tok) {
+        return None;
+    }
+    let addr = *s.by_id.get(&tok.piece_id)?;
+    let p = s.pieces.get(&addr)?;
+    (p.system as u64).checked_add(tok.sub_offset)
+}
+
+/// Returns the `piece_id` of the live piece holding `at` (if any), regardless of kind.
+pub(crate) fn live_id_at(at: u64) -> Option<u64> {
+    if !holds(at, 1) {
+        return None;
+    }
+    let g = state();
+    g.as_ref()?.at(at).map(|(_, p)| p.id)
+}
+
+/// Clamps [`crate::bvh::packed_indices`]'s conservative `+ 256 + 4` tail estimate to the
+/// exact uploaded byte count (`used`) of the piece holding `ib` when `ib` lies inside a piece
+/// whose data ends within that 260-byte tail slack.
+pub(crate) fn clamp_packed_len(ib: u64, packed_est: u64) -> u64 {
+    const PACKED_TAIL_SLACK: u64 = 256 + 4;
+    if packed_est == 0 || !holds(ib, 1) {
+        return packed_est;
+    }
+    let g = state();
+    let Some((piece_addr, p)) = g.as_ref().and_then(|s| s.at(ib)) else {
+        return packed_est;
+    };
+    let sub_offset = ib - *piece_addr;
+    let rem = (p.used as u64).saturating_sub(sub_offset);
+    if rem >= 12 && packed_est > rem && packed_est - rem <= PACKED_TAIL_SLACK {
+        rem
+    } else {
+        packed_est
+    }
+}
+
+/// Computes (or serves from the 4-entry inline cache on [`Piece`]) the 32-byte BLAKE3 digest
+/// of `[at, at + len)` directly from the live Window-A mapping via [`crate::safecopy::copy_known`]
+/// without `VirtualQuery` kernel transitions, returning `(digest, PieceToken)` iff `[at, at + len)`
+/// lies inside a single live, unwritten [`Kind::Placed`] piece throughout the read.
+pub(crate) fn immutable_slice_blake3(at: u64, len: u64) -> Option<([u8; 32], PieceToken)> {
+    if len == 0 || !holds(at, len) {
+        return None;
+    }
+    let (tok, sys_at) = {
+        let g = state();
+        let s = g.as_ref()?;
+        let (tok, sys_at) = s.immutable_token_at(at, len)?;
+        let addr = *s.by_id.get(&tok.piece_id)?;
+        let p = s.pieces.get(&addr)?;
+        if let Some(cached) = p.cached_digest(tok.sub_offset, tok.len) {
+            add(READS + Reader::Header as usize, 1);
+            return Some((cached, tok));
+        }
+        (tok, sys_at)
+    };
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let digest = SCRATCH.with(|cell| -> Option<[u8; 32]> {
+        let mut borrow = cell.try_borrow_mut().ok();
+        let mut fallback;
+        let buf: &mut Vec<u8> = match borrow.as_deref_mut() {
+            Some(b) => b,
+            None => {
+                fallback = Vec::new();
+                &mut fallback
+            }
+        };
+        let chunk_cap = (len as usize).min(SLICE_HASH_CHUNK);
+        if buf.len() < chunk_cap {
+            buf.resize(chunk_cap, 0);
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut done = 0u64;
+        while done < len {
+            let n = (len - done).min(SLICE_HASH_CHUNK as u64) as usize;
+            let src = (sys_at + done) as *const u8;
+            if !crate::safecopy::copy_known(src, buf.as_mut_ptr(), n)
+                && !crate::host::read_into(src, &mut buf[..n])
+            {
+                return None;
+            }
+            hasher.update(&buf[..n]);
+            done += n as u64;
+        }
+        Some(*hasher.finalize().as_bytes())
+    })?;
+    let mut g = state();
+    let s = g.as_mut()?;
+    if !s.is_token_valid(tok) {
+        return None;
+    }
+    let addr = *s.by_id.get(&tok.piece_id)?;
+    let p = s.pieces.get_mut(&addr)?;
+    p.store_digest(tok.sub_offset, tok.len, digest);
+    add(READS + Reader::Header as usize, 1);
+    Some((digest, tok))
+}
+
 /// Shaders were declared to write `[address, address + len)`, piece
 /// addresses (`Shadow::gpu_writes`): the piece is the GPU's from now on.
 /// Counted by asker, kind and bind.
@@ -1048,8 +1331,14 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         add(WRITES_NO_PIECE, 1);
         return;
     };
+    let end = address.saturating_add(len.max(1));
+    for (_, other) in s.pieces.range_mut((std::ops::Bound::Excluded(a), std::ops::Bound::Excluded(end))) {
+        other.written = true;
+        other.clear_digests();
+    }
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
+    p.clear_digests();
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1576,5 +1865,289 @@ mod uma_size_tests {
         assert_eq!(parse_geometry_chunk(Some("4"), true), 4 << 20);
         assert_eq!(parse_geometry_chunk(Some("8"), false), 4 << 20);
         assert_eq!(parse_geometry_chunk(Some("invalid"), true), 2 << 20);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    const TEST_BASE: u64 = 0x6D00_0000_0000;
+    const TEST_SLOTS: u64 = 4;
+
+    /// Serialized RAII test scope that opens a synthetic pieces address range without requiring
+    /// a live D3D12 [`crate::host::Host`], registers real [`Piece`] records in [`STATE`], and
+    /// restores all global state on drop.
+    pub(crate) struct TestPiecesScope {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        prev_range: [u64; 2],
+        prev_classes: [usize; 2],
+        cursor_offset: u64,
+        inserted: Vec<u64>,
+    }
+
+    impl TestPiecesScope {
+        pub(crate) fn new() -> Self {
+            let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_range = [RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)];
+            let prev_classes = [CLASSES[0].load(Relaxed), CLASSES[1].load(Relaxed)];
+            RANGE[0].store(TEST_BASE, Relaxed);
+            RANGE[1].store(TEST_SLOTS * LARGE, Relaxed);
+            CLASSES[0].store(0x1111_0000, Relaxed);
+            CLASSES[1].store(0x2222_0000, Relaxed);
+            Self {
+                _guard: guard,
+                prev_range,
+                prev_classes,
+                cursor_offset: UNIT,
+                inserted: Vec::new(),
+            }
+        }
+
+        fn insert_with_kind(&mut self, object: usize, system: usize, len: usize, kind: Kind) -> u64 {
+            let plen = (len as u64).max(1).next_multiple_of(UNIT);
+            let offset = self.cursor_offset;
+            self.cursor_offset += plen + UNIT;
+            let address = slot_address(0) + offset;
+            self.insert_at_offset(0, offset, object, system, len, kind);
+            address
+        }
+
+        pub(super) fn insert_at_offset(
+            &mut self,
+            slot: u32,
+            offset: u64,
+            object: usize,
+            system: usize,
+            len: usize,
+            kind: Kind,
+        ) -> u64 {
+            let plen = (len as u64).max(1).next_multiple_of(UNIT);
+            let address = slot_address(slot) + offset;
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            if let Some(&old) = s.by_object.get(&object) {
+                s.release(old);
+            }
+            if s.pieces.contains_key(&address) {
+                s.release(address);
+            }
+            s.insert_piece(address, slot, offset, plen, system, len, object, 0x3, kind, None);
+            self.inserted.push(address);
+            address
+        }
+
+        pub(crate) fn add_placed(&mut self, object: usize, system: usize, len: usize) -> u64 {
+            self.insert_with_kind(object, system, len, Kind::Placed)
+        }
+
+        pub(crate) fn add_placed_at_offset(
+            &mut self,
+            slot: u32,
+            offset: u64,
+            object: usize,
+            system: usize,
+            len: usize,
+        ) -> u64 {
+            self.insert_at_offset(slot, offset, object, system, len, Kind::Placed)
+        }
+
+        pub(crate) fn add_vertex_copy(&mut self, object: usize, system: usize, len: usize) -> u64 {
+            self.insert_with_kind(object, system, len, Kind::VertexCopy)
+        }
+
+        pub(crate) fn add_other(&mut self, object: usize, system: usize, len: usize) -> u64 {
+            self.insert_with_kind(object, system, len, Kind::Other)
+        }
+    }
+
+    impl Drop for TestPiecesScope {
+        fn drop(&mut self) {
+            if let Some(s) = state().as_mut() {
+                for addr in self.inserted.drain(..) {
+                    s.release(addr);
+                }
+                s.resting.clear();
+            }
+            NEXT_REST.store(u64::MAX, Ordering::Release);
+            RANGE[0].store(self.prev_range[0], Relaxed);
+            RANGE[1].store(self.prev_range[1], Relaxed);
+            CLASSES[0].store(self.prev_classes[0], Relaxed);
+            CLASSES[1].store(self.prev_classes[1], Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod piece_token_tests {
+    use super::test_support::TestPiecesScope;
+    use super::*;
+
+    #[test]
+    fn immutable_token_accepts_only_in_bounds_unwritten_placed_pieces() {
+        let mut scope = TestPiecesScope::new();
+        let data_a = vec![0x42u8; 600];
+        let data_b = vec![0x99u8; 512];
+        let data_vc = vec![0x77u8; 512];
+        let data_other = vec![0x33u8; 512];
+
+        let placed_a = scope.add_placed(0xA001, data_a.as_ptr() as usize, data_a.len());
+        let placed_b = scope.add_placed(0xA002, data_b.as_ptr() as usize, data_b.len());
+        let vcopy = scope.add_vertex_copy(0xA003, data_vc.as_ptr() as usize, data_vc.len());
+        let other = scope.add_other(0xA004, data_other.as_ptr() as usize, data_other.len());
+
+        // Full and sub-slice ranges inside `placed_a` succeed.
+        let tok_full = immutable_token(placed_a, 600).expect("full placed piece");
+        assert_eq!(tok_full.sub_offset, 0);
+        assert_eq!(tok_full.len, 600);
+        assert_eq!(tok_full.fill_gen, 0);
+        assert!(token_still_valid(tok_full));
+
+        let tok_sub = immutable_token(placed_a + 32, 568).expect("sub-slice up to exact used");
+        assert_eq!(tok_sub.piece_id, tok_full.piece_id);
+        assert_eq!(tok_sub.sub_offset, 32);
+        assert_eq!(tok_sub.len, 568);
+        assert!(tokens_still_valid(&[tok_full, tok_sub]));
+
+        // Zero length, past `used` (even if within 256-byte rounded `plen = 768`), or spanning two pieces must fail.
+        assert!(immutable_token(placed_a, 0).is_none());
+        assert!(immutable_token(placed_a, 601).is_none());
+        assert!(immutable_token(placed_a + 32, 569).is_none());
+        assert!(immutable_token(placed_a, (placed_b - placed_a) + 64).is_none());
+        assert!(immutable_token(0x1234_0000, 64).is_none());
+
+        // `Kind::VertexCopy` and `Kind::Other` are strictly rejected.
+        assert!(immutable_token(vcopy, 128).is_none());
+        assert!(immutable_token(other, 128).is_none());
+    }
+
+    #[test]
+    fn release_ended_filled_gpu_written_and_same_slot_recreation_invalidate_tokens() {
+        let mut scope = TestPiecesScope::new();
+        let buf1 = vec![0x11u8; 512];
+        let buf2 = vec![0x22u8; 512];
+        let buf3 = vec![0x33u8; 512];
+        let buf4 = vec![0x44u8; 512];
+
+        // 1. `gpu_written` immediately invalidates existing tokens and refuses new ones.
+        let p1 = scope.add_placed(0xB001, buf1.as_ptr() as usize, buf1.len());
+        let t1 = immutable_token(p1, 256).unwrap();
+        assert!(token_still_valid(t1));
+        gpu_written(p1 + 64, 32);
+        assert!(!token_still_valid(t1));
+        assert!(immutable_token(p1, 256).is_none());
+        assert!(immutable_slice_blake3(p1, 256).is_none());
+
+        // 2. `filled` meeting a placed piece bumps `fill_gen`, invalidating prior tokens & cached digests.
+        let p2 = scope.add_placed(0xB002, buf2.as_ptr() as usize, buf2.len());
+        let (d2_before, t2) = immutable_slice_blake3(p2, 256).unwrap();
+        assert_eq!(d2_before, *blake3::hash(&buf2[..256]).as_bytes());
+        assert!(token_still_valid(t2));
+        filled(buf2.as_ptr() as usize + 16, 64);
+        assert!(!token_still_valid(t2));
+        let t2_after = immutable_token(p2, 256).unwrap();
+        assert_ne!(t2, t2_after);
+        assert_eq!(t2_after.fill_gen, t2.fill_gen + 1);
+
+        // 3. `ended` / `released` / `unmade` immediately invalidate tokens.
+        let p3 = scope.add_placed(0xB003, buf3.as_ptr() as usize, buf3.len());
+        let t3 = immutable_token(p3, 512).unwrap();
+        ended(0xB003, buf3.as_ptr() as usize);
+        assert!(!token_still_valid(t3));
+        assert!(immutable_token(p3, 512).is_none());
+
+        let p4 = scope.add_placed(0xB004, buf4.as_ptr() as usize, buf4.len());
+        let t4 = immutable_token(p4, 512).unwrap();
+        released(buf4.as_ptr() as usize, buf4.len());
+        assert!(!token_still_valid(t4));
+
+        // 4. Re-creating a placed piece at the exact same piece slot/offset gets a new `piece_id`
+        //    and does NOT revive the old token.
+        let p_slot = scope.insert_at_offset(1, 512, 0xB005, buf1.as_ptr() as usize, buf1.len(), Kind::Placed);
+        let t_old = immutable_token(p_slot, 512).unwrap();
+        unmade(p_slot);
+        assert!(!token_still_valid(t_old));
+        let p_slot_reused =
+            scope.insert_at_offset(1, 512, 0xB006, buf1.as_ptr() as usize, buf1.len(), Kind::Placed);
+        assert_eq!(p_slot, p_slot_reused);
+        let t_new = immutable_token(p_slot_reused, 512).unwrap();
+        assert_ne!(t_old.piece_id, t_new.piece_id);
+        assert!(!token_still_valid(t_old));
+        assert!(token_still_valid(t_new));
+    }
+
+    #[test]
+    fn immutable_slice_blake3_matches_reference_and_serves_cached_digests_without_rereading() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+
+        let mut scope = TestPiecesScope::new();
+        // Multi-chunk buffer (> 64 KiB `SLICE_HASH_CHUNK`) to exercise chunked `safecopy` hashing.
+        let len = 150_000usize;
+        // SAFETY: test-owned committed VirtualAlloc region, freed before return.
+        let mem = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        assert!(!mem.is_null());
+        // SAFETY: `mem` is valid and writable for `len` bytes.
+        let slice = unsafe { std::slice::from_raw_parts_mut(mem, len) };
+        for (i, b) in slice.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xFF) as u8;
+        }
+        let expected_full = *blake3::hash(slice).as_bytes();
+        let expected_sub = *blake3::hash(&slice[1024..1024 + 4096]).as_bytes();
+
+        let addr = scope.add_placed(0xC001, mem as usize, len);
+        let (d_full, tok_full) = immutable_slice_blake3(addr, len as u64).unwrap();
+        assert_eq!(d_full, expected_full);
+        let (d_sub, tok_sub) = immutable_slice_blake3(addr + 1024, 4096).unwrap();
+        assert_eq!(d_sub, expected_sub);
+
+        // Protect the backing memory `PAGE_NOACCESS` to prove cache hits do NOT touch memory again,
+        // while an uncached `(sub_offset, len)` cleanly fails `safecopy` + `read_into` without faulting.
+        let mut old_prot = 0u32;
+        // SAFETY: `mem` is our `VirtualAlloc` region of `len` bytes.
+        assert_ne!(unsafe { VirtualProtect(mem.cast(), len, PAGE_NOACCESS, &mut old_prot) }, 0);
+
+        let (d_full_cached, tok_full_2) = immutable_slice_blake3(addr, len as u64).unwrap();
+        assert_eq!(d_full_cached, expected_full);
+        assert_eq!(tok_full_2, tok_full);
+        let (d_sub_cached, tok_sub_2) = immutable_slice_blake3(addr + 1024, 4096).unwrap();
+        assert_eq!(d_sub_cached, expected_sub);
+        assert_eq!(tok_sub_2, tok_sub);
+        // Uncached sub-range cannot be read while `PAGE_NOACCESS` and returns `None` cleanly.
+        assert!(immutable_slice_blake3(addr + 64, 512).is_none());
+
+        // Restore `PAGE_READWRITE` and test 4-slot ring eviction + recomputation.
+        // SAFETY: `mem` is our `VirtualAlloc` region.
+        assert_ne!(unsafe { VirtualProtect(mem.cast(), len, PAGE_READWRITE, &mut old_prot) }, 0);
+        for k in 0..6u64 {
+            let off = (k * 128) as usize;
+            let (d, _) = immutable_slice_blake3(addr + off as u64, 256).unwrap();
+            assert_eq!(d, *blake3::hash(&slice[off..off + 256]).as_bytes());
+        }
+
+        // SAFETY: releases the test's `VirtualAlloc` allocation.
+        unsafe {
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn clamp_packed_len_trims_only_format_53_tail_slack_inside_piece() {
+        let mut scope = TestPiecesScope::new();
+        let raw = [0xABu8; 178];
+        let p = scope.add_placed(0xD001, raw.as_ptr() as usize, raw.len());
+        // Packed estimate 368 (overshoots `used = 178` by 190 <= 260) clamps to exact `178`.
+        assert_eq!(clamp_packed_len(p, 368), 178);
+        assert!(immutable_token(p, clamp_packed_len(p, 368)).is_some());
+        // Estimate larger than `used + 260` is NOT clamped so out-of-bounds descriptors still fail.
+        assert_eq!(clamp_packed_len(p, 178 + 261), 178 + 261);
+        // Estimate already `<= used` stays as-is.
+        assert_eq!(clamp_packed_len(p, 120), 120);
     }
 }

@@ -15,6 +15,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::ops::Deref;
 use std::os::windows::io::AsRawHandle;
 use std::sync::OnceLock;
 
@@ -26,7 +27,33 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
+
+/// Per-worker pre-committed `IoRing`-registered buffer size (8 MiB, matching
+/// `dstorage::SCRATCH_RETAIN_MAX`).
+pub(super) const REGISTERED_BUF_BYTES: usize = 8 * 1024 * 1024;
+
+/// `VICTORYX_DSTORAGE_IORING_REG` (default on; `=0` disables): registers one
+/// page-aligned 8 MiB `VirtualAlloc` buffer per worker `HIORING` via
+/// `BuildIoRingRegisterBuffers` so reads `<= 8 MiB` use `IORING_REF_REGISTERED`
+/// without per-read kernel `MmProbeAndLockPages` MDL setup/teardown or
+/// `READ_SCRATCH` heap allocation.
+fn ioring_registered_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on_unless_off("VICTORYX_DSTORAGE_IORING_REG");
+        if on {
+            tracing::debug!(
+                bytes = REGISTERED_BUF_BYTES,
+                "dstorage: per-worker registered IoRing buffer enabled (VICTORYX_DSTORAGE_IORING_REG)"
+            );
+        }
+        on
+    })
+}
 
 /// Flags passed to `CreateFileW` / `OpenOptionsExt::custom_flags` for
 /// concurrent DirectStorage cache reads.
@@ -56,7 +83,8 @@ type HRESULT = i32;
 const IORING_VERSION_1: u32 = 1;
 const IORING_VERSION_3: u32 = 300;
 const IORING_FEATURE_UM_EMULATION: u32 = 1;
-const IORING_REF_RAW: u32 = 0;
+const IORING_REF_RAW: i32 = 0;
+const IORING_REF_REGISTERED: i32 = 1;
 const HRESULT_EOF: HRESULT = (0x8007_0000 | ERROR_HANDLE_EOF) as i32;
 
 #[repr(C)]
@@ -78,16 +106,119 @@ struct IORING_CAPABILITIES {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct IORING_HANDLE_REF {
-    kind: u32,
+    kind: i32,
     handle: HANDLE,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct IORING_BUFFER_REF {
-    kind: u32,
+struct IORING_BUFFER_INFO {
     address: *mut c_void,
+    length: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IORING_REGISTERED_BUFFER {
+    buffer_index: u32,
+    offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union IORING_BUFFER_REF_UNION {
+    address: *mut c_void,
+    index_and_offset: IORING_REGISTERED_BUFFER,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IORING_BUFFER_REF {
+    kind: i32,
+    buffer: IORING_BUFFER_REF_UNION,
+}
+
+impl IORING_BUFFER_REF {
+    #[inline]
+    fn raw(address: *mut c_void) -> Self {
+        Self {
+            kind: IORING_REF_RAW,
+            buffer: IORING_BUFFER_REF_UNION { address },
+        }
+    }
+
+    #[inline]
+    fn registered(buffer_index: u32, offset: u32) -> Self {
+        Self {
+            kind: IORING_REF_REGISTERED,
+            buffer: IORING_BUFFER_REF_UNION {
+                index_and_offset: IORING_REGISTERED_BUFFER {
+                    buffer_index,
+                    offset,
+                },
+            },
+        }
+    }
+}
+
+// Compile-time ABI verification against `windows-sys` (`ioringapi.h` / `ntioring_x.h`).
+const _: () = {
+    use windows_sys::Win32::Storage::FileSystem as ws;
+    assert!(ws::IORING_REF_RAW == IORING_REF_RAW);
+    assert!(ws::IORING_REF_REGISTERED == IORING_REF_REGISTERED);
+
+    assert!(size_of::<IORING_HANDLE_REF>() == 16);
+    assert!(align_of::<IORING_HANDLE_REF>() == 8);
+    assert!(size_of::<IORING_HANDLE_REF>() == size_of::<ws::IORING_HANDLE_REF>());
+    assert!(align_of::<IORING_HANDLE_REF>() == align_of::<ws::IORING_HANDLE_REF>());
+    assert!(
+        std::mem::offset_of!(IORING_HANDLE_REF, kind)
+            == std::mem::offset_of!(ws::IORING_HANDLE_REF, Kind)
+    );
+    assert!(
+        std::mem::offset_of!(IORING_HANDLE_REF, handle)
+            == std::mem::offset_of!(ws::IORING_HANDLE_REF, Handle)
+    );
+
+    assert!(size_of::<IORING_BUFFER_INFO>() == 16);
+    assert!(align_of::<IORING_BUFFER_INFO>() == 8);
+    assert!(size_of::<IORING_BUFFER_INFO>() == size_of::<ws::IORING_BUFFER_INFO>());
+    assert!(align_of::<IORING_BUFFER_INFO>() == align_of::<ws::IORING_BUFFER_INFO>());
+    assert!(
+        std::mem::offset_of!(IORING_BUFFER_INFO, address)
+            == std::mem::offset_of!(ws::IORING_BUFFER_INFO, Address)
+    );
+    assert!(
+        std::mem::offset_of!(IORING_BUFFER_INFO, length)
+            == std::mem::offset_of!(ws::IORING_BUFFER_INFO, Length)
+    );
+
+    assert!(size_of::<IORING_REGISTERED_BUFFER>() == 8);
+    assert!(align_of::<IORING_REGISTERED_BUFFER>() == 4);
+    assert!(size_of::<IORING_REGISTERED_BUFFER>() == size_of::<ws::IORING_REGISTERED_BUFFER>());
+    assert!(align_of::<IORING_REGISTERED_BUFFER>() == align_of::<ws::IORING_REGISTERED_BUFFER>());
+    assert!(
+        std::mem::offset_of!(IORING_REGISTERED_BUFFER, buffer_index)
+            == std::mem::offset_of!(ws::IORING_REGISTERED_BUFFER, BufferIndex)
+    );
+    assert!(
+        std::mem::offset_of!(IORING_REGISTERED_BUFFER, offset)
+            == std::mem::offset_of!(ws::IORING_REGISTERED_BUFFER, Offset)
+    );
+
+    assert!(size_of::<IORING_BUFFER_REF>() == 16);
+    assert!(align_of::<IORING_BUFFER_REF>() == 8);
+    assert!(size_of::<IORING_BUFFER_REF>() == size_of::<ws::IORING_BUFFER_REF>());
+    assert!(align_of::<IORING_BUFFER_REF>() == align_of::<ws::IORING_BUFFER_REF>());
+    assert!(
+        std::mem::offset_of!(IORING_BUFFER_REF, kind)
+            == std::mem::offset_of!(ws::IORING_BUFFER_REF, Kind)
+    );
+    assert!(
+        std::mem::offset_of!(IORING_BUFFER_REF, buffer)
+            == std::mem::offset_of!(ws::IORING_BUFFER_REF, Buffer)
+    );
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -96,6 +227,9 @@ struct IORING_CQE {
     result_code: HRESULT,
     information: usize,
 }
+
+type BuildRegisterBuffersFn =
+    unsafe extern "system" fn(HIORING, u32, *const IORING_BUFFER_INFO, usize) -> HRESULT;
 
 struct IoRingApi {
     query_caps: unsafe extern "system" fn(*mut IORING_CAPABILITIES) -> HRESULT,
@@ -109,6 +243,7 @@ struct IoRingApi {
         usize,
         u32,
     ) -> HRESULT,
+    build_register_buffers: Option<BuildRegisterBuffersFn>,
     submit: unsafe extern "system" fn(HIORING, u32, u32, *mut u32) -> HRESULT,
     pop: unsafe extern "system" fn(HIORING, *mut IORING_CQE) -> HRESULT,
     close: unsafe extern "system" fn(HIORING) -> HRESULT,
@@ -164,6 +299,16 @@ impl IoRingApi {
                         u32,
                     ) -> HRESULT
                 ),
+                build_register_buffers: GetProcAddress(
+                    module,
+                    c"BuildIoRingRegisterBuffers".as_ptr().cast(),
+                )
+                .map(|f| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        BuildRegisterBuffersFn,
+                    >(f)
+                }),
                 submit: sym!(
                     "SubmitIoRing",
                     unsafe extern "system" fn(HIORING, u32, u32, *mut u32) -> HRESULT
@@ -204,6 +349,10 @@ impl IoRingApi {
 struct WorkerIo {
     ring: Option<(&'static IoRingApi, HIORING)>,
     ring_probed: bool,
+    reg_buf: *mut u8,
+    reg_probed: bool,
+    registered: bool,
+    reg_in_use: bool,
     event: HANDLE,
 }
 
@@ -212,25 +361,113 @@ impl WorkerIo {
         Self {
             ring: None,
             ring_probed: false,
+            reg_buf: std::ptr::null_mut(),
+            reg_probed: false,
+            registered: false,
+            reg_in_use: false,
             event: std::ptr::null_mut(),
         }
+    }
+
+    fn create_ring(api: &'static IoRingApi) -> Option<HIORING> {
+        let mut ring: HIORING = std::ptr::null_mut();
+        // SAFETY: `api` was validated at load time; `ring` receives the handle on S_OK.
+        let hr =
+            unsafe { (api.create)(api.version, IORING_CREATE_FLAGS::default(), 16, 16, &mut ring) };
+        (hr >= 0 && !ring.is_null()).then_some(ring)
     }
 
     fn ensure_ring(&mut self) -> Option<(&'static IoRingApi, HIORING)> {
         if !self.ring_probed {
             self.ring_probed = true;
-            if let Some(api) = IoRingApi::get() {
-                let mut ring: HIORING = std::ptr::null_mut();
-                // SAFETY: `api` was validated at load time; `ring` receives the handle on S_OK.
-                let hr = unsafe {
-                    (api.create)(api.version, IORING_CREATE_FLAGS::default(), 16, 16, &mut ring)
-                };
-                if hr >= 0 && !ring.is_null() {
-                    self.ring = Some((api, ring));
-                }
+            if let Some(api) = IoRingApi::get()
+                && let Some(ring) = Self::create_ring(api)
+            {
+                self.ring = Some((api, ring));
             }
         }
         self.ring
+    }
+
+    fn ensure_registered_ring(&mut self) -> Option<(&'static IoRingApi, HIORING, *mut u8)> {
+        let (api, ring) = self.ensure_ring()?;
+        if !self.reg_probed {
+            self.reg_probed = true;
+            if ioring_registered_enabled()
+                && let Some(build_reg) = api.build_register_buffers
+            {
+                // SAFETY: allocates a private page-aligned 8 MiB RW region for this worker thread.
+                let ptr = unsafe {
+                    VirtualAlloc(
+                        std::ptr::null(),
+                        REGISTERED_BUF_BYTES,
+                        MEM_COMMIT | MEM_RESERVE,
+                        PAGE_READWRITE,
+                    )
+                };
+                if !ptr.is_null() {
+                    let info = IORING_BUFFER_INFO {
+                        address: ptr,
+                        length: REGISTERED_BUF_BYTES as u32,
+                    };
+                    // SAFETY: `info` remains valid on the stack until `SubmitIoRing` and
+                    // `PopIoRingCompletion` complete below (`ntioring_x.h` contract).
+                    let build_hr = unsafe { build_reg(ring, 1, &info, 0) };
+                    if build_hr < 0 {
+                        tracing::debug!(
+                            hr = format_args!("{:#010x}", build_hr as u32),
+                            "dstorage: BuildIoRingRegisterBuffers refused; falling back to IORING_REF_RAW"
+                        );
+                        // SAFETY: SQ was untouched, so the kernel never saw `ptr`.
+                        unsafe {
+                            let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+                        }
+                    } else {
+                        let mut submitted = 0u32;
+                        // SAFETY: waits for the single registration SQE to complete.
+                        let sub_hr = unsafe { (api.submit)(ring, 1, INFINITE, &mut submitted) };
+                        if sub_hr >= 0 {
+                            let mut cqe = IORING_CQE::default();
+                            // SAFETY: `SubmitIoRing` waited for 1 completion.
+                            let pop_hr = unsafe { (api.pop)(ring, &mut cqe) };
+                            if pop_hr == 0 && cqe.result_code >= 0 {
+                                self.reg_buf = ptr.cast::<u8>();
+                                self.registered = true;
+                            } else if pop_hr == 0 {
+                                tracing::debug!(
+                                    hr = format_args!("{:#010x}", cqe.result_code as u32),
+                                    "dstorage: IoRing buffer registration CQE failed; falling back to IORING_REF_RAW"
+                                );
+                                // SAFETY: kernel completed the SQE with failure; `ptr` is not pinned.
+                                unsafe {
+                                    let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+                                }
+                            } else {
+                                // Close the ring before releasing `ptr`, then recreate an unregistered ring.
+                                unsafe {
+                                    let _ = (api.close)(ring);
+                                    let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+                                }
+                                self.ring = Self::create_ring(api).map(|fresh| (api, fresh));
+                            }
+                        } else {
+                            tracing::debug!(
+                                hr = format_args!("{:#010x}", sub_hr as u32),
+                                "dstorage: SubmitIoRing for buffer registration failed; falling back to IORING_REF_RAW"
+                            );
+                            // Close the ring before releasing `ptr`, then recreate an unregistered ring.
+                            unsafe {
+                                let _ = (api.close)(ring);
+                                let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+                            }
+                            self.ring = Self::create_ring(api).map(|fresh| (api, fresh));
+                        }
+                    }
+                }
+            }
+        }
+        let (api, ring) = self.ring?;
+        (self.registered && !self.reg_buf.is_null()).then_some((api, ring, self.reg_buf))
     }
 
     fn ensure_event(&mut self) -> std::io::Result<HANDLE> {
@@ -267,9 +504,19 @@ impl Drop for WorkerIo {
     fn drop(&mut self) {
         if let Some((api, ring)) = self.ring.take() {
             // SAFETY: `ring` was created by `CreateIoRing` and is owned solely by this thread.
+            // Must close `ring` BEFORE `VirtualFree` releases the registered buffer's pages.
             unsafe {
                 let _ = (api.close)(ring);
             }
+        }
+        if !self.reg_buf.is_null() {
+            // SAFETY: `reg_buf` was allocated with `VirtualAlloc(..., MEM_COMMIT | MEM_RESERVE, ...)`
+            // and `CloseIoRing` above has already released any kernel MDL pins on it.
+            unsafe {
+                let _ = VirtualFree(self.reg_buf.cast(), 0, MEM_RELEASE);
+            }
+            self.reg_buf = std::ptr::null_mut();
+            self.registered = false;
         }
         if !self.event.is_null() {
             // SAFETY: `event` was created by `CreateEventW` and is owned solely by this thread.
@@ -285,6 +532,36 @@ thread_local! {
     static WORKER_IO: RefCell<WorkerIo> = const { RefCell::new(WorkerIo::new()) };
 }
 
+/// Thread-bound zero-copy view of bytes read directly into the current worker's
+/// `IoRing`-registered 8 MiB buffer (`!Send`, `!Sync`). Marks the buffer idle
+/// again when dropped so nested or subsequent reads never alias it.
+pub(super) struct RegisteredSlice {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl Deref for RegisteredSlice {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `ptr` points to the current thread's `WorkerIo::reg_buf`
+        // (`REGISTERED_BUF_BYTES >= len`), exclusively leased via `reg_in_use = true`
+        // until `Drop`, and `WorkerIo::reg_buf` lives until TLS teardown.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for RegisteredSlice {
+    fn drop(&mut self) {
+        let _ = WORKER_IO.try_with(|cell| {
+            if let Ok(mut worker) = cell.try_borrow_mut() {
+                worker.reg_in_use = false;
+            }
+        });
+    }
+}
+
 enum IoRingFailure {
     Io(std::io::Error),
     Fallback,
@@ -297,6 +574,39 @@ fn error_from_hresult(hr: HRESULT) -> std::io::Error {
     } else {
         std::io::Error::other(format!("IoRing HRESULT {raw:#010x}"))
     }
+}
+
+fn submit_and_pop_read(api: &IoRingApi, ring: HIORING, done: usize) -> Result<usize, IoRingFailure> {
+    let mut submitted = 0u32;
+    // SAFETY: waits until our 1 submitted operation has completed before returning.
+    let sub_hr = unsafe { (api.submit)(ring, 1, INFINITE, &mut submitted) };
+    if sub_hr < 0 {
+        return Err(if done == 0 {
+            IoRingFailure::Fallback
+        } else {
+            IoRingFailure::Io(error_from_hresult(sub_hr))
+        });
+    }
+    let mut cqe = IORING_CQE::default();
+    // SAFETY: `SubmitIoRing` waited for 1 completion, so a CQE is ready to pop.
+    let pop_hr = unsafe { (api.pop)(ring, &mut cqe) };
+    if pop_hr != 0 {
+        return Err(IoRingFailure::Io(error_from_hresult(pop_hr)));
+    }
+    if cqe.result_code == HRESULT_EOF {
+        return Err(IoRingFailure::Io(std::io::Error::from_raw_os_error(
+            ERROR_HANDLE_EOF as i32,
+        )));
+    }
+    if cqe.result_code < 0 {
+        return Err(IoRingFailure::Io(error_from_hresult(cqe.result_code)));
+    }
+    if cqe.information == 0 {
+        return Err(IoRingFailure::Io(std::io::Error::from_raw_os_error(
+            ERROR_HANDLE_EOF as i32,
+        )));
+    }
+    Ok(cqe.information)
 }
 
 fn read_ioring_exact(
@@ -319,10 +629,7 @@ fn read_ioring_exact(
                     kind: IORING_REF_RAW,
                     handle,
                 },
-                IORING_BUFFER_REF {
-                    kind: IORING_REF_RAW,
-                    address: out.as_mut_ptr().add(done).cast(),
-                },
+                IORING_BUFFER_REF::raw(out.as_mut_ptr().add(done).cast()),
                 want,
                 at,
                 0,
@@ -336,36 +643,52 @@ fn read_ioring_exact(
                 IoRingFailure::Io(error_from_hresult(build_hr))
             });
         }
-        let mut submitted = 0u32;
-        // SAFETY: waits until our 1 submitted operation has completed before returning.
-        let sub_hr = unsafe { (api.submit)(ring, 1, INFINITE, &mut submitted) };
-        if sub_hr < 0 {
+        let got = submit_and_pop_read(api, ring, done)?;
+        done = (done + got).min(out.len());
+    }
+    Ok(())
+}
+
+fn read_ioring_registered_chunked(
+    api: &IoRingApi,
+    ring: HIORING,
+    handle: HANDLE,
+    len: usize,
+    offset: u64,
+    max_chunk: usize,
+) -> Result<(), IoRingFailure> {
+    debug_assert!(len <= REGISTERED_BUF_BYTES);
+    let step = max_chunk.clamp(1, REGISTERED_BUF_BYTES);
+    let mut done = 0usize;
+    while done < len {
+        let want = (len - done).min(step) as u32;
+        let at = offset + done as u64;
+        // SAFETY: `handle` is open for the duration of this call; buffer index 0
+        // was registered with `REGISTERED_BUF_BYTES >= done + want as usize` bytes,
+        // and `Offset: done as u32` advances on any partial read.
+        let build_hr = unsafe {
+            (api.build_read)(
+                ring,
+                IORING_HANDLE_REF {
+                    kind: IORING_REF_RAW,
+                    handle,
+                },
+                IORING_BUFFER_REF::registered(0, done as u32),
+                want,
+                at,
+                0,
+                0,
+            )
+        };
+        if build_hr < 0 {
             return Err(if done == 0 {
                 IoRingFailure::Fallback
             } else {
-                IoRingFailure::Io(error_from_hresult(sub_hr))
+                IoRingFailure::Io(error_from_hresult(build_hr))
             });
         }
-        let mut cqe = IORING_CQE::default();
-        // SAFETY: `SubmitIoRing` waited for 1 completion, so a CQE is ready to pop.
-        let pop_hr = unsafe { (api.pop)(ring, &mut cqe) };
-        if pop_hr != 0 {
-            return Err(IoRingFailure::Io(error_from_hresult(pop_hr)));
-        }
-        if cqe.result_code == HRESULT_EOF {
-            return Err(IoRingFailure::Io(std::io::Error::from_raw_os_error(
-                ERROR_HANDLE_EOF as i32,
-            )));
-        }
-        if cqe.result_code < 0 {
-            return Err(IoRingFailure::Io(error_from_hresult(cqe.result_code)));
-        }
-        if cqe.information == 0 {
-            return Err(IoRingFailure::Io(std::io::Error::from_raw_os_error(
-                ERROR_HANDLE_EOF as i32,
-            )));
-        }
-        done += cqe.information;
+        let got = submit_and_pop_read(api, ring, done)?;
+        done = (done + got).min(len);
     }
     Ok(())
 }
@@ -409,6 +732,52 @@ fn read_overlapped_exact(
     Ok(())
 }
 
+/// Reads `len` bytes (`<= REGISTERED_BUF_BYTES`) from `file` starting at `offset`
+/// directly into the current worker thread's pre-registered `IoRing` buffer,
+/// returning `Ok(None)` when `len > REGISTERED_BUF_BYTES`, when the registered
+/// buffer is already leased on this thread, or when registered `IoRing` is
+/// unavailable/disabled so the caller falls back seamlessly.
+pub(super) fn try_read_registered_at(
+    file: &std::fs::File,
+    len: usize,
+    offset: u64,
+) -> std::io::Result<Option<RegisteredSlice>> {
+    try_read_registered_chunked(file, len, offset, REGISTERED_BUF_BYTES)
+}
+
+fn try_read_registered_chunked(
+    file: &std::fs::File,
+    len: usize,
+    offset: u64,
+    max_chunk: usize,
+) -> std::io::Result<Option<RegisteredSlice>> {
+    if len > REGISTERED_BUF_BYTES {
+        return Ok(None);
+    }
+    let handle = file.as_raw_handle() as HANDLE;
+    WORKER_IO.with(|cell| {
+        let mut worker = cell.borrow_mut();
+        if worker.reg_in_use {
+            return Ok(None);
+        }
+        let Some((api, ring, reg_buf)) = worker.ensure_registered_ring() else {
+            return Ok(None);
+        };
+        if len > 0 {
+            match read_ioring_registered_chunked(api, ring, handle, len, offset, max_chunk) {
+                Ok(()) => {}
+                Err(IoRingFailure::Io(err)) => return Err(err),
+                Err(IoRingFailure::Fallback) => return Ok(None),
+            }
+        }
+        worker.reg_in_use = true;
+        Ok(Some(RegisteredSlice {
+            ptr: reg_buf.cast_const(),
+            len,
+        }))
+    })
+}
+
 /// Reads exactly `out.len()` bytes from `file` starting at `offset` using the
 /// current thread's async I/O backend (`IoRing` on Windows 11, `OVERLAPPED` on
 /// Windows 10). Returns `ERROR_HANDLE_EOF` if the file ends early.
@@ -419,6 +788,26 @@ pub(super) fn read_exact_at(
 ) -> std::io::Result<()> {
     let handle = file.as_raw_handle() as HANDLE;
     WORKER_IO.with(|cell| cell.borrow_mut().read_exact_at(handle, out, offset))
+}
+
+#[cfg(test)]
+pub(super) fn is_registered_on_current_thread() -> bool {
+    WORKER_IO.with(|cell| cell.borrow_mut().ensure_registered_ring().is_some())
+}
+
+#[cfg(test)]
+fn with_read_at<R>(
+    file: &std::fs::File,
+    offset: u64,
+    len: usize,
+    f: impl FnOnce(&[u8]) -> R,
+) -> std::io::Result<R> {
+    if let Some(slice) = try_read_registered_at(file, len, offset)? {
+        return Ok(f(&slice));
+    }
+    let mut fallback = vec![0u8; len];
+    read_exact_at(file, &mut fallback, offset)?;
+    Ok(f(&fallback))
 }
 
 #[cfg(test)]
@@ -509,6 +898,95 @@ mod tests {
                         let off = ((t * 97 + step * 15_401) % (payload.len() - buf.len())) as usize;
                         read_exact_at(&file, &mut buf, off as u64).unwrap();
                         assert_eq!(buf, &payload[off..off + buf.len()]);
+                    }
+                });
+            }
+        });
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn registered_ioring_reads_partial_offsets_oversized_fallback_and_8_threads() {
+        // 9 MiB fixture (> REGISTERED_BUF_BYTES = 8 MiB) so we test up to 8 MiB
+        // registered reads, partial-chunk `Offset` advancement, EOF, and > 8 MiB fallback.
+        const TOTAL: usize = REGISTERED_BUF_BYTES + (1 << 20);
+        let payload: Vec<u8> = (0..TOTAL)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 9) ^ (i >> 17)) & 0xFF) as u8)
+            .collect();
+        let (path, file) = temp_test_file("registered-ioring.pak", &payload);
+
+        let expect_registered = IoRingApi::get()
+            .is_some_and(|api| api.build_register_buffers.is_some() && ioring_registered_enabled());
+
+        // 1. Unaligned offset + length read directly into registered buffer.
+        let reg = try_read_registered_at(&file, 65_537, 17_777).unwrap();
+        if expect_registered {
+            let slice = reg.expect("Win11 IoRing must register 8 MiB worker buffer");
+            assert_eq!(&*slice, &payload[17_777..17_777 + 65_537]);
+            // While `slice` is alive (`reg_in_use == true`), a nested attempt
+            // returns `Ok(None)` without aliasing `reg_buf` or panicking on `RefCell`.
+            assert!(try_read_registered_at(&file, 128, 0).unwrap().is_none());
+            assert_eq!(&*slice, &payload[17_777..17_777 + 65_537]);
+        }
+
+        // 2. Zero-length read and exact 8 MiB boundary read.
+        if expect_registered {
+            let empty = try_read_registered_at(&file, 0, 1234).unwrap().unwrap();
+            assert!(empty.is_empty());
+            drop(empty);
+
+            let full = try_read_registered_at(&file, REGISTERED_BUF_BYTES, 513)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&*full, &payload[513..513 + REGISTERED_BUF_BYTES]);
+        }
+
+        // 3. Multi-chunk / partial-read retry path advancing `IORING_REGISTERED_BUFFER.Offset`.
+        let chunked = try_read_registered_chunked(&file, 32_768, 9_999, 777).unwrap();
+        if expect_registered {
+            let slice = chunked.expect("chunked registered read must succeed");
+            assert_eq!(&*slice, &payload[9_999..9_999 + 32_768]);
+        }
+
+        // 4. EOF error reporting through registered buffer path.
+        if expect_registered {
+            let err = match try_read_registered_at(&file, 8192, (TOTAL - 1024) as u64) {
+                Ok(_) => panic!("registered read past EOF must fail"),
+                Err(err) => err,
+            };
+            assert_eq!(err.raw_os_error(), Some(ERROR_HANDLE_EOF as i32));
+        }
+
+        // 5. > 8 MiB read returns `Ok(None)` from `try_read_registered_at` and
+        // falls back cleanly through `with_read_at`.
+        assert!(
+            try_read_registered_at(&file, REGISTERED_BUF_BYTES + 4096, 0)
+                .unwrap()
+                .is_none()
+        );
+        with_read_at(&file, 1024, REGISTERED_BUF_BYTES + 4096, |bytes| {
+            assert_eq!(bytes, &payload[1024..1024 + REGISTERED_BUF_BYTES + 4096]);
+        })
+        .unwrap();
+
+        // 6. 8-thread concurrent registered IoRing reads + clean TLS teardown
+        // (`CloseIoRing` before `VirtualFree`).
+        let file = Arc::new(file);
+        let payload = Arc::new(payload);
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let file = Arc::clone(&file);
+                let payload = Arc::clone(&payload);
+                s.spawn(move || {
+                    for step in 0..48usize {
+                        let len = 4096 + ((t * 521 + step * 3_331) % 65_536);
+                        let off = (t * 1_009 + step * 131_071) % (payload.len() - len);
+                        with_read_at(&file, off as u64, len, |bytes| {
+                            assert_eq!(bytes, &payload[off..off + len]);
+                        })
+                        .unwrap();
                     }
                 });
             }

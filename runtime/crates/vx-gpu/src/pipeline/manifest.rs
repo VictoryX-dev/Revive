@@ -489,6 +489,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_SHADOW_WAIT",
     "VICTORYX_SHARDED_TEX_TABLES",
     "VICTORYX_VRAM_ADAPTIVE",
+    // Native engine hooks & PC integrations (Wave 2): upscaler camera-cut
+    // temporal reset, cross-thread global descriptor table shadow cache,
+    // PieceToken standing static RT BLAS reuse, Intel MONITORX/MWAITX atomic
+    // patching, and DirectStorage registered IoRing buffers / 2-hit zlib
+    // admission. None alters shader translation or D3D12 PSO descriptions.
+    "VICTORYX_CAMERA_CUT_RESET",
+    "VICTORYX_TEST_CAMERA_CUT_RESET_SWITCH",
+    "VICTORYX_GLOBAL_TABLE_SHADOW",
+    "VICTORYX_RT_STATIC_REUSE",
+    "VICTORYX_PATCH_MWAITX",
+    "VICTORYX_DSTORAGE_IORING_REG",
+    "VICTORYX_INFLATE_ADMISSION",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

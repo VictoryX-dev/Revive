@@ -355,6 +355,11 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (2560, 1080)), 88 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3840, 1600)), 114 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3840, 1080)), 98 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 2160)), 150 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (7680, 2160)), 192 << 20);
     }
 }
 
@@ -2576,17 +2581,31 @@ pub fn settings(blake3_hex: &str, base: usize) {
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+static LAST_VIEW_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+fn view_mode_changed(last: &std::sync::atomic::AtomicU32, effective_mode: u32) -> bool {
+    let prev = last.swap(effective_mode, Ordering::Relaxed);
+    prev != u32::MAX && prev != effective_mode
+}
 
 /// At the entry of the title's camera selector, on its camera thread: the
 /// view mode is held at first person or given back
-/// (`vx_hle::firstperson`).
+/// (`vx_hle::firstperson`), and any effective view-mode transition bumps
+/// the upscaler camera-cut generation counter.
 extern "C" fn first_person_selecting() {
     // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
     // as the title calls it.
     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
     if state != 0 {
+        let mode_ptr = (state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32;
         // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { vx_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+        let effective = unsafe {
+            vx_hle::firstperson::selecting(mode_ptr);
+            mode_ptr.read_unaligned()
+        };
+        if view_mode_changed(&LAST_VIEW_MODE, effective) {
+            vx_hle::dlssfg::note_view_mode_toggle();
+        }
     }
 }
 
@@ -3233,7 +3252,25 @@ pub fn job_futex(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{job_futex_asked, map_upscaler_mode, resolve_lighting_first, turn_limit_kept};
+    use super::{
+        job_futex_asked, map_upscaler_mode, resolve_lighting_first, turn_limit_kept,
+        view_mode_changed,
+    };
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn view_mode_changed_tracks_effective_camera_mode_toggles_only() {
+        let last = AtomicU32::new(u32::MAX);
+        // Initial observation seeds without firing a false toggle.
+        assert!(!view_mode_changed(&last, 1));
+        assert!(!view_mode_changed(&last, 1));
+        // Toggle to first-person (2) fires once, then stays quiet across steady frames.
+        assert!(view_mode_changed(&last, 2));
+        assert!(!view_mode_changed(&last, 2));
+        // Toggle back to third-person (1) fires once.
+        assert!(view_mode_changed(&last, 1));
+        assert!(!view_mode_changed(&last, 1));
+    }
 
     #[test]
     fn lighting_first_defers_to_subrender_lpt_unless_explicitly_forced() {

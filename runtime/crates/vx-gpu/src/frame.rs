@@ -347,6 +347,11 @@ fn next_tick(kind: u32, limit: Duration) -> (Tick, Instant, Duration) {
     (c.plan(kind, now, limit, even_origin), now, c.interval)
 }
 
+#[inline]
+fn origin_begins_frame(origin: bool, hr: HRESULT, flags: u32) -> bool {
+    origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0)
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -388,8 +393,9 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
+    let begun_origin = origin_begins_frame(origin, hr, flags);
     // A frame begun on a time-out takes no tick: its flip still does.
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+    if begun_origin {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
@@ -398,7 +404,8 @@ pub(crate) extern "system" fn wait(
         crate::finer_textures::tick();
         crate::resource::reap_evicted_held_tick();
         crate::stall::start();
-        crate::reflex::submit_begin();
+        #[cfg(windows)]
+        crate::antilag::sync_when_idle();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -415,6 +422,14 @@ pub(crate) extern "system" fn wait(
         frame = current(),
         "frame wait: returned"
     );
+    drop(_timed);
+    drop(_zones);
+    // Emit RENDERSUBMIT_START only after WaitFrameEventX(ORIGIN) sleeping and
+    // frame-origin housekeeping have completed so idle wait time is never
+    // charged to RENDERSUBMIT.
+    if begun_origin {
+        crate::reflex::submit_begin();
+    }
     hr
 }
 
@@ -540,6 +555,16 @@ mod tests {
         sleep_precise(target);
         let elapsed = t.elapsed();
         assert!(elapsed >= target, "woke early: {elapsed:?} < {target:?}");
+    }
+
+    #[test]
+    fn origin_begins_frame_only_for_completed_or_token_on_timeout_origin_waits() {
+        assert!(origin_begins_frame(true, S_OK, 0));
+        assert!(origin_begins_frame(true, TIMEOUT, TOKEN_ON_TIMEOUT));
+        assert!(!origin_begins_frame(true, TIMEOUT, 0));
+        assert!(!origin_begins_frame(false, S_OK, 0));
+        assert!(!origin_begins_frame(false, S_OK, TOKEN_ON_TIMEOUT));
+        assert!(!origin_begins_frame(false, TIMEOUT, TOKEN_ON_TIMEOUT));
     }
 
     #[test]

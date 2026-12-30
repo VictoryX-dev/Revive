@@ -397,6 +397,7 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// layer's frame and background worker threads. Called once, before any title
 /// code runs.
 pub fn start() {
+    vx_gpu::on_frame_thread(frame_thread);
     if let Some(binding) = binding() {
         let (primary_threads, background_threads) = match binding {
             Binding::CpuSets(plan, _) => (plan.primary_ids.len(), plan.background_ids.len()),
@@ -406,7 +407,6 @@ pub fn start() {
             vx_gpu::set_frame_threads(primary_threads);
             vx_gpu::set_stream_topology(primary_threads, background_threads);
         }
-        vx_gpu::on_frame_thread(frame_thread);
         vx_gpu::on_background_thread(background_thread);
         vx_gpu::on_clear_background_thread(clear_background_thread);
         vx_gpu::on_clear_background_thread_handle(clear_background_thread_handle);
@@ -583,7 +583,9 @@ fn select_cpu_sets(
         return None;
     }
 
+    let min_eff = allowed.iter().map(|e| e.efficiency_class).min()?;
     let max_eff = allowed.iter().map(|e| e.efficiency_class).max()?;
+    let has_efficiency_classes = min_eff < max_eff;
     let fast: Vec<CpuSetEntry> = allowed.iter().copied().filter(|e| e.efficiency_class == max_eff).collect();
     if fast.is_empty() {
         return None;
@@ -681,6 +683,24 @@ fn select_cpu_sets(
                 .collect();
         }
         bg
+    } else if has_efficiency_classes && fast.len() < CONSOLE_PROCESSORS && allowed.len() > fast.len() {
+        // Non-SMT or <14-P-thread hybrid CPUs (e.g. Core Ultra 9 285K 8P+16E,
+        // 265K 8P+12E, 245K 6P+8E): selecting only 6-8 P-cores in `primary_ids`
+        // confines all 14+ title and frame threads onto too few logical CPUs
+        // (`SetThreadSelectedCpuSets` does not spill onto unselected non-parked
+        // E-cores). Leave `primary_ids` empty so Windows Thread Director runs
+        // active title/frame threads on P-cores first and spills excess runnable
+        // threads onto E-cores, while keeping background workers on E-cores.
+        let slow: Vec<u32> = allowed
+            .iter()
+            .filter(|e| e.efficiency_class < max_eff)
+            .map(|e| e.id)
+            .collect();
+        if slow.is_empty() {
+            return None;
+        }
+        primary_ids.clear();
+        slow
     } else {
         allowed
             .iter()
@@ -911,6 +931,17 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    if (wanted.count_ones() as usize) < CONSOLE_PROCESSORS
+        && (allowed.count_ones() as usize) > (wanted.count_ones() as usize)
+    {
+        tracing::info!(
+            fast_processors = wanted.count_ones(),
+            processors = listed(allowed as u64),
+            "thread placement: fast cores alone have fewer than {CONSOLE_PROCESSORS} logical processors; \
+             title threads stay unrestricted across all process processors"
+        );
+        return None;
+    }
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
@@ -934,6 +965,9 @@ static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Places `thread` according to [`binding`], if any.
 fn bind(thread: *mut c_void, side: Side) {
+    if matches!(side, Side::Title | Side::Layer) {
+        opt_out_thread_ecoqos(thread);
+    }
     let Some(binding) = binding() else { return };
     let ok = match (binding, side) {
         (Binding::CpuSets(plan, set_sets), Side::Title | Side::Layer) => {
@@ -1062,6 +1096,61 @@ pub fn clear_background_thread() {
 
 const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
 const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+const THREAD_POWER_THROTTLING: i32 = 3;
+const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+#[repr(C)]
+struct PowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+fn parse_keep_ecoqos(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn keep_ecoqos() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| parse_keep_ecoqos(std::env::var("VICTORYX_ECOQOS").ok().as_deref()))
+}
+
+/// Applies `ThreadPowerThrottling` (`EXECUTION_SPEED` controlled, `state_mask = 0`
+/// HighQoS) to `thread` so Windows 11 22H2+/24H2 never applies EcoQoS clock or
+/// E-core throttling to title and frame worker threads.
+fn apply_thread_ecoqos_opt_out(thread: *mut c_void) -> bool {
+    if thread.is_null() {
+        return false;
+    }
+    type SetThreadInformationFn = extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
+    static SET_INFO: OnceLock<Option<SetThreadInformationFn>> = OnceLock::new();
+    let Some(set_info) = *SET_INFO.get_or_init(|| {
+        let proc_fn = try_host_proc(b"kernel32.dll\0", b"SetThreadInformation\0")?;
+        // SAFETY: `SetThreadInformation` exported by `kernel32.dll` matches this ABI.
+        Some(unsafe { std::mem::transmute::<*const c_void, SetThreadInformationFn>(proc_fn) })
+    }) else {
+        return false;
+    };
+    let state = PowerThrottlingState {
+        version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    set_info(
+        thread,
+        THREAD_POWER_THROTTLING,
+        (&raw const state).cast(),
+        size_of::<PowerThrottlingState>() as u32,
+    ) != 0
+}
+
+/// Opts `thread` out of Windows 11 EcoQoS throttling unless `VICTORYX_ECOQOS=1`.
+fn opt_out_thread_ecoqos(thread: *mut c_void) {
+    if !keep_ecoqos() {
+        let _ = apply_thread_ecoqos_opt_out(thread);
+    }
+}
 
 /// Applies process power-throttling opt-outs: when `keep_ecoqos` is set
 /// (`VICTORYX_ECOQOS=1`), leaves execution speed to Windows while still
@@ -1088,8 +1177,7 @@ fn configure_throttling(keep_ecoqos: bool, mut apply: impl FnMut(u32) -> bool) {
 /// throttle the audio mixer's 1 ms timers.
 /// Set `VICTORYX_ECOQOS=1` to keep Windows EcoQoS while retaining timer opt-out.
 pub fn opt_out_ecoqos() {
-    let keep_ecoqos = std::env::var("VICTORYX_ECOQOS")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    let keep_ecoqos = keep_ecoqos();
     if keep_ecoqos {
         tracing::info!(
             "power throttling: EcoQoS opt-out disabled (VICTORYX_ECOQOS=1); keeping mixer timer resolution opt-out"
@@ -1097,12 +1185,6 @@ pub fn opt_out_ecoqos() {
     }
     const PROCESS_POWER_THROTTLING: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
-    #[repr(C)]
-    struct PowerThrottlingState {
-        version: u32,
-        control_mask: u32,
-        state_mask: u32,
-    }
     type SetProcessInformationFn = extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
     let Some(proc_fn) = try_host_proc(b"kernel32.dll\0", b"SetProcessInformation\0") else {
         return;
@@ -1195,6 +1277,7 @@ pub extern "system" fn CreateThread(
     if bound_to().is_none() {
         let thread = create(attributes, stack, start, parameter, flags, id);
         title_prio::created(thread, start, parameter);
+        opt_out_thread_ecoqos(thread);
         return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
@@ -1838,6 +1921,94 @@ mod tests {
         assert_eq!(masks(false, false), [speed | timer, speed, timer]);
         assert_eq!(masks(true, true), [timer]);
         assert_eq!(masks(true, false), [timer]);
+    }
+
+    #[test]
+    fn cpu_sets_arrow_lake_non_smt_hybrid_avoids_p_core_starvation_while_raptor_lake_keeps_split() {
+        let make_non_smt = |id: u32, lp: u8, eff: u8| super::CpuSetEntry {
+            id,
+            group: 0,
+            logical_processor: lp,
+            core_index: lp,
+            last_level_cache: 0,
+            efficiency_class: eff,
+        };
+
+        // Core Ultra 9 285K: 8 P-cores (no SMT, eff=1) + 16 E-cores (no SMT, eff=0) = 24 threads.
+        let mut arrow_285k = Vec::new();
+        for lp in 0..8u8 {
+            arrow_285k.push(make_non_smt(256 + u32::from(lp), lp, 1));
+        }
+        for lp in 8..24u8 {
+            arrow_285k.push(make_non_smt(256 + u32::from(lp), lp, 0));
+        }
+        let all24 = (1u64 << 24) - 1;
+        let l3_24 = [(0, all24, 36 << 20)];
+        for m in [Mode::Fast, Mode::Ccd] {
+            for tail in [false, true] {
+                let plan = super::select_cpu_sets(&arrow_285k, &l3_24, Some(all24), m, tail)
+                    .expect("Arrow Lake 8P+16E must keep background E-core set while leaving primary open");
+                assert!(plan.primary_ids.is_empty(), "primary_ids must stay empty when fast.len() == 8 < 14");
+                assert_eq!(plan.background_ids, (264..280).collect::<Vec<u32>>());
+                assert_eq!(plan.compat_mask, None);
+            }
+        }
+
+        // Core Ultra 7 265K (8P+12E = 20 threads) & Core Ultra 5 245K (6P+8E = 14 threads).
+        for (p_cores, e_cores) in [(8u8, 12u8), (6u8, 8u8)] {
+            let total = p_cores + e_cores;
+            let entries: Vec<_> = (0..total)
+                .map(|lp| make_non_smt(256 + u32::from(lp), lp, u8::from(lp < p_cores)))
+                .collect();
+            let mask = (1u64 << total) - 1;
+            let plan = super::select_cpu_sets(&entries, &[(0, mask, 30 << 20)], Some(mask), Mode::Fast, false)
+                .expect("non-SMT hybrid must isolate background workers onto E-cores");
+            assert!(plan.primary_ids.is_empty());
+            assert_eq!(
+                plan.background_ids,
+                (256 + u32::from(p_cores)..256 + u32::from(total)).collect::<Vec<u32>>()
+            );
+            assert_eq!(plan.compat_mask, None);
+        }
+
+        // Raptor Lake 8P/16T + 16E (32 threads): fast.len() == 16 >= 14 -> keeps P-core primary split!
+        let mut raptor_32 = Vec::new();
+        for lp in 0..16u8 {
+            raptor_32.push(make_entry(256 + u32::from(lp), 0, lp, 0, 1));
+        }
+        for lp in 16..32u8 {
+            raptor_32.push(super::CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: 8 + (lp - 16),
+                last_level_cache: 0,
+                efficiency_class: 0,
+            });
+        }
+        let all32 = (1u64 << 32) - 1;
+        let plan_raptor = super::select_cpu_sets(&raptor_32, &[(0, all32, 36 << 20)], Some(all32), Mode::Fast, false)
+            .expect("Raptor Lake 8P/16T + 16E must split 16 P-threads and 16 E-threads");
+        assert_eq!(plan_raptor.primary_ids, (256..272).collect::<Vec<u32>>());
+        assert_eq!(plan_raptor.background_ids, (272..288).collect::<Vec<u32>>());
+        assert_eq!(plan_raptor.compat_mask, Some(0xffff));
+    }
+
+    #[test]
+    fn thread_ecoqos_opt_out_parses_switch_and_succeeds_on_live_thread() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!super::parse_keep_ecoqos(v), "{v:?}");
+        }
+        for v in ["1", "on", " ON ", "true", "yes"] {
+            assert!(super::parse_keep_ecoqos(Some(v)), "{v:?}");
+        }
+        assert!(!super::apply_thread_ecoqos_opt_out(std::ptr::null_mut()));
+        if !super::on_wine() && super::try_host_proc(b"kernel32.dll\0", b"SetThreadInformation\0").is_some() {
+            let ok = std::thread::spawn(|| super::apply_thread_ecoqos_opt_out(super::current_thread()))
+                .join()
+                .unwrap();
+            assert!(ok, "SetThreadInformation(ThreadPowerThrottling) must succeed on a live Windows thread");
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

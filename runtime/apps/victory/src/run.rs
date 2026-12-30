@@ -345,7 +345,7 @@ pub fn run(
     // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
     if let Some(res) = vx_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if is_ultrawide_resolution(res.0, res.1) {
             let legacy = if vx_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = vx_hle::modules::d3d12x::selected_virtual_size(res)
@@ -1261,5 +1261,57 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("VICTORYX_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// True when `(w, h)` is wider than 16:9 (beyond tiny integer-rounding slack
+/// such as 1366x768) and at least 1280x720, routing the output through native
+/// ultrawide SDR mode plus virtual 16:9 HUD composition while leaving 16:9,
+/// 16:10, and 4:3 resolutions on the standard output path.
+pub(crate) fn is_ultrawide_resolution(w: u32, h: u32) -> bool {
+    w >= 1280 && h >= 720 && u64::from(w) * 9 > u64::from(h) * 16 + 16
+}
+
+#[cfg(test)]
+mod ultrawide_resolution_tests {
+    use super::is_ultrawide_resolution;
+
+    #[test]
+    fn ultrawide_resolution_matrix_unlocks_21_9_24_10_and_32_9_only() {
+        for &(w, h) in &[
+            (2560, 1080),
+            (3440, 1440),
+            (3840, 1600),
+            (3840, 1080),
+            (5120, 1440),
+            (5120, 2160),
+            (7680, 2160),
+        ] {
+            assert!(is_ultrawide_resolution(w, h), "expected {w}x{h} to be ultrawide");
+        }
+
+        for &(w, h) in &[
+            // Standard 16:9 (including 1366x768 rounding)
+            (1280, 720),
+            (1366, 768),
+            (1664, 936),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            // 16:10
+            (1920, 1200),
+            (2560, 1600),
+            (3840, 2400),
+            // 4:3 / 5:4
+            (1280, 960),
+            (1280, 1024),
+            (1600, 1200),
+            // Below minimum dimensions
+            (0, 0),
+            (1280, 540),
+            (1024, 432),
+        ] {
+            assert!(!is_ultrawide_resolution(w, h), "expected {w}x{h} NOT to be ultrawide");
+        }
     }
 }

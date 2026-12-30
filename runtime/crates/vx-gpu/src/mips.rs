@@ -435,10 +435,11 @@ struct Buffer {
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
 ///
-/// With `VICTORYX_MIPS_READ_POOL=1` ([`read_pool`]) the bytes are a block of
+/// With [`read_pool`] active (`VICTORYX_MIPS_READ_POOL`: auto-enabled on
+/// `> 16 GiB` RAM hosts, `=1` forced on, `=0` off) the bytes are a block of
 /// a power-of-two size class taken back from an earlier buffer where one is
-/// idle, and given back at the end; off (the default), zeroed bytes of their
-/// own, freed at the end.
+/// idle, and given back at the end; when off, zeroed bytes of their own,
+/// freed at the end.
 struct Memory {
     at: *mut u8,
     len: usize,
@@ -486,8 +487,9 @@ impl Drop for Memory {
     }
 }
 
-/// `VICTORYX_MIPS_READ_POOL=1`: the blocks of mip handles' transient read
-/// buffers are kept when a buffer ends, by power-of-two size class from
+/// `VICTORYX_MIPS_READ_POOL` (unset or `auto`: enabled on `> 16 GiB` RAM hosts;
+/// `=1` / `on`: forced on; `=0` / `off`: disabled): the blocks of mip handles'
+/// transient read buffers are kept when a buffer ends, by power-of-two size class from
 /// 4 KiB, up to 128 MiB of them idle, and the next buffer of the class takes
 /// one. A fresh buffer is fresh pages from the system, each faulted in and
 /// zeroed by the kernel on the first write of a storage worker (about 16,000
@@ -508,8 +510,8 @@ impl Drop for Memory {
 /// memory outside its buffer, [`destination`]). (VODKA's form needs
 /// no clearing because its storage queue writes the tails as zeros.) So what
 /// is detiled is the same either way; only where the bytes come from
-/// changes. A failed read is never detiled ([`landed`]). Off (the default):
-/// a buffer of its own, as before. Read once.
+/// changes. A failed read is never detiled ([`landed`]). Off on `<= 16 GiB`
+/// hosts unless forced on (`=1`): a buffer of its own, as before. Read once.
 ///
 /// Ported from `skuza-oss/vodka` (`mips.rs` read pool, at `da4549a`,
 /// GPL-3.0-or-later).
@@ -541,11 +543,31 @@ mod read_pool {
     /// Buffers that took a kept block, and those that found none.
     pub(super) static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+    pub(super) fn enabled_for(value: Option<&str>, total_phys: Option<u64>) -> bool {
+        let auto = || total_phys.is_some_and(|total| total > super::SMALL_HOST_RAM_BYTES);
+        let Some(raw) = value else {
+            return auto();
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return auto();
+        }
+        if let Some(explicit) = vx_core::switch::on_off(trimmed) {
+            return explicit;
+        }
+        tracing::warn!(
+            value = raw,
+            "VICTORYX_MIPS_READ_POOL: unknown value, falling back to auto (> 16 GiB RAM)"
+        );
+        auto()
+    }
+
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("VICTORYX_MIPS_READ_POOL")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            let value = std::env::var("VICTORYX_MIPS_READ_POOL").ok();
+            let total_phys = super::host_memory_status().map(|(total, _, _)| total);
+            let on = enabled_for(value.as_deref(), total_phys);
             if on {
                 tracing::info!("mips: transient read buffers kept for reuse (VICTORYX_MIPS_READ_POOL)");
             }
@@ -3031,10 +3053,59 @@ impl<T: Send + 'static> Workers<T> {
 /// Staged loaded-texture snapshots may use at most an eighth of the measured
 /// free RAM or commit headroom, whichever is lower, up to 256 MiB.
 const STAGED_MAX: u64 = 256 << 20;
+const STAGED_CAP_REFRESH_MS: u64 = 250;
 static STAGED: AtomicUsize = AtomicUsize::new(0);
 
 fn staged_cap_from(mem: Option<(u64, u64, u64)>) -> usize {
     mem.map_or(0, |(_, avail_phys, avail_commit)| (avail_phys.min(avail_commit) / 8).min(STAGED_MAX) as usize)
+}
+
+/// Lock-free 250 ms cache for `staged_cap_from(host_memory_status())` so
+/// placing loaded textures does not issue a `GlobalMemoryStatusEx` Win32
+/// syscall per texture (matching `pager::cached_warm_cap`).
+struct StagedCapCache {
+    /// `0` until the first reading is published; thereafter `sampled_at_ms + 1`.
+    sampled_at: AtomicU64,
+    cap: AtomicUsize,
+}
+
+impl StagedCapCache {
+    const fn new() -> Self {
+        Self {
+            sampled_at: AtomicU64::new(0),
+            cap: AtomicUsize::new(0),
+        }
+    }
+
+    fn get(&self, now_ms: u64, mut sample: impl FnMut() -> usize) -> usize {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let at = self.sampled_at.load(Acquire);
+        if at == 0 {
+            let cap = sample();
+            self.cap.store(cap, Release);
+            self.sampled_at.store(now_ms.saturating_add(1), Release);
+            return cap;
+        }
+        if now_ms.saturating_sub(at - 1) < STAGED_CAP_REFRESH_MS {
+            return self.cap.load(Acquire);
+        }
+        if self
+            .sampled_at
+            .compare_exchange(at, now_ms.saturating_add(1), AcqRel, Acquire)
+            .is_ok()
+        {
+            let cap = sample();
+            self.cap.store(cap, Release);
+            return cap;
+        }
+        self.cap.load(Acquire)
+    }
+}
+
+static STAGED_CAP_CACHE: StagedCapCache = StagedCapCache::new();
+
+fn cached_staged_cap() -> usize {
+    STAGED_CAP_CACHE.get(crate::host::now_ms(), || staged_cap_from(host_memory_status()))
 }
 
 fn async_loaded_detile() -> bool {
@@ -3050,7 +3121,7 @@ struct Snapshot(Vec<u8>);
 
 impl Snapshot {
     fn reserve(bytes: &[u8]) -> Option<Self> {
-        Self::reserve_with_cap(bytes, staged_cap_from(host_memory_status()))
+        Self::reserve_with_cap(bytes, cached_staged_cap())
     }
 
     fn reserve_with_cap(bytes: &[u8], cap: usize) -> Option<Self> {
@@ -4489,6 +4560,40 @@ mod work_queue_tests {
         drop(s1);
         assert_eq!(STAGED.load(Relaxed), before);
     }
+
+    #[test]
+    fn staged_cap_cache_refreshes_only_every_250ms() {
+        let cache = super::StagedCapCache::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut next_val = 128usize << 20;
+        let mut query = |now_ms: u64, val: usize| {
+            next_val = val;
+            cache.get(now_ms, || {
+                calls.fetch_add(1, Relaxed);
+                next_val
+            })
+        };
+
+        // Initial cold sample at t=0.
+        assert_eq!(query(0, 128 << 20), 128 << 20);
+        assert_eq!(calls.load(Relaxed), 1);
+
+        // Within 250 ms window: returns cached cap without re-sampling.
+        assert_eq!(query(0, 64 << 20), 128 << 20);
+        assert_eq!(query(100, 64 << 20), 128 << 20);
+        assert_eq!(query(249, 64 << 20), 128 << 20);
+        assert_eq!(calls.load(Relaxed), 1);
+
+        // At t=250 ms: refreshes once and caches the new cap for the next 250 ms.
+        assert_eq!(query(250, 64 << 20), 64 << 20);
+        assert_eq!(calls.load(Relaxed), 2);
+        assert_eq!(query(499, 32 << 20), 64 << 20);
+        assert_eq!(calls.load(Relaxed), 2);
+
+        // At t=500 ms: refreshes again.
+        assert_eq!(query(500, 32 << 20), 32 << 20);
+        assert_eq!(calls.load(Relaxed), 3);
+    }
 }
 
 #[cfg(test)]
@@ -4887,5 +4992,41 @@ mod read_pool_tests {
         // Under target: holes count alongside in-flight drops to avoid needless thrashing.
         assert_eq!(counted_free_for(false, 64 * MIB, Some([2048 * MIB, 1536 * MIB])), Some(576 * MIB));
         assert_eq!(counted_free_for(false, 64 * MIB, None), None);
+    }
+
+    #[test]
+    fn read_pool_auto_enables_above_16gib_and_respects_explicit_overrides() {
+        use super::SMALL_HOST_RAM_BYTES;
+        use super::read_pool::enabled_for;
+
+        // Unset or "auto" (or blank): enabled strictly above 16 GiB physical RAM.
+        for auto_val in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO ")] {
+            assert!(!enabled_for(auto_val, None), "{auto_val:?} with unknown RAM");
+            assert!(!enabled_for(auto_val, Some(8 << 30)), "{auto_val:?} on 8 GiB");
+            assert!(
+                !enabled_for(auto_val, Some(15_800_000_000)),
+                "{auto_val:?} on 16 GiB host (~15.8 GiB reported)"
+            );
+            assert!(
+                !enabled_for(auto_val, Some(SMALL_HOST_RAM_BYTES)),
+                "{auto_val:?} at exact 16 GiB boundary"
+            );
+            assert!(
+                enabled_for(auto_val, Some(SMALL_HOST_RAM_BYTES + 1)),
+                "{auto_val:?} above 16 GiB"
+            );
+            assert!(enabled_for(auto_val, Some(32 << 30)), "{auto_val:?} on 32 GiB");
+        }
+
+        // Explicit off disables even on 64 GiB hosts.
+        for off_val in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!enabled_for(Some(off_val), Some(64 << 30)), "{off_val:?}");
+        }
+
+        // Explicit on forces on even on <= 16 GiB or unknown-RAM hosts.
+        for on_val in ["1", "on", " ON ", "true", "yes"] {
+            assert!(enabled_for(Some(on_val), Some(8 << 30)), "{on_val:?}");
+            assert!(enabled_for(Some(on_val), None), "{on_val:?}");
+        }
     }
 }

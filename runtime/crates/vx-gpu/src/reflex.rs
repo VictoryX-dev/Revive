@@ -103,7 +103,7 @@ const fn version<T>() -> u32 {
 }
 
 /// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Kind {
     SimulationStart = 0,
@@ -296,31 +296,23 @@ fn load() -> Result<Api, String> {
     Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
-/// The counter the frames' numbers come from (the first is 1).
-static LAST: AtomicU64 = AtomicU64::new(0);
-
-fn number() -> u64 {
-    LAST.fetch_add(1, Relaxed) + 1
-}
-
-/// The frame of the tick being run (only the update thread ticks), and the
-/// last one whose heaps flipped.
-static TICK: AtomicU64 = AtomicU64::new(0);
-static FLIPPED: AtomicU64 = AtomicU64::new(0);
-
-/// The frame the update thread has built and the render thread has not
-/// begun, 0 for none.
-static BUILT: AtomicU64 = AtomicU64::new(0);
-
 /// A frame's number, and whether a tick gave it.
 type Frame = (u64, bool);
 
 /// Frames whose token item the render thread has posted and the submit
 /// thread has not run, oldest first, and the frame the submit thread is in.
-#[derive(Default)]
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+}
+
+impl Submitting {
+    const fn new() -> Self {
+        Self {
+            posted: VecDeque::new(),
+            current: None,
+        }
+    }
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -328,22 +320,141 @@ struct Submitting {
 /// than this are of items that did not come to the origin event.
 const POSTED: usize = 4;
 
-fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
-    static SUBMITTING: OnceLock<Mutex<Submitting>> = OnceLock::new();
-    SUBMITTING.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+/// Lock-free and queue-backed state tracking frame IDs across the title's
+/// update (`ingame_tick` / `frameheap_flip`), render (`post_frame_token`),
+/// and submit (`WaitFrameEventX(ORIGIN)` / `PresentX`) threads.
+struct PhaseState {
+    /// Monotonic counter the frames' numbers come from (the first is 1).
+    last: AtomicU64,
+    /// The frame of the tick being run (only the update thread ticks).
+    tick: AtomicU64,
+    /// The last tick frame whose heaps flipped.
+    flipped: AtomicU64,
+    /// The last tick frame whose `SimulationEnd` marker was emitted.
+    sim_ended: AtomicU64,
+    /// The frame the update thread has built and the render thread has not
+    /// begun, 0 for none.
+    built: AtomicU64,
+    /// The number of the frame currently being presented.
+    presenting: AtomicU64,
+    /// Queue of posted frames and the active submit-thread frame.
+    submitting: Mutex<Submitting>,
+    /// Telemetry counters since the last report line.
+    of_a_tick: AtomicU64,
+    of_their_own: AtomicU64,
+    not_begun: AtomicU64,
+    not_run: AtomicU64,
 }
 
-/// Since the last line: sleeps, their microseconds and the longest; presents
-/// that carried a tick's number and those that carried their own; built
-/// frames the render thread did not begin and posted ones the submit thread
-/// did not; calls NVAPI refused.
+impl PhaseState {
+    const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            tick: AtomicU64::new(0),
+            flipped: AtomicU64::new(0),
+            sim_ended: AtomicU64::new(0),
+            built: AtomicU64::new(0),
+            presenting: AtomicU64::new(0),
+            submitting: Mutex::new(Submitting::new()),
+            of_a_tick: AtomicU64::new(0),
+            of_their_own: AtomicU64::new(0),
+            not_begun: AtomicU64::new(0),
+            not_run: AtomicU64::new(0),
+        }
+    }
+
+    fn next_number(&self) -> u64 {
+        self.last.fetch_add(1, Relaxed) + 1
+    }
+
+    fn begin_tick(&self, frame: u64, mut emit: impl FnMut(u64, Kind)) {
+        self.tick.store(frame, Relaxed);
+        emit(frame, Kind::SimulationStart);
+    }
+
+    /// Marks `SimulationEnd` at most once per active simulation tick.
+    fn end_simulation(&self, mut emit: impl FnMut(u64, Kind)) {
+        let frame = self.tick.load(Relaxed);
+        if frame != 0 && self.sim_ended.swap(frame, Relaxed) != frame {
+            emit(frame, Kind::SimulationEnd);
+        }
+    }
+
+    fn end_tick(&self, emit: impl FnMut(u64, Kind)) {
+        self.end_simulation(emit);
+        self.tick.store(0, Relaxed);
+    }
+
+    fn note_frame_built(&self, emit: impl FnMut(u64, Kind)) {
+        let frame = self.tick.load(Relaxed);
+        if frame != 0 && self.flipped.swap(frame, Relaxed) != frame {
+            self.end_simulation(emit);
+            if self.built.swap(frame, Relaxed) != 0 {
+                self.not_begun.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn note_frame_posted(&self, token: u64, active: bool) {
+        let built = self.built.swap(0, Relaxed);
+        if token != 0 {
+            self.not_begun.fetch_add(u64::from(built != 0), Relaxed);
+            return;
+        }
+        if !active {
+            return;
+        }
+        let frame = if built != 0 { (built, true) } else { (self.next_number(), false) };
+        let mut submitting = self.submitting.lock().unwrap_or_else(PoisonError::into_inner);
+        submitting.posted.push_back(frame);
+        while submitting.posted.len() > POSTED {
+            submitting.posted.pop_front();
+            self.not_run.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn begin_submit(&self, mut emit: impl FnMut(u64, Kind)) {
+        let (aborted, frame) = {
+            let mut submitting = self.submitting.lock().unwrap_or_else(PoisonError::into_inner);
+            let frame = submitting.posted.pop_front().unwrap_or_else(|| (self.next_number(), false));
+            let aborted = submitting.current.replace(frame).map(|(prev, _)| prev);
+            (aborted, frame.0)
+        };
+        if let Some(prev) = aborted {
+            self.not_run.fetch_add(1, Relaxed);
+            emit(prev, Kind::SubmitEnd);
+        }
+        emit(frame, Kind::SubmitStart);
+    }
+
+    fn begin_present(&self, mut emit: impl FnMut(u64, Kind)) -> u64 {
+        let current = self.submitting.lock().unwrap_or_else(PoisonError::into_inner).current.take();
+        let had_submit_start = current.is_some();
+        let (frame, ticked) = current.unwrap_or_else(|| (self.next_number(), false));
+        if ticked { &self.of_a_tick } else { &self.of_their_own }.fetch_add(1, Relaxed);
+        if !had_submit_start {
+            emit(frame, Kind::SubmitStart);
+        }
+        emit(frame, Kind::SubmitEnd);
+        emit(frame, Kind::PresentStart);
+        self.presenting.store(frame, Relaxed);
+        frame
+    }
+
+    fn end_present(&self, frame: u64, mut emit: impl FnMut(u64, Kind)) {
+        if frame != 0 {
+            emit(frame, Kind::PresentEnd);
+        }
+    }
+}
+
+static PHASES: PhaseState = PhaseState::new();
+
+/// Since the last line: sleeps, their microseconds and the longest; calls
+/// NVAPI refused.
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 static SLEPT_US: AtomicU64 = AtomicU64::new(0);
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
-static OF_A_TICK: AtomicU64 = AtomicU64::new(0);
-static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
-static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
-static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
@@ -386,7 +497,7 @@ fn sleep_enabled() -> bool {
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    let frame = number();
+    let frame = PHASES.next_number();
     if sleep_enabled() {
         let _zone = vx_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
@@ -401,8 +512,7 @@ pub fn tick_begin() {
         }
         slept(before.elapsed().as_micros() as u64);
     }
-    TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
+    PHASES.begin_tick(frame, |f, kind| mark(api, f, kind));
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -412,24 +522,36 @@ fn slept(us: u64) {
     LONGEST_US.fetch_max(us, Relaxed);
 }
 
-/// The game tick [`tick_begin`] opened has returned.
-pub fn tick_end() {
-    let frame = TICK.swap(0, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::SimulationEnd);
-    }
+/// Marks `SIMULATION_END` for the active simulation tick once (idempotent
+/// across [`frame_built`] at `frameheap_flip` entry and [`tick_end`] when
+/// the game tick returns).
+pub fn simulation_end() {
+    PHASES.end_simulation(|frame, kind| {
+        if let Some(api) = api() {
+            mark(api, frame, kind);
+        }
+    });
 }
 
-/// The update thread flips the frame heaps: the tick it is in has a frame
-/// for the render thread. Outside a tick (the title's start and end) and at
-/// a tick's second flip, nothing.
+/// The game tick [`tick_begin`] opened has returned.
+pub fn tick_end() {
+    PHASES.end_tick(|frame, kind| {
+        if let Some(api) = api() {
+            mark(api, frame, kind);
+        }
+    });
+}
+
+/// The update thread flips the frame heaps: closes `SIMULATION_END` right at
+/// `frameheap_flip` entry before the render thread begins the built frame,
+/// and hands the tick's frame number over. Outside a tick (the title's start
+/// and end) and at a tick's second flip, nothing.
 pub fn frame_built() {
-    let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
-    }
+    PHASES.note_frame_built(|frame, kind| {
+        if let Some(api) = api() {
+            mark(api, frame, kind);
+        }
+    });
 }
 
 /// The render thread posts a frame's token item, with the token the frame's
@@ -437,54 +559,26 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
-    let built = BUILT.swap(0, Relaxed);
-    if token != 0 {
-        NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
-        return;
-    }
-    if !ACTIVE.load(Relaxed) {
-        return;
-    }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
-    let mut submitting = submitting();
-    submitting.posted.push_back(frame);
-    while submitting.posted.len() > POSTED {
-        submitting.posted.pop_front();
-        NOT_RUN.fetch_add(1, Relaxed);
-    }
+    PHASES.note_frame_posted(token, ACTIVE.load(Relaxed));
 }
 
-/// The title's submit thread begins a frame at the origin event: the oldest
-/// posted one, or with none posted one of its own.
+/// The title's submit thread begins submitting a frame once the origin
+/// event's wait and housekeeping have finished: the oldest posted one, or
+/// with none posted one of its own.
 pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
-    let frame = {
-        let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
-        submitting.current = Some(frame);
-        frame.0
-    };
-    mark(api, frame, Kind::SubmitStart);
+    PHASES.begin_submit(|frame, kind| mark(api, frame, kind));
 }
 
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
-    if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
-    PRESENTING.store(frame, Relaxed);
-    frame
+    PHASES.begin_present(|frame, kind| mark(api, frame, kind))
 }
 
-/// The number of the frame being presented (0: none, Reflex inactive), for
-/// Streamline's tags of it (`crate::slfg`).
-static PRESENTING: AtomicU64 = AtomicU64::new(0);
-
 pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+    if ACTIVE.load(Relaxed) { PHASES.presenting.load(Relaxed) } else { 0 }
 }
 
 /// The present [`present_begin`] opened has been made.
@@ -492,7 +586,7 @@ pub(crate) fn present_end(frame: u64) {
     if frame != 0
         && let Some(api) = api()
     {
-        mark(api, frame, Kind::PresentEnd);
+        PHASES.end_present(frame, |f, kind| mark(api, f, kind));
     }
 }
 
@@ -522,10 +616,10 @@ pub(crate) fn line() {
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
         longest as f64 / 1e3,
-        OF_A_TICK.swap(0, Relaxed),
-        OF_THEIR_OWN.swap(0, Relaxed),
-        NOT_BEGUN.swap(0, Relaxed),
-        NOT_RUN.swap(0, Relaxed),
+        PHASES.of_a_tick.swap(0, Relaxed),
+        PHASES.of_their_own.swap(0, Relaxed),
+        PHASES.not_begun.swap(0, Relaxed),
+        PHASES.not_run.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
 }
@@ -566,7 +660,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{Kind, PhaseState, Relaxed, parse_sleep_enabled};
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {
@@ -578,5 +672,94 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+
+    #[test]
+    fn simulation_end_closes_at_frameheap_flip_and_is_idempotent_at_tick_end() {
+        let phases = PhaseState::new();
+        let mut events = Vec::new();
+
+        let f1 = phases.next_number();
+        phases.begin_tick(f1, |f, k| events.push((f, k)));
+        // `frameheap_flip` entry triggers `frame_built`, emitting SimulationEnd immediately.
+        phases.note_frame_built(|f, k| events.push((f, k)));
+        // Duplicate flip, explicit simulation_end(), and tick_end() must NOT emit another SimulationEnd.
+        phases.note_frame_built(|f, k| events.push((f, k)));
+        phases.end_simulation(|f, k| events.push((f, k)));
+        phases.end_tick(|f, k| events.push((f, k)));
+
+        assert_eq!(
+            events,
+            vec![(1, Kind::SimulationStart), (1, Kind::SimulationEnd)]
+        );
+
+        // Render thread posts origin token -> submit thread begins -> presents.
+        phases.note_frame_posted(0, true);
+        phases.begin_submit(|f, k| events.push((f, k)));
+        let presenting = phases.begin_present(|f, k| events.push((f, k)));
+        assert_eq!(presenting, 1);
+        phases.end_present(presenting, |f, k| events.push((f, k)));
+
+        assert_eq!(
+            events,
+            vec![
+                (1, Kind::SimulationStart),
+                (1, Kind::SimulationEnd),
+                (1, Kind::SubmitStart),
+                (1, Kind::SubmitEnd),
+                (1, Kind::PresentStart),
+                (1, Kind::PresentEnd),
+            ]
+        );
+        assert_eq!(phases.of_a_tick.load(Relaxed), 1);
+        assert_eq!(phases.of_their_own.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn tick_without_flip_still_closes_simulation_and_aborted_or_midframe_submits_balance() {
+        let phases = PhaseState::new();
+        let mut events = Vec::new();
+
+        // Tick 1 builds no frame (no frameheap_flip): tick_end still emits SimulationEnd.
+        let f1 = phases.next_number();
+        phases.begin_tick(f1, |f, k| events.push((f, k)));
+        phases.end_tick(|f, k| events.push((f, k)));
+        assert_eq!(
+            events,
+            vec![(1, Kind::SimulationStart), (1, Kind::SimulationEnd)]
+        );
+
+        // Aborted submit followed by another submit closes the prior SubmitEnd first.
+        events.clear();
+        phases.begin_submit(|f, k| events.push((f, k)));
+        phases.begin_submit(|f, k| events.push((f, k)));
+        let p = phases.begin_present(|f, k| events.push((f, k)));
+        phases.end_present(p, |f, k| events.push((f, k)));
+        assert_eq!(
+            events,
+            vec![
+                (2, Kind::SubmitStart),
+                (2, Kind::SubmitEnd),
+                (3, Kind::SubmitStart),
+                (3, Kind::SubmitEnd),
+                (3, Kind::PresentStart),
+                (3, Kind::PresentEnd),
+            ]
+        );
+        assert_eq!(phases.not_run.load(Relaxed), 1);
+
+        // Present arriving without a prior begin_submit (e.g. mode turned on mid-frame) balances SubmitStart/SubmitEnd.
+        events.clear();
+        let p2 = phases.begin_present(|f, k| events.push((f, k)));
+        phases.end_present(p2, |f, k| events.push((f, k)));
+        assert_eq!(
+            events,
+            vec![
+                (4, Kind::SubmitStart),
+                (4, Kind::SubmitEnd),
+                (4, Kind::PresentStart),
+                (4, Kind::PresentEnd),
+            ]
+        );
     }
 }

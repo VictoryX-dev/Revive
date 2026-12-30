@@ -2044,6 +2044,270 @@ fn unbuilt_on() -> bool {
     })
 }
 
+#[cfg(test)]
+fn parse_global_table_shadow(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"),
+    }
+}
+
+/// Whether persistent global descriptor tables share a cross-thread, cross-list
+/// frame-half shadow snapshot (`VICTORYX_GLOBAL_TABLE_SHADOW`, default ON).
+fn global_table_shadow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on_unless_off("VICTORYX_GLOBAL_TABLE_SHADOW");
+        tracing::info!(
+            on,
+            "view tables: cross-list persistent global table shadow cache (VICTORYX_GLOBAL_TABLE_SHADOW)"
+        );
+        on
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PersistentSnapshotKey {
+    heap_key: usize,
+    host_ptr: usize,
+    in_heap: u32,
+    table_at: u64,
+    layout_addr: u64,
+    writes: u64,
+    stage_moved_seq: u64,
+    stage_buffer_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FedHeapUse {
+    address: u64,
+    len: u32,
+    cbv: bool,
+    #[cfg(feature = "diagnostics")]
+    kind_not_cbv: bool,
+}
+
+/// Immutable cross-list snapshot of a persistent global descriptor table whose
+/// entries all have list-independent ownership (`Own::None` staged/null slots
+/// or fed-heap `Own::Place`).
+struct PersistentSnapshot {
+    key: PersistentSnapshotKey,
+    count: u32,
+    entries_template: Box<[u32]>,
+    owed_template: u32,
+    owing_template: Box<[u64]>,
+    at: Box<[u16]>,
+    words: Box<[u32]>,
+    bytes: Box<[TableSlot]>,
+    shifted: Box<[(u32, u8)]>,
+    staged_slots: Box<[u32]>,
+    staged_table_slots: Box<[TableSlot]>,
+    fed_uses: Box<[FedHeapUse]>,
+    last_touched_frame: AtomicU64,
+}
+
+#[repr(align(64))]
+struct PersistentShadowSlot(parking_lot::RwLock<Option<std::sync::Arc<PersistentSnapshot>>>);
+
+struct PersistentShadow {
+    slots: [PersistentShadowSlot; crate::tablefill::MAX_PERSISTENT],
+}
+
+impl PersistentShadow {
+    const fn new() -> Self {
+        Self {
+            slots: [const { PersistentShadowSlot(parking_lot::RwLock::new(None)) };
+                crate::tablefill::MAX_PERSISTENT],
+        }
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        idx: u32,
+        expected: &PersistentSnapshotKey,
+        enabled: bool,
+    ) -> Option<std::sync::Arc<PersistentSnapshot>> {
+        if !enabled {
+            return None;
+        }
+        let guard = self.slots.get(idx as usize)?.0.read();
+        let snap = guard.as_ref()?;
+        (snap.key == *expected).then(|| std::sync::Arc::clone(snap))
+    }
+
+    #[inline]
+    fn publish(&self, idx: u32, snap: std::sync::Arc<PersistentSnapshot>, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        let Some(slot) = self.slots.get(idx as usize) else {
+            return;
+        };
+        let old = slot.0.write().replace(snap);
+        drop(old);
+    }
+
+    fn forget_host(&self, host_ptr: usize) {
+        for slot in &self.slots {
+            let matches = slot
+                .0
+                .read()
+                .as_ref()
+                .is_some_and(|snap| snap.key.host_ptr == host_ptr);
+            if matches {
+                let evicted = {
+                    let mut w = slot.0.write();
+                    if w.as_ref().is_some_and(|snap| snap.key.host_ptr == host_ptr) {
+                        w.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(evicted);
+            }
+        }
+    }
+}
+
+static PERSISTENT_SHADOW: PersistentShadow = PersistentShadow::new();
+
+#[allow(clippy::too_many_arguments)]
+fn try_make_persistent_snapshot(
+    key: PersistentSnapshotKey,
+    title_null: u32,
+    count: u32,
+    entries: &[u32],
+    at: &[u16],
+    words: &[u32],
+    bytes: &[TableSlot],
+    shifted: &[(u32, u8)],
+    fed_uses: Vec<FedHeapUse>,
+    numbered_fn: impl Fn(u32) -> Option<usize>,
+    cur_frame: u64,
+) -> Option<PersistentSnapshot> {
+    if key.layout_addr == 0 {
+        return None;
+    }
+    let mut entries_template = Vec::with_capacity(entries.len());
+    let mut staged_slots = Vec::new();
+    let mut staged_table_slots = Vec::new();
+    let mut expected_fed_uses = 0usize;
+
+    for (idx, &e) in entries.iter().enumerate() {
+        if e & UNBUILT != 0 {
+            return None;
+        }
+        let k = (e & crate::tablefill::INDEX) as usize;
+        if usize::from(*at.get(k)?) != idx + 1 {
+            return None;
+        }
+        let &word = words.get(k)?;
+        match Own::of(e) {
+            Own::View | Own::Refused => return None,
+            Own::Place => {
+                if word & (vx_shader::emit::BYTES_IN_HEAP | vx_shader::emit::CONSTANTS_IN_HEAP) == 0 {
+                    return None;
+                }
+                expected_fed_uses += 1;
+                let clean = (e & !(OWED | 3 << LASTS_SHIFT | UNBUILT))
+                    | (Lasts::List as u32) << LASTS_SHIFT;
+                entries_template.push(clean);
+            }
+            Own::None => {
+                if word == title_null && numbered_fn(word).is_none() {
+                    let clean = (e & !(OWED | 3 << LASTS_SHIFT | UNBUILT))
+                        | (Lasts::List as u32) << LASTS_SHIFT;
+                    entries_template.push(clean);
+                } else {
+                    let n = numbered_fn(word)?;
+                    let n32 = u32::try_from(n).ok()?;
+                    if !staged_slots.contains(&n32) {
+                        staged_slots.push(n32);
+                    }
+                    staged_table_slots.push(k as TableSlot);
+                    let owed_entry = (e & !(3 << LASTS_SHIFT | UNBUILT))
+                        | OWED
+                        | (Lasts::Counts as u32) << LASTS_SHIFT;
+                    entries_template.push(owed_entry);
+                }
+            }
+        }
+    }
+
+    if fed_uses.len() != expected_fed_uses {
+        return None;
+    }
+
+    let mut owing_template = vec![0u64; words.len().div_ceil(64)];
+    let mut owed_template = 0u32;
+    for &e in &entries_template {
+        if e & OWED != 0 {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            owing_template[k / 64] |= 1 << (k % 64);
+            owed_template += 1;
+        }
+    }
+
+    Some(PersistentSnapshot {
+        key,
+        count,
+        entries_template: entries_template.into_boxed_slice(),
+        owed_template,
+        owing_template: owing_template.into_boxed_slice(),
+        at: at.into(),
+        words: words.into(),
+        bytes: bytes.into(),
+        shifted: shifted.into(),
+        staged_slots: staged_slots.into_boxed_slice(),
+        staged_table_slots: staged_table_slots.into_boxed_slice(),
+        fed_uses: fed_uses.into_boxed_slice(),
+        last_touched_frame: AtomicU64::new(cur_frame),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_persistent_snapshot_to_built(
+    built: &mut Built,
+    snap: &PersistentSnapshot,
+    part: u64,
+    list_id: u64,
+    live_serial: u64,
+    heap_key: usize,
+    writes: u64,
+    now: Counts,
+    place: (usize, u64),
+) {
+    built.made = true;
+    built.part = part;
+    built.list = list_id;
+    built.live = live_serial;
+    built.heap = heap_key;
+    built.writes = writes;
+    built.counts = now;
+    built.count = snap.count;
+    built.entries.clear();
+    built.entries.extend_from_slice(&snap.entries_template);
+    built.owed = snap.owed_template;
+    built.owing.clear();
+    built.owing.extend_from_slice(&snap.owing_template);
+    built.at.clear();
+    built.at.extend_from_slice(&snap.at);
+    built.words.clear();
+    built.words.extend_from_slice(&snap.words);
+    built.bytes.clear();
+    built.bytes.extend_from_slice(&snap.bytes);
+    built.shifted.clear();
+    built.shifted.extend_from_slice(&snap.shifted);
+    (built.chunk, built.offset) = place;
+    built.prior = false;
+    built.layout = 0;
+    built.records.clear();
+    built.before.clear();
+    built.before_bytes.clear();
+    built.found.clear();
+}
+
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
 /// emptied (a mirrored copy, a texture); until a write
@@ -3154,6 +3418,7 @@ fn forget_heap_at(host_ptr: usize) {
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
+    PERSISTENT_SHADOW.forget_host(host_ptr);
 }
 
 const WATCH_BUCKET_SHIFT: u32 = 20;
@@ -9321,144 +9586,282 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        let mut adopted_shadow = false;
         if !stands {
-            // Built from the list of the fill before at this root slot
-            // ([`Built`]), where that list would stand now but for the new
-            // fill: it stood when this fill was bound, in the same part of
-            // the title's list, host list, live serial and view heap, with
-            // no staged slot moved since its words were taken, and the
-            // layout is the same one and, read now, names the same entries.
-            let layout = match described {
-                Described::Transient(layout) => layout,
-                _ => 0,
+            let shadow_enabled = global_table_shadow_on();
+            let shadow_candidate = match described {
+                Described::Persistent(p_idx)
+                    if staged_here
+                        && (p_idx as usize) < tablefill::MAX_PERSISTENT
+                        && shadow_enabled
+                        && crate::descriptor::stage::moved() == now.moved =>
+                {
+                    tablefill::persistent_layout(p_idx).map(|layout_addr| {
+                        (
+                            p_idx,
+                            PersistentSnapshotKey {
+                                heap_key,
+                                host_ptr: std::ptr::from_ref(host) as usize,
+                                in_heap,
+                                table_at: table,
+                                layout_addr,
+                                writes,
+                                stage_moved_seq: crate::descriptor::stage::moved_gen(),
+                                stage_buffer_seq: crate::descriptor::stage::buffer_seq(),
+                            },
+                        )
+                    })
+                }
+                _ => None,
             };
-            let from_before = std::mem::take(&mut built.prior)
-                && layout != 0
-                && built.layout == layout
-                && built.part == self.part
-                && built.list == list.id()
-                && built.live == self.live.serial()
-                && built.heap == heap_key
-                && built.counts.moved == now.moved;
-            built.made = false;
-            std::mem::swap(&mut built.entries, &mut built.before);
-            std::mem::swap(&mut built.bytes, &mut built.before_bytes);
-            built.entries.clear();
-            built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
-            if !from_before {
-                built.words.clear();
-                built.words.resize(count.max(1) as usize, host.title_null());
-                built.at.clear();
-                built.at.resize(built.words.len(), 0);
-                built.records.clear();
-                built.records.resize(built.entries.len(), None);
-            }
-            // What lasted until a count that moved is owed again by a
-            // carried entry, as by a standing list's below.
-            let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
-            let opened = built.counts.objects != now.objects;
-            // Whether a word is another than the list before had there (the
-            // draws recorded before read that list where it lies).
-            let mut changed = !from_before;
-            let (mut carried, mut next_bytes) = (0u64, 0);
-            built.found.clear();
-            if from_before {
-                built.found.resize(built.words.len().div_ceil(64), 0);
-            }
-            for i in 0..built.entries.len() {
-                let e = built.entries[i];
-                let k = e & tablefill::INDEX;
-                let slot = k as TableSlot;
-                // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
-                // The entry of the list before, if its word was found from
-                // this very record; and whether its word names bytes by
-                // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record && built.before[i] & UNBUILT == 0)
-                    .then(|| built.before[i]);
-                let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
-                next_bytes += usize::from(was_bytes);
-                // Carried: a staged view's slot or the null slot, bytes'
-                // place, the place of constants the card reads in place.
-                let carries = |old: u32| match Own::of(old) {
-                    Own::None => true,
-                    Own::Place => was_bytes || built.words[k as usize] & vx_shader::emit::CONSTANTS_IN_HEAP != 0,
-                    Own::View | Own::Refused => false,
-                };
-                let kept = match before {
-                    Some(old) if carries(old) => {
-                        #[cfg(feature = "diagnostics")]
-                        self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
-                            Lasts::Counts if emptied => old | OWED,
-                            Lasts::Opening if opened => old | OWED,
-                            _ => old,
-                        };
-                        if was_bytes {
-                            built.bytes.push(slot);
+            if let Some((p_idx, ref key)) = shadow_candidate
+                && let Some(snap) = PERSISTENT_SHADOW.lookup(p_idx, key, shadow_enabled)
+            {
+                built.made = false;
+                built.prior = false;
+                let place = self.put(list, heap_key, host, &snap.words)?;
+                apply_persistent_snapshot_to_built(
+                    built,
+                    &snap,
+                    self.part,
+                    list.id(),
+                    self.live.serial(),
+                    heap_key,
+                    writes,
+                    now,
+                    place,
+                );
+                for u in &snap.fed_uses {
+                    if let Some(copy) = crate::heapfeed::copy_holding(u.address, u64::from(u.len)) {
+                        let who = if u.cbv { Who::TableCbv } else { Who::TableSrv };
+                        copy.refresh(list, u.address, u64::from(u.len), Ask::sized(who, u64::from(u.len)));
+                        if u.cbv {
+                            crate::host::count_constants_in_place();
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                list.heap_constants(u.address, u.len, self.pipeline);
+                                crate::descriptor::host::drawstat::add(
+                                    crate::descriptor::host::drawstat::CONSTANTS_OTHER_KIND,
+                                    u64::from(u.kind_not_cbv),
+                                );
+                            }
                         }
-                        carried += 1;
+                    }
+                }
+                for &n in &snap.staged_slots {
+                    self.seen.named.set(n as usize);
+                }
+                let cur_frame = crate::frame::current();
+                if snap.last_touched_frame.load(Ordering::Relaxed) != cur_frame
+                    && snap.last_touched_frame.swap(cur_frame, Ordering::Relaxed) != cur_frame
+                {
+                    for &slot_k in &snap.staged_table_slots {
+                        if let Some(r) = crate::descriptor::staged_record(handle(u32::from(slot_k))) {
+                            crate::descriptor::stage::touch_record(&r);
+                        }
+                    }
+                }
+                tablefill::add(N::ShadowPersistent, 1);
+                adopted_shadow = true;
+            }
+            if !adopted_shadow {
+                // Built from the list of the fill before at this root slot
+                // ([`Built`]), where that list would stand now but for the new
+                // fill: it stood when this fill was bound, in the same part of
+                // the title's list, host list, live serial and view heap, with
+                // no staged slot moved since its words were taken, and the
+                // layout is the same one and, read now, names the same entries.
+                let layout = match described {
+                    Described::Transient(layout) => layout,
+                    _ => 0,
+                };
+                let from_before = std::mem::take(&mut built.prior)
+                    && layout != 0
+                    && built.layout == layout
+                    && built.part == self.part
+                    && built.list == list.id()
+                    && built.live == self.live.serial()
+                    && built.heap == heap_key
+                    && built.counts.moved == now.moved;
+                built.made = false;
+                std::mem::swap(&mut built.entries, &mut built.before);
+                std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+                built.entries.clear();
+                built.bytes.clear();
+                let count = tablefill::entries(described, &mut built.entries)?;
+                const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+                let from_before = from_before
+                    && count == built.count
+                    && built.entries.len() == built.before.len()
+                    && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                if !from_before {
+                    built.words.clear();
+                    built.words.resize(count.max(1) as usize, host.title_null());
+                    built.at.clear();
+                    built.at.resize(built.words.len(), 0);
+                    built.records.clear();
+                    built.records.resize(built.entries.len(), None);
+                }
+                // What lasted until a count that moved is owed again by a
+                // carried entry, as by a standing list's below.
+                let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
+                let opened = built.counts.objects != now.objects;
+                // Whether a word is another than the list before had there (the
+                // draws recorded before read that list where it lies).
+                let mut changed = !from_before;
+                let (mut carried, mut next_bytes) = (0u64, 0);
+                built.found.clear();
+                if from_before {
+                    built.found.resize(built.words.len().div_ceil(64), 0);
+                }
+                let mut fed_uses = Vec::new();
+                #[cfg(feature = "diagnostics")]
+                let mut diag_tainted = false;
+                #[cfg(not(feature = "diagnostics"))]
+                let diag_tainted = false;
+                for i in 0..built.entries.len() {
+                    let e = built.entries[i];
+                    let k = e & tablefill::INDEX;
+                    let slot = k as TableSlot;
+                    // SAFETY: an entry of the table in the view heap, 32 bytes.
+                    let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                    // The entry of the list before, if its word was found from
+                    // this very record; and whether its word names bytes by
+                    // their place (the slots of those are in the entries' order).
+                    let before = (from_before && record.is_some() && built.records[i] == record && built.before[i] & UNBUILT == 0)
+                        .then(|| built.before[i]);
+                    let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
+                    next_bytes += usize::from(was_bytes);
+                    // Carried: a staged view's slot or the null slot, bytes'
+                    // place, the place of constants the card reads in place.
+                    let carries = |old: u32| match Own::of(old) {
+                        Own::None => true,
+                        Own::Place => was_bytes || built.words[k as usize] & vx_shader::emit::CONSTANTS_IN_HEAP != 0,
+                        Own::View | Own::Refused => false,
+                    };
+                    let kept = match before {
+                        Some(old) if carries(old) => {
+                            #[cfg(feature = "diagnostics")]
+                            self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                            built.entries[i] = match Lasts::of(old) {
+                                Lasts::Counts if emptied => old | OWED,
+                                Lasts::Opening if opened => old | OWED,
+                                _ => old,
+                            };
+                            if was_bytes {
+                                built.bytes.push(slot);
+                            }
+                            carried += 1;
+                            continue;
+                        }
+                        // A single slot of the list's own with a view of the
+                        // record: taken again for the same record, as at a walk
+                        // again. (A constant view's bytes are taken anew.)
+                        Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
+                        _ => None,
+                    };
+                    if from_before {
+                        built.found[k as usize / 64] |= 1 << (k % 64);
+                    }
+                    let found_bytes_info = title(k).and_then(|_| bytes_word_info(list, host, handle(k)));
+                    // Not read by this stage: found at its first read ([`UNBUILT`]); its word stays as it
+                    // was, read by no draw before that read puts the list again.
+                    // Persistent global tables eligible for `PERSISTENT_SHADOW` resolve all entries once
+                    // per frame-half so every adopting list gets a complete table without secondary `rebuilt` copies.
+                    if shadow_candidate.is_none() && found_bytes_info.is_none() && kept.is_none() && !reads.has(k) && unbuilt_on() {
+                        built.at[k as usize] = i as u16 + 1;
+                        built.records[i] = record;
+                        built.entries[i] = e & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT) | OWED | UNBUILT;
                         continue;
                     }
-                    // A single slot of the list's own with a view of the
-                    // record: taken again for the same record, as at a walk
-                    // again. (A constant view's bytes are taken anew.)
-                    Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
-                    _ => None,
-                };
-                if from_before {
-                    built.found[k as usize / 64] |= 1 << (k % 64);
-                }
-                let found_bytes = title(k).and_then(|_| bytes_word(list, host, handle(k)));
-                // Not read by this stage: found at its first read ([`UNBUILT`]); its word stays as it
-                // was, read by no draw before that read puts the list again.
-                if found_bytes.is_none() && kept.is_none() && !reads.has(k) && unbuilt_on() {
+                    let entry = match found_bytes_info {
+                        Some((word, at, len)) => {
+                            built.bytes.push(slot);
+                            if shadow_candidate.is_some() {
+                                fed_uses.push(FedHeapUse {
+                                    address: at,
+                                    len,
+                                    cbv: false,
+                                    #[cfg(feature = "diagnostics")]
+                                    kind_not_cbv: false,
+                                });
+                            }
+                            Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                        }
+                        None => {
+                            let kind = entry_kind(e);
+                            let resolved = self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), kind, reads.has(k), kept)?;
+                            #[cfg(feature = "diagnostics")]
+                            if crate::nullviews::last() != 0 {
+                                diag_tainted = true;
+                            }
+                            if shadow_candidate.is_some()
+                                && resolved.own == Own::Place
+                                && resolved.word & vx_shader::emit::CONSTANTS_IN_HEAP != 0
+                                && let Some(View::Constant(address, size)) = crate::descriptor::view(handle(k))
+                                && address != 0
+                                && size != 0
+                            {
+                                fed_uses.push(FedHeapUse {
+                                    address,
+                                    len: size,
+                                    cbv: true,
+                                    #[cfg(feature = "diagnostics")]
+                                    kind_not_cbv: kind != ResourceType::Cbv,
+                                });
+                            }
+                            resolved
+                        }
+                    };
+                    changed |= entry.word != built.words[k as usize];
+                    built.words[k as usize] = entry.word;
                     built.at[k as usize] = i as u16 + 1;
                     built.records[i] = record;
-                    built.entries[i] = e & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT) | OWED | UNBUILT;
-                    continue;
+                    built.entries[i] = walked(e, &entry);
                 }
-                let entry = match found_bytes {
-                    Some(word) => {
-                        built.bytes.push(slot);
-                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
-                    }
-                    None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
-                    }
-                };
-                changed |= entry.word != built.words[k as usize];
-                built.words[k as usize] = entry.word;
-                built.at[k as usize] = i as u16 + 1;
-                built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                built.owe();
+                built.refresh_shifts(host);
+                if changed {
+                    (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                }
+                (built.part, built.list, built.live, built.heap, built.writes) =
+                    (self.part, list.id(), self.live.serial(), heap_key, writes);
+                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+                if let Some((p_idx, pre_key)) = shadow_candidate
+                    && !diag_tainted
+                    && tablefill::writes(p_idx) == pre_key.writes
+                    && crate::descriptor::stage::moved() == now.moved
+                    && crate::descriptor::stage::moved_gen() == pre_key.stage_moved_seq
+                    && crate::descriptor::stage::buffer_seq() == pre_key.stage_buffer_seq
+                    && let Some(snap) = try_make_persistent_snapshot(
+                        pre_key,
+                        host.title_null(),
+                        count,
+                        &built.entries,
+                        &built.at,
+                        &built.words,
+                        &built.bytes,
+                        &built.shifted,
+                        fed_uses,
+                        crate::descriptor::stage::numbered,
+                        crate::frame::current(),
+                    )
+                {
+                    PERSISTENT_SHADOW.publish(p_idx, std::sync::Arc::new(snap), shadow_enabled);
+                }
+                tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
+                tablefill::add(N::Entries, built.entries.len() as u64);
+                tablefill::add(N::Bytes, built.bytes.len() as u64);
+                if !from_before {
+                    return Some(());
+                }
+                tablefill::add(N::Carries, 1);
+                tablefill::add(N::Carried, carried);
+                tablefill::add(N::CarriesInPlace, u64::from(!changed));
+                // (The work owed by the carried entries this stage reads: below,
+                // as a standing list's; not that of the entries found anew,
+                // whose work this build did.)
             }
-            built.owe();
-            built.refresh_shifts(host);
-            if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
-            }
-            (built.part, built.list, built.live, built.heap, built.writes) =
-                (self.part, list.id(), self.live.serial(), heap_key, writes);
-            (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
-            tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
-            tablefill::add(N::Entries, built.entries.len() as u64);
-            tablefill::add(N::Bytes, built.bytes.len() as u64);
-            if !from_before {
-                return Some(());
-            }
-            tablefill::add(N::Carries, 1);
-            tablefill::add(N::Carried, carried);
-            tablefill::add(N::CarriesInPlace, u64::from(!changed));
-            // (The work owed by the carried entries this stage reads: below,
-            // as a standing list's; not that of the entries found anew,
-            // whose work this build did.)
         }
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
@@ -9676,11 +10079,11 @@ impl State {
             return Some(Lasts::List);
         }
         if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == word
             && let Some(n) = stage::numbered(word)
         {
-            if self.seen.named.test(n)
+            if let Some(q) = stage::quick(&r)
+                && q.index == word
+                && self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
             {
                 #[cfg(feature = "diagnostics")]
@@ -9691,6 +10094,13 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == word
             {
+                let texture = crate::descriptor::host::is_texture_view(taken.view());
+                if self.seen.named.test(n)
+                    && let Some(lasts) = self.seen.ready(list, n, kind, texture)
+                {
+                    count_view(Sight::Repeat);
+                    return Some(lasts);
+                }
                 return match readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true) {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
@@ -11426,13 +11836,22 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+fn bytes_word_info(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    handle: u64,
+) -> Option<(u32, u64, u32)> {
     let r = crate::descriptor::staged_record(handle)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
-    Some(vx_shader::emit::BYTES_IN_HEAP | units)
+    Some((vx_shader::emit::BYTES_IN_HEAP | units, at, len))
+}
+
+#[cfg(feature = "diagnostics")]
+fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+    bytes_word_info(list, host, handle).map(|(w, _, _)| w)
 }
 
 /// A list's entry (its index and class) with what a walk found: what its
@@ -13722,5 +14141,408 @@ mod promoted_stage_cache_tests {
         assert!(!is_water_resolve_indirect(2, 1, true, Some("9a33a94e28209a2f")));
         assert!(!is_water_resolve_indirect(2, 1, false, Some("0000000000000000")));
         assert!(!is_water_resolve_indirect(2, 1, false, None));
+    }
+
+    fn sample_persistent_key() -> PersistentSnapshotKey {
+        PersistentSnapshotKey {
+            heap_key: 0x1000,
+            host_ptr: 0x2000,
+            in_heap: 16,
+            table_at: 0x40_0000,
+            layout_addr: 0x80_0000,
+            writes: 3,
+            stage_moved_seq: 11,
+            stage_buffer_seq: 22,
+        }
+    }
+
+    fn mock_staged_numbered(word: u32) -> Option<usize> {
+        word.checked_sub(1000).filter(|&n| n < 512).map(|n| n as usize)
+    }
+
+    #[test]
+    fn persistent_shadow_hit_and_invalidation_on_writes_buffer_seq_moved_and_heap_forget() {
+        let shadow = PersistentShadow::new();
+        let key = sample_persistent_key();
+        let title_null = 999u32;
+        let e0 = walked(
+            0 | crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+            &Entry { word: 1005, owed: false, lasts: Lasts::Counts, own: Own::None },
+        );
+        let e1 = walked(
+            1 | crate::tablefill::CBV << crate::tablefill::CLASS_SHIFT,
+            &Entry {
+                word: vx_shader::emit::CONSTANTS_IN_HEAP | 42,
+                owed: false,
+                lasts: Lasts::List,
+                own: Own::Place,
+            },
+        );
+        let e2 = walked(
+            2 | crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+            &Entry { word: title_null, owed: false, lasts: Lasts::List, own: Own::None },
+        );
+        let entries = [e0, e1, e2];
+        let at = [1u16, 2, 3, 0];
+        let words = [1005u32, vx_shader::emit::CONSTANTS_IN_HEAP | 42, title_null, title_null];
+        let fed_uses = vec![FedHeapUse {
+            address: 0x9000,
+            len: 256,
+            cbv: true,
+            #[cfg(feature = "diagnostics")]
+            kind_not_cbv: false,
+        }];
+        let snap = std::sync::Arc::new(
+            try_make_persistent_snapshot(
+                key,
+                title_null,
+                4,
+                &entries,
+                &at,
+                &words,
+                &[],
+                &[(0, 1)],
+                fed_uses,
+                mock_staged_numbered,
+                7,
+            )
+            .expect("valid persistent snapshot"),
+        );
+
+        assert!(shadow.lookup(5, &key, true).is_none(), "cold miss before publish");
+        shadow.publish(5, std::sync::Arc::clone(&snap), true);
+        let hit = shadow.lookup(5, &key, true).expect("published snapshot must hit");
+        assert!(std::sync::Arc::ptr_eq(&hit, &snap));
+        assert!(shadow.lookup(6, &key, true).is_none(), "distinct persistent slot stays empty");
+
+        // Every key component bump must strictly invalidate lookup.
+        for mutated in [
+            PersistentSnapshotKey { writes: key.writes + 1, ..key },
+            PersistentSnapshotKey { stage_buffer_seq: key.stage_buffer_seq + 1, ..key },
+            PersistentSnapshotKey { stage_moved_seq: key.stage_moved_seq + 1, ..key },
+            PersistentSnapshotKey { heap_key: key.heap_key + 1, ..key },
+            PersistentSnapshotKey { host_ptr: key.host_ptr + 1, ..key },
+            PersistentSnapshotKey { in_heap: key.in_heap + 1, ..key },
+            PersistentSnapshotKey { table_at: key.table_at + 32, ..key },
+            PersistentSnapshotKey { layout_addr: key.layout_addr + 64, ..key },
+        ] {
+            assert!(
+                shadow.lookup(5, &mutated, true).is_none(),
+                "mutated key {mutated:?} must never reuse stale snapshot"
+            );
+        }
+
+        // Out-of-bounds persistent index degrades safely without panic.
+        let oob = crate::tablefill::MAX_PERSISTENT as u32;
+        shadow.publish(oob, std::sync::Arc::clone(&snap), true);
+        assert!(shadow.lookup(oob, &key, true).is_none());
+
+        // Forgetting another host heap preserves `key.host_ptr`; forgetting `key.host_ptr` evicts it.
+        shadow.forget_host(key.host_ptr + 0x100);
+        assert!(shadow.lookup(5, &key, true).is_some());
+        shadow.forget_host(key.host_ptr);
+        assert!(shadow.lookup(5, &key, true).is_none());
+    }
+
+    #[test]
+    fn persistent_shadow_rejects_own_view_refused_unbuilt_and_non_fed_place() {
+        let key = sample_persistent_key();
+        let title_null = 999u32;
+        let at = [1u16, 2];
+
+        // 1. Reject `Own::View` (per-list dynamic slot + held resource).
+        let view_entries = [
+            walked(0, &Entry { word: 1001, owed: false, lasts: Lasts::Counts, own: Own::None }),
+            walked(1, &Entry { word: 50, owed: false, lasts: Lasts::Counts, own: Own::View }),
+        ];
+        assert!(
+            try_make_persistent_snapshot(
+                key,
+                title_null,
+                2,
+                &view_entries,
+                &at,
+                &[1001, 50],
+                &[],
+                &[],
+                Vec::new(),
+                mock_staged_numbered,
+                1,
+            )
+            .is_none()
+        );
+
+        // 2. Reject `Own::Refused` (per-list placeholder null slot).
+        let refused_entries = [
+            walked(0, &Entry { word: 1001, owed: false, lasts: Lasts::Counts, own: Own::None }),
+            walked(1, &Entry { word: 51, owed: true, lasts: Lasts::Counts, own: Own::Refused }),
+        ];
+        assert!(
+            try_make_persistent_snapshot(
+                key,
+                title_null,
+                2,
+                &refused_entries,
+                &at,
+                &[1001, 51],
+                &[],
+                &[],
+                Vec::new(),
+                mock_staged_numbered,
+                1,
+            )
+            .is_none()
+        );
+
+        // 3. Reject `UNBUILT` entries.
+        let unbuilt_entries = [
+            walked(0, &Entry { word: 1001, owed: false, lasts: Lasts::Counts, own: Own::None }),
+            1 | OWED | UNBUILT,
+        ];
+        assert!(
+            try_make_persistent_snapshot(
+                key,
+                title_null,
+                2,
+                &unbuilt_entries,
+                &at,
+                &[1001, title_null],
+                &[],
+                &[],
+                Vec::new(),
+                mock_staged_numbered,
+                1,
+            )
+            .is_none()
+        );
+
+        // 4. Reject non-fed `Own::Place` (`Constants::Bound` / `null_constants` dynamic slot).
+        let bound_const_entries = [
+            walked(0, &Entry { word: 1001, owed: false, lasts: Lasts::Counts, own: Own::None }),
+            walked(1, &Entry { word: 77, owed: false, lasts: Lasts::List, own: Own::Place }),
+        ];
+        assert!(
+            try_make_persistent_snapshot(
+                key,
+                title_null,
+                2,
+                &bound_const_entries,
+                &at,
+                &[1001, 77],
+                &[],
+                &[],
+                Vec::new(),
+                mock_staged_numbered,
+                1,
+            )
+            .is_none()
+        );
+
+        // 5. Reject non-null `Own::None` outside the staged region.
+        let non_staged_entries = [
+            walked(0, &Entry { word: 1001, owed: false, lasts: Lasts::Counts, own: Own::None }),
+            walked(1, &Entry { word: 42, owed: false, lasts: Lasts::Counts, own: Own::None }),
+        ];
+        assert!(
+            try_make_persistent_snapshot(
+                key,
+                title_null,
+                2,
+                &non_staged_entries,
+                &at,
+                &[1001, 42],
+                &[],
+                &[],
+                Vec::new(),
+                mock_staged_numbered,
+                1,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn persistent_shadow_preserves_owed_bits_on_non_list_entries_across_clones() {
+        let key = sample_persistent_key();
+        let title_null = 999u32;
+        // Simulate a building command list where:
+        // - slot 0 (staged SRV, `Steady::Held` -> `Lasts::List` on builder!) had `owed = false`
+        // - slot 1 (fed-heap `BYTES_IN_HEAP` SRV, `Own::Place`) had `owed = false, Lasts::List`
+        // - slot 2 (staged buffer-object SRV, `Lasts::Opening` on builder!) had `owed = false`
+        // - slot 3 (static `title_null`, `Own::None`) had `owed = false, Lasts::List`
+        let entries = [
+            walked(
+                0 | crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+                &Entry { word: 1010, owed: false, lasts: Lasts::List, own: Own::None },
+            ),
+            walked(
+                1 | crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+                &Entry {
+                    word: vx_shader::emit::BYTES_IN_HEAP | 12,
+                    owed: false,
+                    lasts: Lasts::List,
+                    own: Own::Place,
+                },
+            ),
+            walked(
+                2 | crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT,
+                &Entry { word: 1020, owed: false, lasts: Lasts::Opening, own: Own::None },
+            ),
+            walked(
+                3 | crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+                &Entry { word: title_null, owed: false, lasts: Lasts::List, own: Own::None },
+            ),
+        ];
+        let at = [1u16, 2, 3, 4];
+        let words = [1010u32, vx_shader::emit::BYTES_IN_HEAP | 12, 1020, title_null];
+        let bytes = [1u16];
+        let shifted = [(2u32, 2u8)];
+        let fed_uses = vec![FedHeapUse {
+            address: 0x10_0000,
+            len: 64,
+            cbv: false,
+            #[cfg(feature = "diagnostics")]
+            kind_not_cbv: false,
+        }];
+
+        let snap = try_make_persistent_snapshot(
+            key,
+            title_null,
+            4,
+            &entries,
+            &at,
+            &words,
+            &bytes,
+            &shifted,
+            fed_uses,
+            mock_staged_numbered,
+            10,
+        )
+        .expect("snapshot built");
+
+        // Both staged entries (slots 0 and 2) MUST have `OWED` forced ON in the template,
+        // while fed-heap `Own::Place` (slot 1) and static `title_null` (slot 3) stay `!OWED` + `Lasts::List`.
+        assert_eq!(snap.owed_template, 2);
+        assert_eq!(snap.owing_template.as_ref(), &[0b0101u64]);
+        assert_ne!(snap.entries_template[0] & OWED, 0);
+        assert_eq!(Lasts::of(snap.entries_template[0]) as u32, Lasts::Counts as u32);
+        assert_eq!(snap.entries_template[1] & OWED, 0);
+        assert_eq!(Lasts::of(snap.entries_template[1]) as u32, Lasts::List as u32);
+        assert_ne!(snap.entries_template[2] & OWED, 0);
+        assert_eq!(Lasts::of(snap.entries_template[2]) as u32, Lasts::Counts as u32);
+        assert_eq!(snap.entries_template[3] & OWED, 0);
+        assert_eq!(Lasts::of(snap.entries_template[3]) as u32, Lasts::List as u32);
+        assert_eq!(snap.staged_slots.as_ref(), &[10, 20]);
+
+        // Clone into List A, dirty stale fields beforehand, and simulate List A working slot 0.
+        let counts_a = Counts { moved: 11, buffers: 1, textures: 2, objects: 3 };
+        let mut built_a = Built {
+            prior: true,
+            layout: 0xDEAD,
+            records: vec![Some([1; 4])],
+            before: vec![99],
+            before_bytes: vec![7],
+            found: vec![0xFF],
+            ..Default::default()
+        };
+        apply_persistent_snapshot_to_built(&mut built_a, &snap, 1, 101, 501, key.heap_key, key.writes, counts_a, (7, 64));
+        assert!(built_a.made && !built_a.prior && built_a.layout == 0);
+        assert!(built_a.records.is_empty() && built_a.before.is_empty() && built_a.before_bytes.is_empty() && built_a.found.is_empty());
+        assert!(built_a.owes(0) && !built_a.owes(1) && built_a.owes(2) && !built_a.owes(3));
+        assert_eq!(built_a.bytes, [1u16]);
+        assert_eq!(built_a.shifted, [(2u32, 2u8)]);
+
+        // Mutating `built_a` as List A clears slot 0's `OWED` bit must NOT affect List B's clone!
+        built_a.entries[0] &= !OWED;
+        built_a.owed -= 1;
+        built_a.owing[0] &= !1;
+        assert!(!built_a.owes(0) && built_a.owes(2));
+
+        let counts_b = Counts { moved: 11, buffers: 4, textures: 5, objects: 6 };
+        let mut built_b = Built::default();
+        apply_persistent_snapshot_to_built(&mut built_b, &snap, 2, 102, 502, key.heap_key, key.writes, counts_b, (8, 128));
+        assert_eq!(built_b.owed, 2);
+        assert!(built_b.owes(0) && !built_b.owes(1) && built_b.owes(2) && !built_b.owes(3));
+        assert_eq!((built_b.chunk, built_b.offset), (8, 128));
+    }
+
+    #[test]
+    fn persistent_shadow_bypassed_when_global_table_shadow_disabled() {
+        for on in [None, Some("1"), Some(" on "), Some("TRUE"), Some("yes")] {
+            assert!(parse_global_table_shadow(on), "{on:?}");
+        }
+        for off in [Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("No")] {
+            assert!(!parse_global_table_shadow(off), "{off:?}");
+        }
+
+        let shadow = PersistentShadow::new();
+        let key = sample_persistent_key();
+        let title_null = 999u32;
+        let entries = [walked(0, &Entry { word: 1001, owed: false, lasts: Lasts::Counts, own: Own::None })];
+        let snap = std::sync::Arc::new(
+            try_make_persistent_snapshot(
+                key,
+                title_null,
+                1,
+                &entries,
+                &[1],
+                &[1001],
+                &[],
+                &[],
+                Vec::new(),
+                mock_staged_numbered,
+                1,
+            )
+            .unwrap(),
+        );
+
+        // Disabled (`VICTORYX_GLOBAL_TABLE_SHADOW=0`) neither publishes nor hits an existing entry.
+        shadow.publish(0, std::sync::Arc::clone(&snap), false);
+        assert!(shadow.lookup(0, &key, true).is_none());
+
+        shadow.publish(0, std::sync::Arc::clone(&snap), true);
+        assert!(shadow.lookup(0, &key, false).is_none());
+        assert!(shadow.lookup(0, &key, true).is_some());
+    }
+
+    #[test]
+    fn persistent_shadow_concurrent_readers_and_invalidations() {
+        let shadow = PersistentShadow::new();
+        let base_key = sample_persistent_key();
+        let title_null = 999u32;
+        let entries = [walked(0, &Entry { word: 1003, owed: false, lasts: Lasts::Counts, own: Own::None })];
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let shadow = &shadow;
+                s.spawn(move || {
+                    for step in 0..256u64 {
+                        let slot = ((t + step) % 8) as u32;
+                        let key = PersistentSnapshotKey { writes: step / 8, ..base_key };
+                        if t % 2 == 0 && step % 4 == 0 {
+                            let snap = std::sync::Arc::new(
+                                try_make_persistent_snapshot(
+                                    key,
+                                    title_null,
+                                    1,
+                                    &entries,
+                                    &[1],
+                                    &[1003],
+                                    &[],
+                                    &[],
+                                    Vec::new(),
+                                    mock_staged_numbered,
+                                    step,
+                                )
+                                .unwrap(),
+                            );
+                            shadow.publish(slot, snap, true);
+                        } else if let Some(hit) = shadow.lookup(slot, &key, true) {
+                            assert_eq!(hit.key, key);
+                            assert_eq!(hit.owed_template, 1);
+                        }
+                    }
+                });
+            }
+        });
     }
 }

@@ -385,10 +385,14 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut());
         SETS[0].fetch_sub(1, Relaxed);
+        let had_slots = !inner.slots.is_empty();
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
             }
+        }
+        if had_slots {
+            uncounted_retired_now();
         }
         retire(Ended::Set(inner));
     }
@@ -864,13 +868,32 @@ fn clear_meeting_ranges(ranges: impl Iterator<Item = (u64, u64)> + Clone) {
 /// nothing met it, so the list's word for it stands.
 static MOVED: AtomicU64 = AtomicU64::new(0);
 
+/// Staged-slot retirements that leave [`MOVED`] untouched ([`FrameSet::drop`]
+/// and [`SHARED`] idle [`sweep`]). Live lists do not retake on these (their
+/// [`Live`] serial holds retired slots until [`Live::end`]), whereas
+/// cross-list persistent table snapshots key on [`moved_gen`] so a list made
+/// live after a retirement never adopts an expired slot.
+static UNCOUNTED_RETIRED: AtomicU64 = AtomicU64::new(0);
+
 fn moved_now() {
     MOVED.fetch_add(1, Release);
+}
+
+fn uncounted_retired_now() {
+    UNCOUNTED_RETIRED.fetch_add(1, Release);
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
 pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
+}
+
+/// Monotonic generation of all staged-slot invalidations ([`MOVED`]) and
+/// uncounted set/idle retirements ([`UNCOUNTED_RETIRED`]), for cross-list
+/// persistent table snapshot keys (`crate::draw`).
+#[inline]
+pub(crate) fn moved_gen() -> u64 {
+    MOVED.load(Acquire).wrapping_add(UNCOUNTED_RETIRED.load(Acquire))
 }
 
 /// The count of changes told ([`changed`], [`placed_texture_changed`]): an
@@ -1659,6 +1682,41 @@ fn touch(used: &AtomicU64, now: u64) {
 /// lock contention and construction can outlast the idle window.
 fn mark_published(used: &AtomicU64) {
     used.store(now(), Relaxed);
+}
+
+/// Marks the kept staged view answering `r` as used in the current frame so
+/// cross-list persistent table snapshots keep their views warm across
+/// [`sweep`] passes without re-running [`take`].
+pub(crate) fn touch_record(r: &Record) {
+    let frame_now = now();
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            if let Some(e) = entry_made(r.i)
+                && answers(e.key.load(Acquire), r.generation)
+            {
+                touch(&e.used, frame_now);
+            }
+        }
+        PLACED | MIP => {
+            if r.generation >> KIND_SHIFT == PLACED && carried(r).is_some() {
+                return;
+            }
+            if let Some((i, generation)) = carried_entry(r)
+                && let Some(e) = PLACED_TABLE.made(i)
+                && answers(e.key.load(Acquire), generation)
+            {
+                touch(&e.used, frame_now);
+                return;
+            }
+            let key = u64::from(r.generation) << 32 | u64::from(r.i);
+            if let Some(found) = shard(key).read().as_ref().and_then(|m| m.get(&key))
+                && !found.met.load(Acquire)
+            {
+                touch(&found.used, frame_now);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether kept view `k` is the one an entry whose key is `key` answers
@@ -2528,6 +2586,9 @@ pub(crate) fn sweep() {
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.write().as_mut() {
             gone = take_idle(shared, now, |view| view.used.load(Relaxed));
+            if !gone.is_empty() {
+                uncounted_retired_now();
+            }
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock().as_mut()
             {
@@ -3372,5 +3433,22 @@ mod tests {
             assert!(told.contains(&(addr, addr + 1)) && told.contains(&(addr + 128, addr + 129)));
             assert!(told.iter().all(|&(a, b)| a < b));
         }
+    }
+
+    #[test]
+    fn moved_gen_tracks_both_counted_moves_and_uncounted_retirements() {
+        let g0 = moved_gen();
+        let m0 = moved();
+        moved_now();
+        let g1 = moved_gen();
+        assert!(moved() > m0);
+        assert!(g1 > g0);
+        let m1 = moved();
+        uncounted_retired_now();
+        let g2 = moved_gen();
+        assert!(g2 > g1, "uncounted retirements must advance moved_gen for cross-list snapshots");
+        // Live-list `moved()` itself stays untouched when only `uncounted_retired_now` fires
+        // (unless another parallel test moved `MOVED`).
+        assert!(moved() >= m1);
     }
 }

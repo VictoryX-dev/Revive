@@ -344,9 +344,15 @@ impl View {
         if !(fov > 0.01 && fov < 3.1) || render[0] == 0 || render[1] == 0 {
             return None;
         }
-        let aspect = render[0] as f32 / render[1] as f32;
-        let off = (camera.aspect - aspect).abs();
-        if off.is_nan() || off > 0.01 * aspect {
+        let (w, h) = (render[0] as f32, render[1] as f32);
+        let aspect = w / h;
+        let grid = 16.0f32;
+        let min_aspect = ((w - grid).max(1.0) / (h + grid)).min(0.99 * aspect);
+        let max_aspect = ((w + grid) / (h - grid).max(1.0)).max(1.01 * aspect);
+        if !camera.aspect.is_finite()
+            || !(0.1..=10.0).contains(&camera.aspect)
+            || !(min_aspect..=max_aspect).contains(&camera.aspect)
+        {
             return None;
         }
         let sy = 1.0 / (fov * 0.5).tan();
@@ -362,7 +368,7 @@ impl View {
             [back[0], back[1], back[2], 0.0],
             [at[0], at[1], at[2], 1.0],
         ];
-        Some(View { world_to_view, view_to_world, position: at, scale: [sy / aspect, sy] })
+        Some(View { world_to_view, view_to_world, position: at, scale: [sy / camera.aspect, sy] })
     }
 }
 
@@ -907,6 +913,10 @@ mod tests {
         let view = View::of_camera(&camera([0.0; 3], 90.0, 2.0), [2000, 1000]).expect("a camera");
         // tan(45°) = 1: [0][0] = 1 / aspect, [1][1] = 1, as `dlss::view_to_clip`.
         assert!((view.scale[0] - 0.5).abs() < 1e-5 && (view.scale[1] - 1.0).abs() < 1e-5, "{:?}", view.scale);
+        // Grid-rounded ultrawide render target (2560x1080 Ultra Performance -> 848x368) keeps exact camera.aspect.
+        let uw_aspect = 2560.0f32 / 1080.0;
+        let uw_view = View::of_camera(&camera([0.0; 3], 90.0, uw_aspect), [848, 368]).expect("ultrawide camera");
+        assert!((uw_view.scale[0] - 1.0 / uw_aspect).abs() < 1e-5);
     }
 
     #[test]

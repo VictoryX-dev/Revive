@@ -2,11 +2,13 @@
 //! GPU yet, so only signals (the title's, later our queues') move one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -66,7 +68,7 @@ pub(crate) extern "system" fn create(
     if poll_sleep() && hr == S_OK && !out.is_null() {
         // SAFETY: checked non-null; `hand_out` wrote the new fence there.
         let this = unsafe { out.read() };
-        polled().get_or_insert_with(HashMap::new).insert((&raw const self::fence(this).value) as usize, this as usize);
+        register_polled(this);
     }
     hr
 }
@@ -85,16 +87,14 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    if !poll_sleep() {
+    if !poll_sleep() && !POLLED_ACTIVE.load(Ordering::Acquire) {
         return object::release_boxed::<Fence>(this);
     }
     // Found by its value's address ([`wait_polled`]): the last release
-    // takes it off that list, under the list's lock, before it is freed.
+    // takes it off that list, under the list's write lock, before it is freed.
     object::release_boxed_held::<Fence, _>(this, || {
-        let mut list = polled();
-        if let Some(list) = list.as_mut() {
-            list.remove(&((&raw const fence(this).value) as usize));
-        }
+        let mut list = POLLED.write();
+        list.remove(&((&raw const fence(this).value) as usize));
         list
     })
 }
@@ -237,16 +237,22 @@ pub fn poll_sleep() -> bool {
 }
 
 /// Fences by the address of their value (with [`poll_sleep`] only).
-static POLLED: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static POLLED: RwLock<FxHashMap<usize, usize>> =
+    RwLock::new(FxHashMap::with_hasher(FxBuildHasher));
+static POLLED_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn polled() -> MutexGuard<'static, Option<HashMap<usize, usize>>> {
-    POLLED.lock().unwrap_or_else(|e| e.into_inner())
+fn register_polled(this: This) {
+    POLLED_ACTIVE.store(true, Ordering::Release);
+    POLLED
+        .write()
+        .insert((&raw const fence(this).value) as usize, this as usize);
 }
 
 /// The longest a title poll sleeps here, and the slice it sleeps in: the
 /// poll then tests the value itself, as it would after its `Sleep(0)`.
 const POLL_SLEEP_MOST: Duration = Duration::from_millis(2);
 const POLL_SLEEP_SLICE_MS: u32 = 1;
+const POLL_SPIN_CHECKS: usize = 32;
 
 /// The title's fence poll (`vx_loader::fence_poll`): sleeps until the fence
 /// whose value is at `address` reaches `target`; true if it has. False at
@@ -258,8 +264,8 @@ const POLL_SLEEP_SLICE_MS: u32 = 1;
 /// `wait_polled` (GPL-3.0-or-later).
 pub extern "C" fn wait_polled(address: u64, target: u64) -> bool {
     let this = {
-        let list = polled();
-        let Some(&this) = list.as_ref().and_then(|l| l.get(&(address as usize))) else {
+        let list = POLLED.read();
+        let Some(&this) = list.get(&(address as usize)) else {
             return false;
         };
         // A fence whose last reference is gone is being freed: not ours to wait on.
@@ -316,6 +322,12 @@ impl Fence {
         }
         if self.submitted.load(Ordering::Acquire) < target {
             return Polled::NotSubmitted;
+        }
+        for _ in 0..POLL_SPIN_CHECKS {
+            std::hint::spin_loop();
+            if self.value.load(Ordering::Acquire) >= target {
+                return Polled::Reached;
+            }
         }
         struct Waiting<'a>(&'a AtomicU32);
         impl Drop for Waiting<'_> {
@@ -603,5 +615,65 @@ mod tests {
     fn an_address_that_is_no_fence_of_ours_falls_back_to_the_title_sleep() {
         let other = AtomicU64::new(0);
         assert!(!wait_polled((&raw const other) as u64, 1));
+    }
+
+    #[test]
+    fn wait_polled_allows_concurrent_shared_reads_and_clean_release() {
+        let f = Arc::new(TestFence::new(0));
+        if !poll_sleep() {
+            register_polled(f.ptr());
+        }
+        let addr = gpu_address(f.ptr());
+        assert!(POLLED.read().contains_key(&(addr as usize)));
+
+        // Not yet submitted -> false immediately.
+        assert!(!wait_polled(addr, 1));
+
+        // Submitted and set concurrently while 16 threads hammer `wait_polled`
+        // under shared `POLLED.read()` alongside transient fence churn.
+        let barrier = std::sync::Barrier::new(18);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for target in 1..=16u64 {
+                        while !wait_polled(addr, target) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+            }
+            let f_sig = Arc::clone(&f);
+            let barrier_sig = &barrier;
+            scope.spawn(move || {
+                barrier_sig.wait();
+                for target in 1..=16u64 {
+                    submitted(f_sig.ptr(), target);
+                    if target % 4 == 0 {
+                        std::thread::sleep(Duration::from_micros(250));
+                    }
+                    set(f_sig.ptr(), target);
+                }
+            });
+            let barrier_churn = &barrier;
+            scope.spawn(move || {
+                barrier_churn.wait();
+                for i in 0..32u64 {
+                    let temp = TestFence::new(i);
+                    if !poll_sleep() {
+                        register_polled(temp.ptr());
+                    }
+                    let temp_addr = gpu_address(temp.ptr());
+                    assert!(wait_polled(temp_addr, i));
+                    drop(temp);
+                    assert!(!wait_polled(temp_addr, i));
+                }
+            });
+        });
+
+        drop(f);
+        assert!(!POLLED.read().contains_key(&(addr as usize)));
+        assert!(!wait_polled(addr, 1));
     }
 }

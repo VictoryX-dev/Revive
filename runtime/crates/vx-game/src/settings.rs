@@ -292,10 +292,15 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("7680x2160", size(7680, 2160)),
+            c("5120x2160", size(5120, 2160)),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1600", size(3840, 1600)),
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),
+            c("3840x1080", size(3840, 1080)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -693,6 +698,36 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
+        }
+    }
+
+    #[test]
+    fn resolution_choices_cover_standard_and_ultrawide_presets_and_round_trip() {
+        use super::{Target, size_of};
+        let res = SETTINGS
+            .iter()
+            .find(|s| s.key == "resolution" && matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting");
+        for expected in [
+            ("7680x2160", (7680, 2160)),
+            ("5120x2160", (5120, 2160)),
+            ("3840x2160", (3840, 2160)),
+            ("3840x1600", (3840, 1600)),
+            ("5120x1440", (5120, 1440)),
+            ("3440x1440", (3440, 1440)),
+            ("2560x1440", (2560, 1440)),
+            ("3840x1080", (3840, 1080)),
+            ("2560x1080", (2560, 1080)),
+            ("1920x1080", (1920, 1080)),
+            ("1664x936", (1664, 936)),
+            ("1280x720", (1280, 720)),
+        ] {
+            let choice = res
+                .choices
+                .iter()
+                .find(|c| c.text == expected.0)
+                .unwrap_or_else(|| panic!("missing resolution choice {}", expected.0));
+            assert_eq!(size_of(choice.value), expected.1);
         }
     }
 }

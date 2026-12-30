@@ -1560,12 +1560,19 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
+    camera_cut: Mutex<crate::dlssfg::CameraCutTracker>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// Made for FSR or DittoSR: the runtime's side ([`crate::fsr`]); none otherwise.
     fsr: Option<crate::fsr::Context>,
     /// Made for Intel XeSS: the runtime's side ([`crate::xess`]); none otherwise.
     xess: Option<crate::xess::Context>,
+}
+
+/// Notes a camera view-mode toggle so the next upscaler dispatch resets
+/// temporal history across all upscalers and frame generators.
+pub fn note_view_mode_toggle() {
+    crate::dlssfg::note_view_mode_toggle();
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1697,6 +1704,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(FeatureSlot::default()),
         rr_feature: Mutex::new(FeatureSlot::default()),
+        camera_cut: Mutex::new(crate::dlssfg::CameraCutTracker::default()),
         dispatches: AtomicU64::new(0),
         fsr,
         xess,
@@ -2020,10 +2028,16 @@ fn prewarm_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
 }
 
+fn effective_frustum_aspect(camera_aspect: Option<f32>, render: [u32; 2]) -> f32 {
+    camera_aspect
+        .filter(|a| a.is_finite() && (0.1..=10.0).contains(a))
+        .unwrap_or_else(|| render[0] as f32 / render[1].max(1) as f32)
+}
+
 fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
-    if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+    if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect.is_finite() && (0.1..=10.0).contains(&aspect)) {
         return None;
     }
     let sx = 1.0 / ((fov / 2.0).tan() * aspect);
@@ -2230,7 +2244,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0;
+    let ffx_reset = read::<u8>(desc, 0x198) != 0;
+    let camera = crate::dlssfg::title_camera();
+    let engine_camera_cut = ctx
+        .camera_cut
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(
+            crate::dlssfg::camera_cut_reset_enabled(),
+            camera.as_ref(),
+            frame_ms,
+            crate::dlssfg::view_mode_generation(),
+        );
+    let reset = ffx_reset || engine_camera_cut;
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
     let fov: f32 = read(desc, 0x1A4);
     let meters: f32 = read(desc, 0x1A8);
@@ -2291,7 +2317,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
-        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, reset);
         if code == FFX_OK {
             crate::finer_textures::drawn(render, upscale);
         }
@@ -2432,7 +2458,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let frustum_aspect = effective_frustum_aspect(camera.as_ref().map(|c| c.aspect), render);
+                let vtc = view_to_clip(planes, fov, frustum_aspect, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
                 let (result, effective_reset) = {
@@ -2911,6 +2938,29 @@ mod tests {
         assert!(!super::prewarm_room(8 << 30, 1 << 30));
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
         assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
+
+    #[test]
+    fn view_to_clip_prefers_unrounded_camera_aspect_and_falls_back_cleanly() {
+        // 1920x1080 at 0.5 scale rounds to 960x544 (16-pixel GRID skew: 960/544 = 1.7647 vs 16/9 = 1.7778).
+        let render = [960, 544];
+        let exact_aspect = 16.0f32 / 9.0;
+        assert_eq!(super::effective_frustum_aspect(Some(exact_aspect), render), exact_aspect);
+        assert_eq!(super::effective_frustum_aspect(Some(0.1), render), 0.1);
+        assert_eq!(super::effective_frustum_aspect(Some(10.0), render), 10.0);
+        let fallback = 960.0f32 / 544.0;
+        for invalid in [None, Some(f32::NAN), Some(f32::INFINITY), Some(0.05), Some(10.5), Some(-1.77)] {
+            assert_eq!(super::effective_frustum_aspect(invalid, render), fallback, "{invalid:?}");
+        }
+
+        let fov = std::f32::consts::FRAC_PI_2; // 90 deg -> tan(45 deg) = 1.0 -> sy = 1.0, sx = 1.0 / aspect
+        let vtc_exact = super::view_to_clip([0.1, 1000.0], fov, exact_aspect, true).expect("valid projection");
+        let vtc_skewed = super::view_to_clip([0.1, 1000.0], fov, fallback, true).expect("fallback projection");
+        assert!((vtc_exact[0][0] - 9.0 / 16.0).abs() < 1e-6);
+        assert!((vtc_exact[1][1] - 1.0).abs() < 1e-6);
+        assert!((vtc_exact[0][0] - vtc_skewed[0][0]).abs() > 1e-3, "16-pixel grid skew eliminated");
+        assert!(super::view_to_clip([0.1, 1000.0], fov, 0.1, true).is_some());
+        assert!(super::view_to_clip([0.1, 1000.0], fov, 10.0, true).is_some());
     }
 }
 

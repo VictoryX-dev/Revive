@@ -2746,13 +2746,13 @@ pub(crate) fn wb_uploads() -> bool {
 /// less). A smaller card keeps its memory for textures and targets.
 const REBAR_LEAST_VRAM: u64 = 11 << 30;
 
-/// What `VICTORYX_REBAR_OBJECTS` asks for: off (default when unset), on (`1`),
-/// or (`None`: `auto`) by the card's dedicated memory (`>= 11 GiB`).
+/// What `VICTORYX_REBAR_OBJECTS` asks for: (`None`: `auto`, default when unset
+/// or empty) by the card's dedicated memory (`>= 11 GiB`), off (`0`), or on (`1`).
 fn rebar_asked(value: Option<&str>) -> Option<bool> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => Some(false),
+        None | Some("" | "auto") => None,
+        Some("0" | "off" | "false" | "no") => Some(false),
         Some("1" | "on" | "true" | "yes") => Some(true),
-        Some("auto") => None,
         _ => Some(false),
     }
 }
@@ -2783,12 +2783,17 @@ pub(crate) fn rebar_direct_uploads() -> bool {
         let value = std::env::var("VICTORYX_REBAR_OBJECTS").ok();
         let (uma, gpu_upload, vram) = (host.is_uma(), host.gpu_upload_supported(), host.adapter_memory());
         let on = rebar_scope(uma, gpu_upload, vram, rebar_asked(value.as_deref()));
+        let label = value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
         tracing::info!(
             on,
             uma,
             gpu_upload,
             vram_mib = vram >> 20,
-            VICTORYX_REBAR_OBJECTS = value.as_deref().unwrap_or("off"),
+            VICTORYX_REBAR_OBJECTS = label,
             "buffer objects: small copies written straight into the card's memory over a resizable BAR"
         );
         on
@@ -24740,13 +24745,13 @@ mod uma_tests {
 
     #[test]
     fn rebar_words() {
-        for off in [None, Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("No"), Some("2")] {
+        for off in [Some("0"), Some(" off "), Some("FALSE"), Some("No"), Some("2")] {
             assert_eq!(rebar_asked(off), Some(false), "{off:?}");
         }
         for on in ["1", " on ", "TRUE", "Yes"] {
             assert_eq!(rebar_asked(Some(on)), Some(true), "{on:?}");
         }
-        for auto in [Some("auto"), Some(" AUTO ")] {
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some(" AUTO ")] {
             assert_eq!(rebar_asked(auto), None, "{auto:?}");
         }
     }
@@ -24754,14 +24759,24 @@ mod uma_tests {
     #[test]
     fn rebar_is_on_by_itself_only_for_a_discrete_card_of_12_gb_and_more() {
         const GIB: u64 = 1 << 30;
-        // As such cards report it: a little under the 16, 12 and 8 GB sold.
-        assert!(rebar_scope(false, true, 16 * GIB - (64 << 20), None));
-        assert!(rebar_scope(false, true, 12 * GIB - (300 << 20), None));
-        assert!(rebar_scope(false, true, REBAR_LEAST_VRAM, None));
-        assert!(!rebar_scope(false, true, REBAR_LEAST_VRAM - 1, None));
-        assert!(!rebar_scope(false, true, 8 * GIB, None));
-        // Memory that could not be asked is no reason to turn it on.
-        assert!(!rebar_scope(false, true, 0, None));
+        // Unset (`None`) and `Some("auto")` share the >= 11 GiB discrete `GPU_UPLOAD` gate.
+        for raw in [None, Some(""), Some("auto"), Some(" AUTO ")] {
+            let asked = rebar_asked(raw);
+            assert_eq!(asked, None, "{raw:?}");
+            // As such cards report it: a little under the 16, 12 and 8 GB sold.
+            assert!(rebar_scope(false, true, 24 * GIB, asked));
+            assert!(rebar_scope(false, true, 16 * GIB - (64 << 20), asked));
+            assert!(rebar_scope(false, true, 12 * GIB - (300 << 20), asked));
+            assert!(rebar_scope(false, true, REBAR_LEAST_VRAM, asked));
+            assert!(!rebar_scope(false, true, REBAR_LEAST_VRAM - 1, asked));
+            assert!(!rebar_scope(false, true, 10 * GIB, asked));
+            assert!(!rebar_scope(false, true, 8 * GIB, asked));
+            // Memory that could not be asked is no reason to turn it on.
+            assert!(!rebar_scope(false, true, 0, asked));
+            // UMA and adapters without GPU_UPLOAD never enable under auto/unset.
+            assert!(!rebar_scope(true, true, 24 * GIB, asked));
+            assert!(!rebar_scope(false, false, 24 * GIB, asked));
+        }
     }
 
     #[test]

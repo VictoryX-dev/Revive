@@ -799,6 +799,7 @@ impl Drop for ScratchBuf {
 
 enum SourceBytes {
     Borrowed(&'static [u8]),
+    Registered(io::RegisteredSlice),
     Scratch(ScratchBuf),
 }
 
@@ -807,6 +808,7 @@ impl Deref for SourceBytes {
     fn deref(&self) -> &[u8] {
         match self {
             SourceBytes::Borrowed(b) => b,
+            SourceBytes::Registered(r) => r,
             SourceBytes::Scratch(s) => s,
         }
     }
@@ -1618,9 +1620,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = ScratchBuf::take(size);
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
+            Some(read_source(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1794,8 +1794,9 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file into a per-worker reusable scratch buffer.
+/// A request's source bytes: borrowed from memory, read directly into the
+/// worker's pre-registered 8 MiB `IoRing` buffer (`<= 8 MiB` on Windows 11),
+/// or read into a per-worker reusable scratch buffer as fallback.
 fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = vx_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
@@ -1804,9 +1805,40 @@ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = ScratchBuf::take(size);
-    read_into(request, &mut bytes)?;
-    Ok(SourceBytes::Scratch(bytes))
+    stats::timed(Phase::Read, || {
+        if let Some(reg) = read_registered_from(request, size)? {
+            return Ok(SourceBytes::Registered(reg));
+        }
+        let mut bytes = ScratchBuf::take(size);
+        read_from(request, &mut bytes)?;
+        Ok(SourceBytes::Scratch(bytes))
+    })
+}
+
+fn read_registered_from(
+    request: &Request,
+    size: usize,
+) -> Result<Option<io::RegisteredSlice>, HRESULT> {
+    if size > io::REGISTERED_BUF_BYTES {
+        return Ok(None);
+    }
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .file;
+    let mut waited = 0;
+    loop {
+        match io::try_read_registered_at(file, size, request.offset) {
+            Ok(got) => return Ok(got),
+            Err(error) if transient_read_error(&error) && waited < RETRY_WAITS.len() => {
+                note_retried_read(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -2888,5 +2920,79 @@ mod queue_tests {
         }
         assert!(!transient_read_error(&std::io::Error::from_raw_os_error(2)));
         assert!(!transient_read_error(&std::io::Error::from_raw_os_error(5)));
+    }
+
+    #[test]
+    fn file_zlib_zero_copy_first_hit_and_cache_second_hit_match_bytes() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let expected: Vec<u8> = (0..32_768u32)
+            .map(|i| ((i.wrapping_mul(43) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let compressed = vx_formats::deflate::zlib_compress(&expected, 6);
+        let mut archive = vec![0xEEu8; 513];
+        archive.extend_from_slice(&compressed);
+        archive.extend_from_slice(&[0x77u8; 128]);
+
+        let dir = std::env::temp_dir().join("revive-dstorage-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}-archive-stream.pak", std::process::id()));
+        std::fs::write(&path, &archive).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(io::archive_file_flags())
+            .open(&path)
+            .unwrap();
+        let source = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File {
+                file,
+                id: None,
+                generation: 0x55AA_1001,
+            },
+        );
+
+        READ_SCRATCH.with(|c| *c.borrow_mut() = Vec::new());
+
+        let (handle, ptr) = mip_handle_with_buffer(expected.len() as u64);
+        let into = vx_gpu::mips::destination(ptr as usize, expected.len());
+        let req = Request {
+            options: ZLIB,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: expected.len() as u32,
+            source: source.cast_const(),
+            offset: 513,
+            source_size: compressed.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+
+        // 1st hit (cold miss): bypasses `inflate_cache`, reads into registered IoRing
+        // buffer (when available) and inflates zero-copy straight into `ptr`.
+        for pass in 0..3 {
+            // SAFETY: hold keeps `ptr[..expected.len()]` valid until `landed`.
+            unsafe { std::ptr::write_bytes(ptr, 0, expected.len()) };
+            assert!(matches!(execute(&req, Some(&into)), Ok(Served::Decoded)));
+            let got = unsafe { std::slice::from_raw_parts(ptr, expected.len()) };
+            assert_eq!(got, expected.as_slice(), "pass {pass} mismatch");
+        }
+        if io::is_registered_on_current_thread() {
+            READ_SCRATCH.with(|c| {
+                assert_eq!(
+                    c.borrow().capacity(),
+                    0,
+                    "registered IoRing read must not allocate READ_SCRATCH"
+                );
+            });
+        }
+
+        vx_gpu::mips::landed(into, false);
+        vx_gpu::mips::release(handle);
+        release::<File>(source.cast());
+        let _ = std::fs::remove_file(&path);
     }
 }

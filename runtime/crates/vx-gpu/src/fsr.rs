@@ -772,12 +772,23 @@ impl BarrierRoute {
     }
 }
 
+#[inline]
+fn effective_dispatch_reset(ffx_reset: u8, force_reset: bool) -> bool {
+    ffx_reset != 0 || force_reset
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(
+    ctx: &Context,
+    ctx_flags: u32,
+    desc: *const u8,
+    title_list: This,
+    force_reset: bool,
+) -> u32 {
     let _zone = vx_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
@@ -940,9 +951,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         } else {
             sanitize_pre_exposure(d.pre_exposure)
         };
+        let requested_reset = effective_dispatch_reset(title.reset, force_reset);
         let (result, reset) = {
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            context.record(title.reset != 0, |handle, reset| {
+            context.record(requested_reset, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live host resources.
                 unsafe { (api.dispatch)(handle, &d.header) }
@@ -1135,6 +1147,15 @@ mod tests {
             ffx::OK
         });
         assert_eq!((res, reset), (ffx::OK, false));
+        // Engine camera-cut reset forces reset even when title.reset == 0 and gap is false.
+        assert!(!effective_dispatch_reset(0, false));
+        assert!(effective_dispatch_reset(1, false));
+        assert!(effective_dispatch_reset(0, true));
+        let (res, reset) = u.record(effective_dispatch_reset(0, true), |_, r| {
+            assert!(r);
+            ffx::OK
+        });
+        assert_eq!((res, reset), (ffx::OK, true));
     }
 
     #[test]

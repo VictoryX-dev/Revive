@@ -101,11 +101,84 @@ struct Key {
     size: u32,
 }
 
+/// Per-shard FIFO ring of 64-bit fingerprints for 2-hit file-backed cache
+/// admission (`16 * 512 = 8,192` recent keys across all shards, 64 KiB total).
+const RECENT_RING_LEN: usize = 512;
+
+struct RecentRing {
+    slots: [u64; RECENT_RING_LEN],
+    next: usize,
+}
+
+impl Default for RecentRing {
+    fn default() -> Self {
+        Self {
+            slots: [0; RECENT_RING_LEN],
+            next: 0,
+        }
+    }
+}
+
+impl RecentRing {
+    /// Returns `true` if `fp` (non-zero) is already present in the recent ring;
+    /// otherwise records `fp` at the FIFO cursor and returns `false`.
+    #[inline]
+    fn see(&mut self, fp: u64) -> bool {
+        debug_assert_ne!(fp, 0);
+        if self.slots.contains(&fp) {
+            return true;
+        }
+        self.slots[self.next] = fp;
+        self.next = (self.next + 1) % RECENT_RING_LEN;
+        false
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn file_key_fingerprint(generation: u64, offset: u64, bytes: u32, size: u32) -> u64 {
+    let sizes = (u64::from(bytes) << 32) | u64::from(size);
+    let h = mix64(generation ^ 0x9e37_79b9_7f4a_7c15)
+        ^ mix64(offset.wrapping_add(0x517c_c1b7_2722_0a95))
+        ^ mix64(sizes ^ 0x6c62_272e_07bb_0142);
+    match mix64(h) {
+        0 => 1,
+        nz => nz,
+    }
+}
+
+/// `VICTORYX_INFLATE_ADMISSION` (default on; `=0` admits on first miss):
+/// 1-shot cold file-backed `ZLIB` blocks return `None` on first sighting so
+/// `dstorage::execute` inflates zero-copy directly into Window A / mip buffers,
+/// promoting only blocks requested a second time into the working-set cache.
+fn admission_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on_unless_off("VICTORYX_INFLATE_ADMISSION");
+        if on {
+            tracing::debug!(
+                recent_keys = SHARDS * RECENT_RING_LEN,
+                "dstorage: 2-hit zlib cache admission enabled (VICTORYX_INFLATE_ADMISSION)"
+            );
+        }
+        on
+    })
+}
+
 #[derive(Default)]
 struct Shard {
     used: usize,
     order: VecDeque<Key>,
     data: FxHashMap<Key, (Arc<Vec<u8>>, bool)>,
+    recent: RecentRing,
 }
 
 impl Shard {
@@ -244,8 +317,7 @@ fn budget() -> usize {
 
 static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
 
-fn shard(key: &Key) -> &'static Mutex<Shard> {
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+fn shard_in<'a>(shards: &'a [Mutex<Shard>; SHARDS], key: &Key) -> &'a Mutex<Shard> {
     let seed = match key.source {
         Source::File {
             generation, offset, ..
@@ -253,6 +325,12 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
     };
     &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
+}
+
+#[cfg(test)]
+fn shard(key: &Key) -> &'static Mutex<Shard> {
+    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    shard_in(shards, key)
 }
 
 fn count(hit: bool, size: usize, memory: bool) {
@@ -291,6 +369,16 @@ pub(super) fn serve(request: &Request) -> Option<Result<Arc<Vec<u8>>, HRESULT>> 
 }
 
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
+    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    serve_in(shards, request, limit, admission_enabled())
+}
+
+fn serve_in(
+    shards: &[Mutex<Shard>; SHARDS],
+    request: &Request,
+    limit: usize,
+    admission: bool,
+) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
     }
@@ -303,27 +391,48 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
         return None;
     }
     let memory = request.options & MEMORY_SOURCE != 0;
-    let source = if memory {
+    let (source, cold_fp) = if memory {
         // SAFETY: request validation and lifetime are the same as `read_source`.
         let bytes = unsafe {
             std::slice::from_raw_parts(request.source.cast::<u8>(), request.source_size as usize)
         };
-        Source::Memory(*blake3::hash(bytes).as_bytes())
+        (Source::Memory(*blake3::hash(bytes).as_bytes()), None)
     } else {
         // SAFETY: file reference is held by this worker until completion.
         let file = unsafe { &*request.source.cast::<super::Instance<super::File>>() };
-        Source::File {
-            generation: file.state.generation,
-            offset: request.offset,
-            bytes: request.source_size,
-        }
+        let generation = file.state.generation;
+        let offset = request.offset;
+        let bytes = request.source_size;
+        let fp = admission.then(|| file_key_fingerprint(generation, offset, bytes, size));
+        (
+            Source::File {
+                generation,
+                offset,
+                bytes,
+            },
+            fp,
+        )
     };
     let key = Key { source, size };
-    let bucket = shard(&key);
-    let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+    let bucket = shard_in(shards, &key);
+    let (hit, admit) = {
+        let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(data) = guard.get(&key) {
+            (Some(data), true)
+        } else {
+            let admit = cold_fp.is_none_or(|fp| guard.recent.see(fp));
+            (None, admit)
+        }
+    };
     count(hit.is_some(), size as usize, memory);
     if let Some(data) = hit {
         return Some(Ok(data));
+    }
+    if !admit {
+        // 1st-seen cold file miss: fingerprint recorded in `guard.recent`.
+        // Fall through so `dstorage::execute` decompresses zero-copy directly
+        // into the title/mip destination without allocating or evicting warm blocks.
+        return None;
     }
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
@@ -353,6 +462,10 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serialises unit tests that exercise or drain the process-wide `CACHE`
+    /// shards (`serve_with_limit` vs `release_decoded`).
+    static GLOBAL_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn key(i: u64) -> Key {
         Key {
@@ -481,6 +594,7 @@ mod tests {
 
     #[test]
     fn repeated_decode_matches_bytes_and_never_reuses_a_mutated_memory_source() {
+        let _serial = GLOBAL_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Two equal-size compressed streams at the same address, shorter than
         // the destination. A cache hit must not change either written length.
         let mut src: [u8; 28] = [
@@ -603,6 +717,7 @@ mod tests {
 
     #[test]
     fn failed_inflate_returns_spare_and_release_decoded_clears_spares_and_cache() {
+        let _serial = GLOBAL_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         SPARES.with_borrow_mut(|spares| *spares = Spares::new());
         let seed = vec![0x5Au8; 8192];
         let seed_ptr = seed.as_ptr();
@@ -646,6 +761,122 @@ mod tests {
             probe_bucket.lock().unwrap().get(&probe_key).is_none(),
             "release_decoded must drain CACHE shards"
         );
+    }
+
+    #[test]
+    fn two_hit_admission_skips_one_shot_file_misses_protects_warm_entries_and_honours_off_mode() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // Build a neutral `.pak` archive containing 34 distinct 8 KiB ZLIB blocks.
+        const BLOCK_LEN: usize = 8192;
+        const BLOCKS: usize = 34;
+        let mut archive = Vec::new();
+        let mut ranges = Vec::with_capacity(BLOCKS);
+        let mut expected = Vec::with_capacity(BLOCKS);
+        for idx in 0..BLOCKS {
+            let plain: Vec<u8> = (0..BLOCK_LEN)
+                .map(|b| (((b * 17 + idx * 53) ^ (b >> 4)) & 0xFF) as u8)
+                .collect();
+            let packed = vx_formats::deflate::zlib_compress(&plain, 6);
+            let off = archive.len() as u64;
+            let len = packed.len() as u32;
+            archive.extend_from_slice(&packed);
+            ranges.push((off, len));
+            expected.push(plain);
+        }
+
+        let dir = std::env::temp_dir().join("revive-dstorage-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}-admission-test.pak", std::process::id()));
+        std::fs::write(&path, &archive).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(super::super::io::archive_file_flags())
+            .open(&path)
+            .unwrap();
+        let source = super::super::Instance::create(
+            super::super::Object::new("dstorage file", &super::super::FILE_VTABLE),
+            super::super::File {
+                file,
+                id: None,
+                generation: 0xABCD_1234,
+            },
+        );
+
+        let make_req = |idx: usize| Request {
+            options: ZLIB,
+            source: source.cast_const(),
+            offset: ranges[idx].0,
+            source_size: ranges[idx].1,
+            destination_size: BLOCK_LEN as u32,
+            intermediate_size: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+
+        // 1. 2-hit admission ON (`admission = true`), tight per-shard budget of 1 block (8 KiB).
+        let shards: [Mutex<Shard>; SHARDS] = std::array::from_fn(|_| Mutex::default());
+        let req0 = make_req(0);
+
+        // 1st-seen cold miss returns `None` without caching or allocating output.
+        assert!(serve_in(&shards, &req0, BLOCK_LEN, true).is_none());
+
+        // 2nd-seen miss admits, inflates, caches, and returns `Some(Ok(Arc))`.
+        let cached0 = serve_in(&shards, &req0, BLOCK_LEN, true)
+            .expect("2nd hit must admit into inflate_cache")
+            .unwrap();
+        assert_eq!(cached0.as_slice(), expected[0].as_slice());
+
+        // 3rd hit returns the exact same `Arc` from `Shard` without re-inflating.
+        let hit0 = serve_in(&shards, &req0, BLOCK_LEN, true)
+            .expect("3rd hit must be served from Shard")
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached0, &hit0));
+
+        // 1-shot cold scan of 33 other blocks (at least two land in `req0`'s shard
+        // by pigeonhole across 16 shards): none are admitted on 1st sighting, so
+        // warm `req0` is NEVER evicted despite the 1-block shard budget!
+        for idx in 1..BLOCKS {
+            assert!(
+                serve_in(&shards, &make_req(idx), BLOCK_LEN, true).is_none(),
+                "1-shot block {idx} must bypass cache on first sighting"
+            );
+        }
+        let still_cached = serve_in(&shards, &req0, BLOCK_LEN, true)
+            .expect("warm entry must survive 1-shot scan")
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached0, &still_cached));
+
+        // 2. Ring FIFO wrap-around: after `RECENT_RING_LEN` new fingerprints enter a
+        // ring, an evicted unpromoted fingerprint requires 2 sightings again.
+        let mut ring = RecentRing::default();
+        let target_fp = file_key_fingerprint(1, 0, 100, 8192);
+        assert!(!ring.see(target_fp), "1st sighting");
+        assert!(ring.see(target_fp), "2nd sighting while in window");
+        for step in 1..=RECENT_RING_LEN as u64 {
+            let other = file_key_fingerprint(1, step * 4096, 100, 8192);
+            assert!(!ring.see(other));
+        }
+        assert!(!ring.see(target_fp), "evicted from FIFO ring after 512 newer keys");
+        assert!(ring.see(target_fp), "re-recorded and matched on next sighting");
+
+        // 3. Admission OFF (`admission = false`, matching `VICTORYX_INFLATE_ADMISSION=0`):
+        // file-backed miss caches immediately on the 1st call.
+        let off_shards: [Mutex<Shard>; SHARDS] = std::array::from_fn(|_| Mutex::default());
+        let first_off = serve_in(&off_shards, &make_req(1), BLOCK_LEN, false)
+            .expect("admission=false must cache on 1st miss")
+            .unwrap();
+        assert_eq!(first_off.as_slice(), expected[1].as_slice());
+        let second_off = serve_in(&off_shards, &make_req(1), BLOCK_LEN, false)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first_off, &second_off));
+
+        super::super::release::<super::super::File>(source.cast());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

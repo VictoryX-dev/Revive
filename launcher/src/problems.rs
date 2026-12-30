@@ -96,11 +96,11 @@ pub static FIXES: &[Fix] = &[
         key: "rebar_objects",
         symptom: "Resizable BAR direct GPU buffer uploads (12 GB+ discrete GPUs)",
         help: "Writes small CPU-updated buffer objects directly into CPU-visible GPU memory over Resizable BAR \
-               instead of staging async DMA copies. Auto enables on discrete GPUs with GPU_UPLOAD and at least \
-               11 GiB of VRAM.",
+               instead of staging async DMA copies. Enabled automatically on discrete GPUs with GPU_UPLOAD and \
+               at least 11 GiB of VRAM.",
         env: "VICTORYX_REBAR_OBJECTS",
-        choices: &[("auto (>=11 GB ReBAR)", "auto"), ("force on", "1")],
-        default: "off",
+        choices: &[("force on", "1"), ("off", "0")],
+        default: "auto (>=11 GB ReBAR)",
         expert: false,
         rebuild: false,
     },
