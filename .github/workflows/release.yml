@@ -118,6 +118,7 @@ jobs:
           workspaces: |
             runtime -> target
             launcher -> target
+            launcher-web -> target
           shared-key: release-v2
           cache-on-failure: true
           save-if: true
@@ -125,7 +126,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/VictoryX.wixproj') }}
+          key: nuget-msi-v1-${{ runner.os }}-${{ hashFiles('packaging/msi/ReVIve.wixproj') }}
       - name: Cache pinned third-party binaries and DXC
         id: third-cache
         uses: actions/cache@v4
@@ -143,11 +144,12 @@ jobs:
           CACHE_HIT: ${{ steps.third-cache.outputs.cache-hit }}
         run: |
           $base = "$env:RUNNER_TEMP\third-party-bins"
-          if ($env:CACHE_HIT -eq 'true' -and (Test-Path "$base\dxc\dxc.exe")) {
+          if ($env:CACHE_HIT -eq 'true' -and (Test-Path "$base\dxc\dxc.exe") -and (Test-Path "$base\dxc\LICENSE-DXC.txt")) {
             Write-Host "Restored pinned third-party binaries and DXC from cache."
             Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "fidelityfx_dir=$base\fidelityfx"
             Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "agility_dir=$base\agility"
             Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "sdl_dir=$base\sdl3"
+            Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "dxc_dir=$base\dxc"
             Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "dxc_exe=$base\dxc\dxc.exe"
           } else {
             ./scripts/fetch-third-party.ps1 -OutDir $base
@@ -201,6 +203,7 @@ jobs:
             WithAgilitySdk = $true; AgilitySdkDir = '${{ steps.third.outputs.agility_dir }}'
             WithMsvcRuntime = $true
             WithSdl = $true; SdlDir = '${{ steps.third.outputs.sdl_dir }}'
+            WithDxc = $true; DxcDir = '${{ steps.third.outputs.dxc_dir }}'
             ShaderReplaceDir = "$env:RUNNER_TEMP\shader-replace"
             RequireNotices = $true; RequirePrivateRules = $true
           }
@@ -247,7 +250,7 @@ jobs:
       - name: Validate the packages again
         shell: powershell
         run: |
-          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
+          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -WithDxc -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $msis = @(Get-ChildItem out/release/*.msi)
           if ($msis.Count -ne 1) { throw "expected 1 Release MSI installer in out/release, found $($msis.Count)" }
@@ -295,7 +298,7 @@ jobs:
       - name: Validate the packages again
         shell: powershell
         run: |
-          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
+          ./scripts/build-release.ps1 -WithFidelityFx -WithAgilitySdk -WithMsvcRuntime -WithSdl -WithDxc -Validate (Get-ChildItem out/release/*.zip).FullName -OutDir out/validate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $msis = @(Get-ChildItem out/release/*.msi)
           if ($msis.Count -ne 1) { throw "expected 1 Release MSI installer in out/release, found $($msis.Count)" }

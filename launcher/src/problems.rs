@@ -70,6 +70,41 @@ pub static FIXES: &[Fix] = &[
         rebuild: false,
     },
     Fix {
+        key: "loading_rest",
+        symptom: "High GPU power or fan noise in menus and loading screens",
+        help: "Caps frame rate when no 3D world is on screen (menus, loading screens and full-screen maps) \
+               instead of presenting hundreds of frames per second. Gameplay and benchmarks are never capped.",
+        env: "VICTORYX_LOADING_REST",
+        choices: &[("60 fps cap", "60"), ("30 fps cap", "30"), ("uncapped", "0")],
+        default: "125 fps cap",
+        expert: false,
+        rebuild: false,
+    },
+    Fix {
+        key: "textures_for_screen",
+        symptom: "Sharper in-world screens, signs and vehicle displays (12 GB+ VRAM)",
+        help: "Raises texture streaming distance toward the output/render ratio under DLSS, FSR or XeSS \
+               upscaling while at least 768 MiB of VRAM headroom remains, backing off automatically under \
+               memory pressure.",
+        env: "VICTORYX_TEXTURES_FOR_SCREEN",
+        choices: &[("on", "1")],
+        default: "off",
+        expert: false,
+        rebuild: false,
+    },
+    Fix {
+        key: "rebar_objects",
+        symptom: "Resizable BAR direct GPU buffer uploads (12 GB+ discrete GPUs)",
+        help: "Writes small CPU-updated buffer objects directly into CPU-visible GPU memory over Resizable BAR \
+               instead of staging async DMA copies. Auto enables on discrete GPUs with GPU_UPLOAD and at least \
+               11 GiB of VRAM.",
+        env: "VICTORYX_REBAR_OBJECTS",
+        choices: &[("auto (>=11 GB ReBAR)", "auto"), ("force on", "1")],
+        default: "off",
+        expert: false,
+        rebuild: false,
+    },
+    Fix {
         key: "heap_first_lane",
         symptom: "Heap first lane (AMD)",
         help: "Pixel shaders read their resource index once per wave. On by default on AMD cards, off on \
@@ -161,6 +196,108 @@ pub static FIXES: &[Fix] = &[
         expert: true,
         rebuild: false,
     },
+    Fix {
+        key: "shader_pack",
+        symptom: "AOT DXC shader pack (shader-pack.bin)",
+        help: "Loads ahead-of-time DXC -O3 compiled shaders from shader-pack.bin in the cache folder when \
+               present. Turn off to run every non-replaced shader from the live translator for comparison.",
+        env: "VICTORYX_SHADER_PACK",
+        choices: &[("off", "0")],
+        default: "auto (on)",
+        expert: true,
+        rebuild: false,
+    },
+    Fix {
+        key: "cross_block_remat",
+        symptom: "Cross-block shader register rematerialization",
+        help: "Recomputes cheap exact integer and constant-buffer values past high-pressure shader blocks to \
+               lower peak VGPR occupancy. Turn off to bisect shader translation issues; every shader \
+               re-translates at the next start.",
+        env: "VICTORYX_CROSS_BLOCK_REMAT",
+        choices: &[("off", "0")],
+        default: "on",
+        expert: true,
+        rebuild: true,
+    },
+    Fix {
+        key: "split_mad",
+        symptom: "Split rounded multiply-adds (NVIDIA skin & lighting parity)",
+        help: "Keeps rounded console multiply-adds as separate multiply and add ops so depth and colour passes \
+               agree to the last bit (preventing dark spots on skin and clothing on NVIDIA GPUs). Every shader \
+               re-translates at the next start.",
+        env: "VICTORYX_SPLIT_MAD",
+        choices: &[("on", "1"), ("off", "0")],
+        default: "by card (NVIDIA on)",
+        expert: true,
+        rebuild: true,
+    },
+    Fix {
+        key: "clamp_indirect",
+        symptom: "Sanitize GPU indirect draw & dispatch counts (NVIDIA crash guard)",
+        help: "Copies and sanitizes GPU ExecuteIndirect draw, mesh and counted dispatch arguments in device \
+               scratch memory so unfilled sentinel records cannot halt NVIDIA GPUs (0x887A0006). \"All \
+               dispatches\" also clamps single uncounted compute dispatches.",
+        env: "VICTORYX_CLAMP_INDIRECT",
+        choices: &[("on", "1"), ("all dispatches", "all"), ("off", "0")],
+        default: "auto (NVIDIA on)",
+        expert: true,
+        rebuild: false,
+    },
+    Fix {
+        key: "elide_queue_waits",
+        symptom: "Elide redundant internal queue fence waits",
+        help: "Skips already-completed internal host queue fence waits, coalesces held command-list runs across \
+               satisfied waits and drops GPU-empty write-only lists while preserving fence ordering.",
+        env: "VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS",
+        choices: &[("on", "1")],
+        default: "off",
+        expert: true,
+        rebuild: false,
+    },
+    Fix {
+        key: "vram_adaptive",
+        symptom: "Adaptive distance-band VRAM pressure mip streaming",
+        help: "Requests coarser streamed texture mip levels on distant bands first when VRAM pressure rises, \
+               restoring full detail automatically once memory pressure decays.",
+        env: "VICTORYX_VRAM_ADAPTIVE",
+        choices: &[("off", "0")],
+        default: "on",
+        expert: true,
+        rebuild: false,
+    },
+    Fix {
+        key: "alias_heap_max",
+        symptom: "Split placed alias-pool heaps (WDDM system-RAM spill guard)",
+        help: "Caps each placed alias-pool D3D12 heap so fragmented WDDM video memory does not spill a single \
+               multi-gigabyte heap into system RAM and collapse frame rate.",
+        env: "VICTORYX_ALIAS_HEAP_MAX_MB",
+        choices: &[("256 MB", "256"), ("off (single heap)", "0")],
+        default: "512 MB",
+        expert: true,
+        rebuild: false,
+    },
+    Fix {
+        key: "patch_insertq",
+        symptom: "Native SSE2 thunks for SSE4a insertq (Intel CPUs)",
+        help: "Atomically patches SSE4a insertq sites to RFLAGS- and unwind-preserving native SSE2 thunks on \
+               CPUs without SSE4a (Intel) instead of taking a fault per execution.",
+        env: "VICTORYX_PATCH_INSERTQ",
+        choices: &[("off (emulate)", "0")],
+        default: "on",
+        expert: true,
+        rebuild: false,
+    },
+    Fix {
+        key: "intel_simd",
+        symptom: "AVX2 SIMD texture tiling and audio convolution",
+        help: "Uses bit-exact AVX2 SIMD fast paths for texture tiling/detiling and audio DSP convolution when \
+               supported by the CPU. Turn off to force the scalar reference paths.",
+        env: "VICTORYX_INTEL_SIMD",
+        choices: &[("off (scalar)", "0")],
+        default: "auto (AVX2)",
+        expert: true,
+        rebuild: false,
+    },
 ];
 
 /// The value picked for `fix`, if one of its choices.
@@ -217,5 +354,19 @@ mod tests {
         u.fixes.insert("nonsense".into(), "1".into());
         let a: Vec<_> = active(&u).map(|(f, v)| (f.env, v)).collect();
         assert_eq!(a, vec![("VICTORYX_CORES", "free")]);
+    }
+
+    #[test]
+    fn fix_keys_envs_and_choices_are_unique_and_non_empty() {
+        let mut keys = std::collections::BTreeSet::new();
+        let mut envs = std::collections::BTreeSet::new();
+        for f in FIXES {
+            assert!(!f.key.is_empty() && keys.insert(f.key), "duplicate or empty key: {}", f.key);
+            assert!(!f.env.is_empty() && envs.insert(f.env), "duplicate or empty env: {}", f.env);
+            assert!(!f.choices.is_empty(), "fix {} has no choices", f.key);
+            for (label, val) in f.choices {
+                assert!(!label.is_empty() && !val.is_empty(), "empty choice in {}", f.key);
+            }
+        }
     }
 }

@@ -118,6 +118,7 @@ html.reduce .page-warmup .prep-bar.indet i { animation: none; width: 100%; opaci
 .page-warmup .pack-head .grow { flex: 1 1 236px; min-width: 0; overflow-wrap: anywhere; }
 .page-warmup .pack-head .hstack { max-width: 100%; }
 .page-warmup .pack-head .icon-tile.ok { color: var(--status-ok); background: var(--status-ok-surface); border-color: var(--status-ok-border); }
+.page-warmup .pack-head .icon-tile.warn { color: var(--status-warn); background: rgba(var(--warn-rgb), 0.12); border-color: rgba(var(--warn-rgb), 0.34); }
 .page-warmup .pack-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 18px; }
 .page-warmup .pack-title.ok { color: var(--status-ok); }
 .page-warmup .pack-title.warn { color: var(--status-warn); }
@@ -128,6 +129,7 @@ html.reduce .page-warmup .prep-bar.indet i { animation: none; width: 100%; opaci
 .page-warmup .pack-hint.warn svg { color: var(--status-warn); }
 .page-warmup .pack-bar { position: relative; height: 7px; margin-top: 14px; border-radius: 4px; overflow: hidden; background: rgba(var(--ink-rgb), 0.1); }
 .page-warmup .pack-bar i { position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(90deg, var(--accent-muted), var(--accent-hover)); transform-origin: left; transition: transform 0.25s linear; }
+.page-warmup .pack-bar.dxc i { background: linear-gradient(90deg, rgba(var(--warn-rgb), 0.78), var(--status-warn)); }
 .page-warmup .pack-bar.indet i { width: 38%; animation: wu-pingpong 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate; }
 .page-warmup.wu-still .pack-bar.indet i { animation-play-state: paused; }
 html.reduce .page-warmup .pack-bar i { transition: none; }

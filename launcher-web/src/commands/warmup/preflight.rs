@@ -1,7 +1,7 @@
 //! Pre-flight driver, power-saver, and dedicated GPU VRAM diagnostics:
 //! 1. NVIDIA DRS profile inspection (`0x001ABC0F` shader heap + `0x00198FFF` / `0x00AC8497`
 //!    disabled shader disk-cache check) and one-click UAC elevation (`ShellExecuteExW` `runas`)
-//!    for `revive-runtime.exe nv-profile --mb <1024|2048>`.
+//!    for `revive-runtime.exe nv-profile --mb <1024|2048> --isolate-dxcache`.
 //! 2. Windows Effective Power Mode inspection (`PowerRegisterForEffectivePowerModeNotifications`
 //!    in `powrprof.dll`, `GetSystemPowerStatus`, and active power scheme) to catch plugged-in
 //!    Windows 11 24H2+ Energy Saver CPU clock throttling.
@@ -95,6 +95,10 @@ pub fn recommended_nvidia_heap_mb(usable_vram_bytes: u64) -> u32 {
     }
 }
 
+pub fn nv_profile_args(target_mb: u32) -> String {
+    format!("nv-profile --mb {target_mb} --isolate-dxcache")
+}
+
 /// Pure builder for the `nv_profile` diagnostics JSON block.
 pub fn build_nv_profile_json(
     vendor_id: u32,
@@ -112,6 +116,7 @@ pub fn build_nv_profile_json(
         return json!({
             "applicable": false,
             "configured": null,
+            "needs_cache_fix": false,
             "mb": null,
             "recommended_mb": null,
             "can_fix": false,
@@ -129,39 +134,48 @@ pub fn build_nv_profile_json(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| settings::RUNTIME_EXE.to_owned());
-    let cmd = format!("{cmd_exe} nv-profile --mb {rec_mb}");
+    let cmd = format!("{cmd_exe} {}", nv_profile_args(rec_mb));
     let has_runtime = runtime_exe.is_some_and(Path::is_file);
     let cache_off = probe.is_some_and(|p| p.shader_cache_disabled);
     let cache_warning = cache_off.then(|| {
-        "NVIDIA Shader Cache Size is Disabled in NVIDIA Control Panel — every start recompiles all shaders from scratch. Set Shader Cache Size to Driver Default or 10 GB+.".to_owned()
+        "NVIDIA Shader Cache Size is Disabled in NVIDIA Control Panel — every start recompiles all shaders from scratch. Apply the ReVIve driver profile to configure an isolated unlimited DXCache automatically, or set Shader Cache Size to Driver Default or 10 GB+.".to_owned()
     });
 
     match probe {
-        Some(p) if p.heap_mb.is_some_and(|mb| mb >= 1024) => {
+        Some(p) if p.heap_mb.is_some_and(|mb| mb >= 1024) && !cache_off => {
             let mb = p.heap_mb.unwrap_or(rec_mb);
-            let (tone, detail) = if cache_off {
-                (
-                    "warn",
-                    format!("{mb} MiB heap active, but NVIDIA global Shader Cache Size is Disabled"),
-                )
-            } else {
-                (
-                    "ok",
-                    "ReVIve driver profile active (prevents 0x887A0005 / 0x887A0006 shader-heap crashes)".to_owned(),
-                )
-            };
             json!({
                 "applicable": true,
                 "configured": true,
+                "needs_cache_fix": false,
                 "mb": mb,
                 "recommended_mb": rec_mb,
                 "can_fix": false,
-                "shader_cache_disabled": cache_off,
-                "shader_cache_warning": cache_warning,
-                "tone": tone,
+                "shader_cache_disabled": false,
+                "shader_cache_warning": null,
+                "tone": "ok",
                 "label": format!("{mb} MiB active"),
-                "detail": detail,
+                "detail": "ReVIve driver profile active (prevents 0x887A0005 / 0x887A0006 shader-heap crashes)",
                 "command": null,
+            })
+        }
+        Some(p) if p.heap_mb.is_some_and(|mb| mb >= 1024) => {
+            let mb = p.heap_mb.unwrap_or(rec_mb);
+            json!({
+                "applicable": true,
+                "configured": false,
+                "needs_cache_fix": true,
+                "mb": mb,
+                "recommended_mb": rec_mb,
+                "can_fix": can_elevate && has_runtime,
+                "shader_cache_disabled": true,
+                "shader_cache_warning": cache_warning,
+                "tone": "warn",
+                "label": format!("{mb} MiB heap · DXCache off"),
+                "detail": format!(
+                    "{mb} MiB heap active, but NVIDIA Shader Cache is Disabled — run `{cmd}` as Administrator to enable an isolated DXCache"
+                ),
+                "command": cmd,
             })
         }
         Some(p) => {
@@ -174,6 +188,7 @@ pub fn build_nv_profile_json(
             json!({
                 "applicable": true,
                 "configured": false,
+                "needs_cache_fix": cache_off,
                 "mb": current_mb,
                 "recommended_mb": rec_mb,
                 "can_fix": can_elevate && has_runtime,
@@ -188,6 +203,7 @@ pub fn build_nv_profile_json(
         None => json!({
             "applicable": true,
             "configured": null,
+            "needs_cache_fix": false,
             "mb": null,
             "recommended_mb": rec_mb,
             "can_fix": can_elevate && has_runtime,
@@ -237,7 +253,7 @@ pub fn query_nvidia_drs(runtime_exe: Option<&Path>) -> Option<NvidiaDrsProbe> {
     }
 }
 
-/// Runs `<runtime_exe> nv-profile --mb <target_mb>` via UAC (`ShellExecuteExW` `runas`)
+/// Runs `<runtime_exe> nv-profile --mb <target_mb> --isolate-dxcache` via UAC (`ShellExecuteExW` `runas`)
 /// and waits for the elevated helper process to finish. Must be called outside the state mutex.
 pub fn run_elevated_nv_profile(runtime_exe: &Path, target_mb: u32) -> Result<(), String> {
     if !matches!(target_mb, 1024 | 2048) {
@@ -892,8 +908,9 @@ mod win {
 
     pub fn run_elevated_nv_profile(runtime_exe: &Path, target_mb: u32) -> Result<(), String> {
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+        let args = super::nv_profile_args(target_mb);
         let file_w = wide(&runtime_exe.to_string_lossy());
-        let params_w = wide(&format!("nv-profile --mb {target_mb}"));
+        let params_w = wide(&args);
         let dir_w = runtime_exe
             .parent()
             .map(|d| wide(&d.to_string_lossy()))
@@ -939,7 +956,7 @@ mod win {
         let mut exit_code: u32 = 1;
         if unsafe { GetExitCodeProcess(proc_guard.0, &mut exit_code) }.is_ok() && exit_code != 0 {
             return Err(format!(
-                "{} nv-profile --mb {target_mb} exited with code {exit_code}.",
+                "{} {args} exited with code {exit_code}.",
                 runtime_exe
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1414,13 +1431,17 @@ mod tests {
             }),
             true,
         );
+        assert_eq!(nv_profile_args(2048), "nv-profile --mb 2048 --isolate-dxcache");
+        assert_eq!(nv_profile_args(1024), "nv-profile --mb 1024 --isolate-dxcache");
+
         assert_eq!(v["applicable"], true);
         assert_eq!(v["configured"], false);
+        assert_eq!(v["needs_cache_fix"], false);
         assert_eq!(v["mb"], 512);
         assert_eq!(v["recommended_mb"], 2048);
         assert_eq!(v["can_fix"], true);
         assert_eq!(v["tone"], "warn");
-        assert!(v["command"].as_str().unwrap().ends_with("nv-profile --mb 2048"));
+        assert!(v["command"].as_str().unwrap().ends_with("nv-profile --mb 2048 --isolate-dxcache"));
 
         // Configured 2048 MiB with shader cache enabled: ok.
         let ok_v = build_nv_profile_json(
@@ -1434,11 +1455,12 @@ mod tests {
             true,
         );
         assert_eq!(ok_v["configured"], true);
+        assert_eq!(ok_v["needs_cache_fix"], false);
         assert_eq!(ok_v["tone"], "ok");
         assert_eq!(ok_v["can_fix"], false);
         assert!(ok_v["shader_cache_warning"].is_null());
 
-        // Configured 2048 MiB, but NVIDIA global Shader Cache Size = Disabled: warns!
+        // Configured 2048 MiB, but NVIDIA global Shader Cache Size = Disabled: warns and offers one-click fix!
         let off_v = build_nv_profile_json(
             hw::VENDOR_NVIDIA,
             12 * hw::GIB,
@@ -1449,14 +1471,34 @@ mod tests {
             }),
             true,
         );
-        assert_eq!(off_v["configured"], true);
+        assert_eq!(off_v["configured"], false);
+        assert_eq!(off_v["needs_cache_fix"], true);
+        assert_eq!(off_v["can_fix"], true);
         assert_eq!(off_v["shader_cache_disabled"], true);
         assert_eq!(off_v["tone"], "warn");
         assert!(off_v["shader_cache_warning"].as_str().unwrap().contains("Disabled"));
+        assert!(off_v["command"].as_str().unwrap().ends_with("nv-profile --mb 2048 --isolate-dxcache"));
+
+        // Without UAC elevation capability or runtime exe, can_fix is false even when cache is disabled.
+        let off_no_elev = build_nv_profile_json(
+            hw::VENDOR_NVIDIA,
+            6 * hw::GIB,
+            Some(&exe),
+            Some(NvidiaDrsProbe {
+                heap_mb: Some(1024),
+                shader_cache_disabled: true,
+            }),
+            false,
+        );
+        assert_eq!(off_no_elev["configured"], false);
+        assert_eq!(off_no_elev["needs_cache_fix"], true);
+        assert_eq!(off_no_elev["can_fix"], false);
+        assert!(off_no_elev["command"].as_str().unwrap().ends_with("nv-profile --mb 1024 --isolate-dxcache"));
 
         // AMD GPU: not needed.
         let amd = build_nv_profile_json(hw::VENDOR_AMD, 16 * hw::GIB, Some(&exe), None, true);
         assert_eq!(amd["applicable"], false);
+        assert_eq!(amd["needs_cache_fix"], false);
         assert_eq!(amd["tone"], "ok");
     }
 

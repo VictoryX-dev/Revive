@@ -3,7 +3,7 @@
 #   <OutDir>\fidelityfx\  the four AMD FidelityFX DLLs and LICENSE-AMD-FidelityFX.md
 #   <OutDir>\agility\     the unpacked Microsoft.Direct3D.D3D12 NuGet package
 #   <OutDir>\sdl3\        SDL3.dll and LICENSE.txt from the official SDL3 win32-x64 release
-#   <OutDir>\dxc\         dxc.exe, dxcompiler.dll and dxil.dll (pinned DirectXShaderCompiler)
+#   <OutDir>\dxc\         dxc.exe, dxcompiler.dll, dxil.dll and LICENSE-DXC.txt (pinned DirectXShaderCompiler)
 # Every file is checked against packaging\third-party.txt (SHA-256) before it
 # is used; package.ps1 then checks the Authenticode signatures (AMD, Microsoft)
 # and the Agility SDK version. Nothing is kept in the repository.
@@ -22,7 +22,7 @@
 #   -DxcUrl          $env:DXC_URL, default Microsoft DirectXShaderCompiler
 #                    v1.8.2502 (dxc_2025_02_20.zip).
 # Prints the folders/paths; with $env:GITHUB_OUTPUT also as step outputs
-# fidelityfx_dir, agility_dir, sdl_dir and dxc_exe. Exit 1 on any failure.
+# fidelityfx_dir, agility_dir, sdl_dir, dxc_dir and dxc_exe. Exit 1 on any failure.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutDir,
@@ -107,16 +107,19 @@ $dxcBin = Join-Path $dxcRaw 'bin\x64'
 foreach ($f in 'dxc.exe', 'dxcompiler.dll', 'dxil.dll') {
     Copy-Item (Get-Pinned 'dxc' $dxcBin $f) (Join-Path $dxc $f)
 }
+Copy-Item (Get-Pinned 'dxc' $dxcRaw 'LICENSE-LLVM.txt') (Join-Path $dxc 'LICENSE-DXC.txt')
 $dxcExe = Join-Path $dxc 'dxc.exe'
 
 Remove-Item -Recurse -Force $work
 "fidelityfx_dir=$ffx"
 "agility_dir=$agility"
 "sdl_dir=$sdl"
+"dxc_dir=$dxc"
 "dxc_exe=$dxcExe"
 if ($env:GITHUB_OUTPUT) {
     Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "fidelityfx_dir=$ffx"
     Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "agility_dir=$agility"
     Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "sdl_dir=$sdl"
+    Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "dxc_dir=$dxc"
     Add-Content -Encoding utf8 $env:GITHUB_OUTPUT "dxc_exe=$dxcExe"
 }

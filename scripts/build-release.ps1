@@ -57,6 +57,9 @@ param(
     # SDL3's gamepad library beside revive-runtime.exe (package.ps1 -WithSdl).
     [switch]$WithSdl,
     [string]$SdlDir = $env:VICTORYX_SDL_DIR,
+    # Microsoft's DirectXShaderCompiler beside revive-runtime.exe (package.ps1 -WithDxc).
+    [switch]$WithDxc,
+    [string]$DxcDir = $env:VICTORYX_DXC_DIR,
     # Require the notice files (NOTICE, CREDITS.md, THIRD_PARTY_NOTICES.md) at
     # the repository root: for builds that publish.
     [switch]$RequireNotices,
@@ -96,6 +99,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Fail 'cargo is not
 if (-not $Validate -and $WithFidelityFx -and -not $FidelityFxDir) { Fail '-WithFidelityFx needs -FidelityFxDir (or VICTORYX_FIDELITYFX_DIR)' 2 }
 if (-not $Validate -and $WithAgilitySdk -and -not $AgilitySdkDir) { Fail '-WithAgilitySdk needs -AgilitySdkDir (or VICTORYX_AGILITY_SDK)' 2 }
 if (-not $Validate -and $WithSdl -and -not $SdlDir) { Fail '-WithSdl needs -SdlDir (or VICTORYX_SDL_DIR)' 2 }
+if (-not $Validate -and $WithDxc -and -not $DxcDir) { Fail '-WithDxc needs -DxcDir (or VICTORYX_DXC_DIR)' 2 }
 if ($RunNumber -lt 0) { Fail '-RunNumber must be 0 or more' 2 }
 
 $commit = (git rev-parse --short HEAD).Trim()
@@ -152,7 +156,7 @@ foreach ($line in Get-Content -Encoding UTF8 $allowFile) {
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility, [bool]$expectMsvc, [bool]$expectSdl, [bool]$expectShaders) {
+function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility, [bool]$expectMsvc, [bool]$expectSdl, [bool]$expectShaders, [bool]$expectDxc = $false) {
     $name = [IO.Path]::GetFileNameWithoutExtension($zip)
     $bad = @()
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
@@ -183,6 +187,11 @@ function Test-Package([string]$zip, [bool]$expectFfx, [bool]$expectAgility, [boo
         if ($expectMsvc -ne (Test-Path (Join-Path $dir 'vcruntime140.dll'))) { Fail "$([IO.Path]::GetFileName($zip)): MSVC runtime present=$(-not $expectMsvc), asked=$expectMsvc" }
         if ($expectSdl -ne (Test-Path (Join-Path $dir 'SDL3.dll'))) { Fail "$([IO.Path]::GetFileName($zip)): SDL3.dll present=$(-not $expectSdl), asked=$expectSdl" }
         if ($expectShaders -ne (Test-Path (Join-Path $dir 'shader-replace'))) { Fail "$([IO.Path]::GetFileName($zip)): shader-replace present=$(-not $expectShaders), asked=$expectShaders" }
+        foreach ($dxcFile in 'dxc.exe', 'dxcompiler.dll', 'dxil.dll', 'LICENSE-DXC.txt') {
+            if ($expectDxc -ne (Test-Path (Join-Path $dir $dxcFile))) {
+                Fail "$([IO.Path]::GetFileName($zip)): $dxcFile present=$(-not $expectDxc), asked=$expectDxc"
+            }
+        }
         if ($expectFfx -and -not (Test-Path (Join-Path $dir 'fidelityfx\LICENSE-AMD-FidelityFX.md'))) { Fail 'the FidelityFX DLLs ship without their licence' }
         if ($expectAgility -and -not (Test-Path (Join-Path $dir 'D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt'))) { Fail 'the Agility SDK ships without its licence' }
         if ($expectSdl -and -not (Test-Path (Join-Path $dir 'LICENSE-SDL3.txt'))) { Fail 'SDL3.dll ships without LICENSE-SDL3.txt' }
@@ -218,7 +227,7 @@ if ($Validate) {
         $zc = [regex]::Match([IO.Path]::GetFileNameWithoutExtension($z), '-([0-9a-f]{7,12})$')
         if ($zc.Success) { $commit = $zc.Groups[1].Value }
         Step "Validate $(Split-Path $z -Leaf)"
-        Test-Package (Resolve-Path $z).Path ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk) ([bool]$WithMsvcRuntime) ([bool]$WithSdl) $expectShaders
+        Test-Package (Resolve-Path $z).Path ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk) ([bool]$WithMsvcRuntime) ([bool]$WithSdl) $expectShaders ([bool]$WithDxc)
     }
     $summary | ForEach-Object { $_ }
     exit 0
@@ -248,6 +257,7 @@ foreach ($c in $configs) {
     if ($shaders) { $pkg.ShaderReplaceDir = $shaders }
     if ($WithMsvcRuntime) { $pkg.WithMsvcRuntime = $true }
     if ($WithSdl) { $pkg.WithSdl = $true; $pkg.SdlDir = $SdlDir }
+    if ($WithDxc) { $pkg.WithDxc = $true; $pkg.DxcDir = $DxcDir }
     # Its own process: package.ps1 stops on the first error with 'Stop'.
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'package.ps1'))
     foreach ($k in $pkg.Keys) {
@@ -260,7 +270,7 @@ foreach ($c in $configs) {
     # The unzipped folder package.ps1 leaves beside the ZIP is not a release artifact.
     Remove-Item -Recurse -Force (Join-Path $OutDir $name)
     Step "Validate $name.zip"
-    Test-Package $zip ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk) ([bool]$WithMsvcRuntime) ([bool]$WithSdl) $expectShaders
+    Test-Package $zip ([bool]$WithFidelityFx) ([bool]$WithAgilitySdk) ([bool]$WithMsvcRuntime) ([bool]$WithSdl) $expectShaders ([bool]$WithDxc)
     $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
     Set-Content -Encoding ascii "$zip.sha256" "$sha  $name.zip"
     $zips += [pscustomobject]@{ Name = "$name.zip"; Sha = $sha; Bytes = (Get-Item $zip).Length }

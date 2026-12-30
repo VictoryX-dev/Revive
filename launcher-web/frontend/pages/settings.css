@@ -96,3 +96,52 @@
 .tune-changes li span:first-child { flex: 1 1 110px; }
 .tune-changes b { color: var(--text-primary); }
 .tune-why li { padding: 2px 0; font-size: 12.5px; line-height: 1.45; color: var(--text-secondary); }
+
+/* One-click Upscaler & Frame-Gen SDK bar. */
+.sdk-card {
+  margin-top: 14px; padding: 13px 16px; border: 1px solid var(--border-default);
+  border-radius: 6px; background: rgba(var(--ink-rgb), 0.028);
+}
+.sdk-head { gap: 10px; margin-bottom: 9px; }
+.sdk-head .grow { flex: 1 1 200px; min-width: 0; }
+.sdk-sub { font-size: 12px; margin-top: 1px; }
+.sdk-list { display: flex; flex-direction: column; gap: 6px; }
+.sdk-item {
+  padding: 8px 11px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);
+  background: rgba(var(--canvas-rgb), 0.34); transition: border-color 0.2s, background 0.2s;
+}
+.sdk-item.is-ok { border-color: rgba(var(--ok-rgb), 0.22); }
+.sdk-item.is-active {
+  border-color: var(--accent-border);
+  background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.08), rgba(var(--canvas-rgb), 0.42));
+}
+.sdk-row { justify-content: space-between; align-items: center; gap: 12px; flex-wrap: nowrap; }
+.sdk-info { flex: 1; min-width: 0; }
+.sdk-title-line { gap: 7px; flex-wrap: wrap; }
+.sdk-name { font: 600 13.3px/1.3 var(--font-semi); color: var(--text-primary); }
+.sdk-ver {
+  font-size: 11.3px; color: var(--text-muted); padding: 1px 6px; border-radius: 3px;
+  background: rgba(var(--ink-rgb), 0.05); border: 1px solid var(--border-subtle);
+}
+.sdk-feat { font-size: 12.2px; }
+.sdk-note { font-size: 11.8px; margin-top: 3px; line-height: 1.4; }
+.sdk-ctl { flex: none; display: flex; align-items: center; gap: 8px; }
+.sdk-badge.ok {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px;
+  border-radius: 4px; font: 600 11.8px/1 var(--font-semi); color: var(--status-ok);
+  background: var(--status-ok-surface); border: 1px solid var(--status-ok-border); white-space: nowrap;
+}
+.sdk-prog-wrap { margin-top: 8px; }
+.sdk-bar {
+  height: 5px; border-radius: 3px; background: rgba(var(--ink-rgb), 0.11);
+  overflow: hidden; position: relative;
+}
+.sdk-bar i {
+  display: block; height: 100%; border-radius: 3px; background: var(--accent);
+  box-shadow: 0 0 10px var(--accent-glow); transition: width 0.35s var(--ease);
+}
+.sdk-bar i.indet {
+  position: absolute; inset: 0; width: 35% !important; animation: indet 1.2s ease-in-out infinite;
+}
+.sdk-meta { margin-top: 5px; font-size: 11.5px; gap: 8px; }
+@media (max-width: 780px) { .sdk-row { flex-wrap: wrap; } }

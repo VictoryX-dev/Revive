@@ -782,6 +782,7 @@ pub(crate) fn apply_tune(c: &mut Core) -> Result<(), String> {
 }
 
 pub fn view(c: &mut Core) -> Value {
+    c.poll_sdk_install();
     let data = c.data_dir();
     c.game_page.refresh(&data);
     let rec_p = c.recommended_profile();
@@ -821,11 +822,13 @@ pub fn view(c: &mut Core) -> Value {
         })
         .collect();
     let total: usize = (0..CATEGORIES.len()).map(|i| category_changes(c, i)).sum();
+    let sdk_downloads = c.sdk_bundles_view();
     json!({
         "dirty": c.game_page.dirty(),
         "running": c.running(),
         "native_controls": native_controls_available(c),
         "provider_ready": native_provider_ready(c),
+        "sdk_downloads": sdk_downloads,
         "tune": tune_view(c),
         "profiles": {
             "recommended": null,
@@ -960,9 +963,30 @@ pub fn set(c: &mut Core, key: &str, value: &str) -> Result<(), String> {
                 Own::PlainBackground => u.plain_background = on(),
             }
         }
+        "sdk" => match k {
+            "install" => c.start_sdk_install(value)?,
+            "cancel" => c.cancel_sdk_install(),
+            _ => return Err("unknown sdk action".into()),
+        },
         _ => return Err("bad key".into()),
     }
     Ok(())
+}
+
+#[tauri::command(async)]
+pub fn settings_install_sdk(app: State<App>, h: AppHandle, kind: String) -> Result<Value, String> {
+    with(&app, &h, |c| {
+        c.start_sdk_install(&kind)?;
+        Ok(view(c))
+    })
+}
+
+#[tauri::command(async)]
+pub fn settings_cancel_sdk(app: State<App>, h: AppHandle) -> Value {
+    with(&app, &h, |c| {
+        c.cancel_sdk_install();
+        view(c)
+    })
 }
 
 #[tauri::command(async)]
@@ -1165,5 +1189,65 @@ mod tests {
             assert_eq!(PromptsChoice::ALL.iter().find(|x| prompts_word(**x) == prompts_word(p)), Some(&p));
         }
         assert_eq!(DisplayChoice::ALL.len(), 4);
+    }
+
+    #[test]
+    fn settings_view_includes_sdk_downloads_schema_and_sdk_commands() {
+        let root = std::env::temp_dir().join(format!("revive-settings-sdk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let appdata = root.join("appdata");
+        std::fs::create_dir_all(&appdata).unwrap();
+
+        let user = UserSettings {
+            game_data_dir: Some(root.join("data")),
+            game_cache_dir: Some(root.join("cache")),
+            ..Default::default()
+        };
+        let mut c = Core::for_test(crate::hw::tests::owner_pc(), user, &appdata);
+        let v = view(&mut c);
+        let sdks = &v["sdk_downloads"];
+        assert_eq!(sdks["gpu_vendor"], "amd");
+        assert_eq!(sdks["running"], false);
+        assert_eq!(sdks["busy"], false);
+        assert_eq!(sdks["job"]["active"], false);
+        assert_eq!(sdks["job"]["phase"], "idle");
+        assert!(sdks["job"]["bytes_done"].is_u64());
+        assert!(sdks["job"]["bytes_total"].is_u64());
+        assert!(sdks["job"]["step_label"].is_string());
+
+        let bundles = sdks["bundles"].as_array().unwrap();
+        assert_eq!(bundles.len(), 5);
+        let by_kind = |k: &str| bundles.iter().find(|b| b["kind"] == k).unwrap();
+
+        // On AMD (owner_pc), FidelityFX & XeSS are relevant; FidelityFX is recommended; DLSS is hidden until all_cards.
+        assert_eq!(by_kind("dlss")["relevant"], false);
+        assert_eq!(by_kind("dlss")["install_label"], "Install DLSS 4");
+        assert_eq!(by_kind("xess")["relevant"], true);
+        assert_eq!(by_kind("xess")["install_label"], "Install XeSS 3");
+        assert_eq!(by_kind("fidelityfx")["relevant"], true);
+        assert_eq!(by_kind("fidelityfx")["recommended"], true);
+        assert_eq!(by_kind("fidelityfx")["install_label"], "Install FidelityFX");
+        assert_eq!(by_kind("agility")["upscaler"], false);
+        assert_eq!(by_kind("sdl3")["upscaler"], false);
+
+        // Enabling `o:all_cards` makes DLSS relevant in `settings_view`.
+        set(&mut c, "o:all_cards", "true").unwrap();
+        let v2 = view(&mut c);
+        assert_eq!(
+            v2["sdk_downloads"]["bundles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["kind"] == "dlss")
+                .unwrap()["relevant"],
+            true
+        );
+
+        // `sdk:cancel` is a valid no-op when idle; unknown sdk keys/bundles return errors.
+        set(&mut c, "sdk:cancel", "").unwrap();
+        assert!(set(&mut c, "sdk:install", "unknown-sdk").is_err());
+        assert!(set(&mut c, "sdk:bogus", "").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

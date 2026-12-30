@@ -206,6 +206,7 @@ pub struct Core {
     pub import_started: bool,
     pub game_info: Option<(PathBuf, crate::gameinfo::GameInfo)>,
     pub updater: crate::update::Updater,
+    pub sdk_installer: crate::sdk_install::SdkInstaller,
     pub runs: Listed<Vec<crate::runs::Run>>,
     pub mods: Listed<Vec<crate::mods::ModFile>>,
     pub saves: Listed<(Vec<crate::saves::Entry>, Vec<crate::saves::Backup>)>,
@@ -264,6 +265,7 @@ impl Core {
             import_started: false,
             game_info: None,
             updater,
+            sdk_installer: Default::default(),
             runs: Listed::default(),
             mods: Listed::default(),
             saves: Listed::default(),
@@ -431,6 +433,9 @@ impl Core {
         }
         if self.copying() {
             blockers.push("Wait for the file copy to finish.".into());
+        }
+        if self.sdk_installer.is_active() {
+            blockers.push("Wait for the SDK installation to finish or cancel it.".into());
         }
         blockers
     }
@@ -702,6 +707,7 @@ impl Core {
             self.import_started = false;
             self.user.import_offer_answered = true;
         }
+        self.poll_sdk_install();
     }
 
     pub fn start_copy(&mut self, what: &str, items: Vec<CopyItem>) {
@@ -911,6 +917,273 @@ impl Core {
             Err(e) => self.say(format!("Report zip not written: {e}"), "err"),
         }
     }
+
+    // --- One-click official vendor SDK & DLL installer --------------------------------------
+
+    pub fn runtime_dir(&self) -> Option<PathBuf> {
+        self.d
+            .facts
+            .paths
+            .runtime_exe
+            .as_deref()
+            .filter(|p| p.is_file())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    }
+
+    pub fn poll_sdk_install(&mut self) {
+        if let Some(outcome) = self.sdk_installer.poll_completed() {
+            let appdata = settings::local_appdata();
+            self.apply_sdk_outcome(outcome, &appdata, true);
+        }
+    }
+
+    pub(crate) fn apply_sdk_outcome(
+        &mut self,
+        outcome: crate::sdk_install::SdkOutcome,
+        local_appdata: &Path,
+        save_to_disk: bool,
+    ) {
+        match outcome {
+            crate::sdk_install::SdkOutcome::Installed {
+                kind,
+                target_dir,
+                used_fallback,
+            } => {
+                if used_fallback {
+                    match kind {
+                        crate::sdk_install::SdkKind::Dlss => self.user.dlss_dir = Some(target_dir),
+                        crate::sdk_install::SdkKind::Xess => self.user.xess_dir = Some(target_dir),
+                        crate::sdk_install::SdkKind::FidelityFx => self.user.fidelityfx_dir = Some(target_dir),
+                        crate::sdk_install::SdkKind::Agility | crate::sdk_install::SdkKind::Sdl3 => {}
+                    }
+                    if save_to_disk {
+                        self.persist();
+                    }
+                } else if let Some(fb) = crate::sdk_install::fallback_sdk_dir(local_appdata, kind) {
+                    let slot = match kind {
+                        crate::sdk_install::SdkKind::Dlss => Some(&mut self.user.dlss_dir),
+                        crate::sdk_install::SdkKind::Xess => Some(&mut self.user.xess_dir),
+                        crate::sdk_install::SdkKind::FidelityFx => Some(&mut self.user.fidelityfx_dir),
+                        crate::sdk_install::SdkKind::Agility | crate::sdk_install::SdkKind::Sdl3 => None,
+                    };
+                    if let Some(slot) = slot
+                        && slot.as_deref() == Some(fb.as_path())
+                    {
+                        *slot = None;
+                        if save_to_disk {
+                            self.persist();
+                        }
+                    }
+                }
+                self.rederive();
+                self.say(format!("Installed {}.", kind.toast_name()), "ok");
+            }
+            crate::sdk_install::SdkOutcome::Cancelled { kind } => {
+                self.say(format!("Cancelled {} download.", kind.name()), "info");
+            }
+            crate::sdk_install::SdkOutcome::Failed { kind, error } => {
+                self.say(format!("{} install failed: {error}", kind.name()), "err");
+            }
+        }
+    }
+
+    pub fn sdk_bundles_view(&mut self) -> serde_json::Value {
+        let local_appdata = settings::local_appdata();
+        self.poll_sdk_install();
+        self.sdk_bundles_view_in(&local_appdata)
+    }
+
+    pub(crate) fn sdk_bundles_view_in(&mut self, local_appdata: &Path) -> serde_json::Value {
+        use crate::sdk_install::{SdkKind, fallback_sdk_dir, inspect_installed, resolve_target_dir};
+
+        let runtime_dir = self.runtime_dir();
+        let vendor_id = self.hw.gpu().map_or(self.game_page.vendor, |g| g.vendor_id);
+        let gpu_vendor = match vendor_id {
+            hw::VENDOR_NVIDIA => "nvidia",
+            hw::VENDOR_AMD => "amd",
+            hw::VENDOR_INTEL => "intel",
+            _ => "other",
+        };
+        let chosen_up = self.game_page.value("upscaler");
+        let chosen_fg = self.game_page.value("frame_generator");
+        let job = self.sdk_installer.snapshot();
+        let global_blocked = if self.running() {
+            Some("Close the game before installing SDK files.")
+        } else if self.preparing() {
+            Some("Wait for pipeline preparation to finish before installing SDK files.")
+        } else if job.active {
+            Some("Wait for the active SDK download to finish.")
+        } else {
+            None
+        };
+
+        let bundles: Vec<serde_json::Value> = SdkKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let (active_dir, configured_dir) = match kind {
+                    SdkKind::Dlss => (self.d.facts.paths.dlss_dir.clone(), self.user.dlss_dir.as_deref()),
+                    SdkKind::Xess => (self.d.facts.paths.xess_dir.clone(), self.user.xess_dir.as_deref()),
+                    SdkKind::FidelityFx => (
+                        self.d.facts.paths.fidelityfx_dir.clone(),
+                        self.user.fidelityfx_dir.as_deref(),
+                    ),
+                    SdkKind::Agility => (
+                        runtime_dir.as_deref().map(|r| r.join("D3D12")).filter(|d| d.is_dir()),
+                        None,
+                    ),
+                    SdkKind::Sdl3 => (runtime_dir.clone().filter(|d| d.is_dir()), None),
+                };
+                let (present, missing) = inspect_installed(kind, active_dir.as_deref());
+                let installed = missing.is_empty();
+                let partial = !installed && !present.is_empty();
+                let target_res = resolve_target_dir(
+                    kind,
+                    runtime_dir.as_deref(),
+                    local_appdata,
+                    configured_dir,
+                );
+                let (target_dir, uses_fallback, target_err) = match target_res {
+                    Ok(res) => (Some(res.dir.display().to_string()), res.used_fallback, None),
+                    Err(err) => (None, false, Some(err)),
+                };
+                let installed_in_fallback = active_dir.as_ref().is_some_and(|d| {
+                    fallback_sdk_dir(local_appdata, kind).is_some_and(|fb| fb == *d)
+                });
+                let relevant = match kind {
+                    SdkKind::Dlss => {
+                        vendor_id == hw::VENDOR_NVIDIA
+                            || vendor_id == 0
+                            || self.game_page.all_cards
+                            || chosen_up == "dlss"
+                            || chosen_fg == "dlss"
+                    }
+                    SdkKind::Xess | SdkKind::FidelityFx | SdkKind::Agility | SdkKind::Sdl3 => true,
+                };
+                let recommended = match kind {
+                    SdkKind::Dlss => vendor_id == hw::VENDOR_NVIDIA,
+                    SdkKind::FidelityFx => vendor_id == hw::VENDOR_AMD,
+                    SdkKind::Xess => vendor_id == hw::VENDOR_INTEL,
+                    SdkKind::Agility | SdkKind::Sdl3 => false,
+                };
+                let blocked_reason = global_blocked
+                    .map(str::to_owned)
+                    .or_else(|| target_err.clone());
+                serde_json::json!({
+                    "kind": kind.id(),
+                    "name": kind.name(),
+                    "version": kind.version(),
+                    "title": format!("{} {}", kind.name(), kind.version()),
+                    "features": kind.features(),
+                    "install_label": kind.install_label(),
+                    "vendor": kind.vendor(),
+                    "source": kind.source_label(),
+                    "source_url": kind.source_url(),
+                    "upscaler": kind.is_upscaler(),
+                    "relevant": relevant,
+                    "recommended": recommended,
+                    "installed": installed,
+                    "partial": partial,
+                    "can_install": blocked_reason.is_none(),
+                    "blocked_reason": blocked_reason,
+                    "active_dir": active_dir.as_ref().map(|p| p.display().to_string()),
+                    "target_dir": target_dir,
+                    "uses_fallback": if installed { installed_in_fallback } else { uses_fallback },
+                    "required_dlls": kind.required_dlls(),
+                    "present_dlls": present,
+                    "missing_dlls": missing,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "gpu_vendor": gpu_vendor,
+            "all_cards": self.game_page.all_cards,
+            "running": self.running(),
+            "busy": job.active,
+            "blocked": global_blocked,
+            "runtime_dir": runtime_dir.as_ref().map(|p| p.display().to_string()),
+            "job": job.to_json(),
+            "bundles": bundles,
+        })
+    }
+
+    pub fn start_sdk_install(&mut self, kind_str: &str) -> Result<(), String> {
+        self.poll_sdk_install();
+        let kind = crate::sdk_install::SdkKind::parse(kind_str)
+            .ok_or_else(|| format!("Unknown SDK bundle: {kind_str}"))?;
+        if self.running() {
+            return Err("Close the game before installing SDK files.".into());
+        }
+        if self.preparing() {
+            return Err("Wait for pipeline preparation to finish before installing SDK files.".into());
+        }
+        if self.sdk_installer.is_active() {
+            return Err("Another SDK download is already in progress.".into());
+        }
+        let configured = match kind {
+            crate::sdk_install::SdkKind::Dlss => self.user.dlss_dir.as_deref(),
+            crate::sdk_install::SdkKind::Xess => self.user.xess_dir.as_deref(),
+            crate::sdk_install::SdkKind::FidelityFx => self.user.fidelityfx_dir.as_deref(),
+            crate::sdk_install::SdkKind::Agility | crate::sdk_install::SdkKind::Sdl3 => None,
+        };
+        let target = crate::sdk_install::resolve_target_dir(
+            kind,
+            self.runtime_dir().as_deref(),
+            &settings::local_appdata(),
+            configured,
+        )?;
+        self.preparation.disarm_play();
+        self.sdk_installer.start(kind, target, self.wake.clone())
+    }
+
+    pub fn cancel_sdk_install(&mut self) {
+        self.sdk_installer.cancel();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(hw: HardwareInfo, user: UserSettings, local_appdata: &Path) -> Self {
+        let mut state = State::default();
+        let mut hashes = HashCache::default();
+        let effective = effective_user_with_isolated_cache(&user, local_appdata);
+        let d = session::derive(&hw, &effective, &mut state, &mut hashes);
+        let mut game_page = crate::gamepage::GamePage::default();
+        game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
+        Core {
+            saved: toml::to_string(&user).unwrap_or_default(),
+            guide_at_start: false,
+            hw,
+            user,
+            state,
+            hashes,
+            d,
+            wake: crate::process::no_wake(),
+            preparation: Default::default(),
+            preparation_stats_pending: false,
+            catalogue_in_play: Default::default(),
+            game: None,
+            game_log: Vec::new(),
+            game_log_file: None,
+            game_exit: None,
+            closing: None,
+            toasts: Vec::new(),
+            runtimes: Vec::new(),
+            cleared_extra: None,
+            install_folder: None,
+            copy: None,
+            game_page,
+            import_offer: false,
+            import_started: false,
+            game_info: None,
+            updater: Default::default(),
+            sdk_installer: Default::default(),
+            runs: Listed::default(),
+            mods: Listed::default(),
+            saves: Listed::default(),
+            cache_stats: Arc::default(),
+            cache_counting: Arc::default(),
+        }
+    }
 }
 
 pub fn exit_text(code: Option<i32>) -> String {
@@ -1028,6 +1301,132 @@ fn prepared_play_detects_missing_and_same_size_settings_changes() {
     assert_ne!(settings_stamp(path.clone()).unwrap(), first);
     std::fs::remove_file(&path).unwrap();
     assert_ne!(settings_stamp(path).unwrap(), first);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn sdk_install_refuses_while_game_is_running_and_updates_paths_on_completion() {
+    use crate::sdk_install::{SdkKind, SdkOutcome, fallback_sdk_dir};
+
+    let root = std::env::temp_dir().join(format!("revive-core-sdk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let appdata = root.join("appdata");
+    let rt_dir = root.join("pkg");
+    std::fs::create_dir_all(&appdata).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let rt_exe = rt_dir.join(settings::RUNTIME_EXE);
+    // Write a non-executable placeholder so `session::derive` does not spawn it cleanly, or a tiny batch/stub:
+    // `runtime_version` runs `--version` and ignores failures cleanly when not an exe.
+    std::fs::write(&rt_exe, b"stub").unwrap();
+
+    let mut hw = crate::hw::tests::owner_pc();
+    hw.gpus = vec![crate::hw::tests::gpu(
+        0,
+        "NVIDIA GeForce RTX 4080",
+        hw::VENDOR_NVIDIA,
+        0x2704,
+        16.0,
+        Some(0),
+    )];
+    hw.selected_gpu = hw::select_gpu(&hw.gpus);
+
+    let user = UserSettings {
+        runtime_exe: Some(rt_exe),
+        game_data_dir: Some(root.join("data")),
+        game_cache_dir: Some(root.join("cache")),
+        ..Default::default()
+    };
+    let mut c = Core::for_test(hw, user, &appdata);
+
+    let initial = c.sdk_bundles_view_in(&appdata);
+    assert_eq!(initial["gpu_vendor"], "nvidia");
+    assert_eq!(initial["running"], false);
+    assert_eq!(initial["bundles"].as_array().unwrap().len(), 5);
+    assert_eq!(initial["bundles"][0]["kind"], "dlss");
+    assert_eq!(initial["bundles"][0]["relevant"], true);
+    assert_eq!(initial["bundles"][0]["recommended"], true);
+    assert_eq!(initial["bundles"][0]["installed"], false);
+    assert_eq!(initial["bundles"][0]["can_install"], true);
+
+    // Unknown SDK bundle is rejected immediately.
+    assert!(c.start_sdk_install("nonexistent").is_err());
+
+    // Simulate a running game process and verify SDK installs are refused.
+    let running = crate::process::spawn(
+        crate::process::Spec {
+            program: Path::new(r"C:\Windows\System32\cmd.exe"),
+            args: &["/C".to_owned(), "ping -n 30 127.0.0.1 >nul".to_owned()],
+            workdir: None,
+            env: &std::collections::BTreeMap::new(),
+            kill_on_close: true,
+            log_file: None,
+        },
+        crate::process::no_wake(),
+    )
+    .unwrap();
+    c.game = Some(running);
+    assert!(c.running());
+    let err = c.start_sdk_install("dlss").unwrap_err();
+    assert!(err.contains("Close the game"), "{err}");
+    let while_running = c.sdk_bundles_view_in(&appdata);
+    assert_eq!(while_running["running"], true);
+    for b in while_running["bundles"].as_array().unwrap() {
+        assert_eq!(b["can_install"], false);
+    }
+    if let Some(g) = c.game.take() {
+        g.cancel();
+    }
+
+    // Fallback completion sets user.dlss_dir, rederives facts.dlss = true, and pushes toast.
+    let fb_dlss = fallback_sdk_dir(&appdata, SdkKind::Dlss).unwrap();
+    std::fs::create_dir_all(&fb_dlss).unwrap();
+    for dll in SdkKind::Dlss.required_dlls() {
+        std::fs::write(fb_dlss.join(dll), b"dll").unwrap();
+    }
+    c.sdk_installer.inject_completed_for_test(SdkOutcome::Installed {
+        kind: SdkKind::Dlss,
+        target_dir: fb_dlss.clone(),
+        used_fallback: true,
+    });
+    let outcome = c.sdk_installer.poll_completed().unwrap();
+    assert!(c.sdk_installer.poll_completed().is_none());
+    c.apply_sdk_outcome(outcome, &appdata, false);
+    assert_eq!(c.user.dlss_dir.as_deref(), Some(fb_dlss.as_path()));
+    assert!(c.d.facts.dlss);
+    assert_eq!(
+        c.toasts.last().map(|t| (t.text.as_str(), t.kind)),
+        Some(("Installed NVIDIA DLSS 4 (v310.9.16).", "ok"))
+    );
+    let after_dlss = c.sdk_bundles_view_in(&appdata);
+    assert_eq!(after_dlss["bundles"][0]["installed"], true);
+    assert_eq!(after_dlss["bundles"][0]["uses_fallback"], true);
+
+    // Primary runtime_dir completion with unset user.xess_dir discovers <runtime_dir>\xess cleanly.
+    let rt_xess = rt_dir.join("xess");
+    std::fs::create_dir_all(&rt_xess).unwrap();
+    for dll in SdkKind::Xess.required_dlls() {
+        std::fs::write(rt_xess.join(dll), b"dll").unwrap();
+    }
+    c.apply_sdk_outcome(
+        SdkOutcome::Installed {
+            kind: SdkKind::Xess,
+            target_dir: rt_xess,
+            used_fallback: false,
+        },
+        &appdata,
+        false,
+    );
+    assert!(c.user.xess_dir.is_none());
+    assert!(c.d.facts.xess && c.d.facts.xess_fg);
+    assert_eq!(
+        c.toasts.last().map(|t| (t.text.as_str(), t.kind)),
+        Some(("Installed Intel XeSS SDK (v3.0.2).", "ok"))
+    );
+    let after_xess = c.sdk_bundles_view_in(&appdata);
+    assert_eq!(after_xess["bundles"][1]["installed"], true);
+    assert_eq!(after_xess["bundles"][1]["uses_fallback"], false);
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Opt-in packaged-runtime check. Run in an isolated test process with

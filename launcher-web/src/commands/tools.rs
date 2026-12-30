@@ -291,7 +291,8 @@ fn extra_view(c: &Core) -> Value {
     })
 }
 
-fn advanced_tab(c: &Core) -> Value {
+fn advanced_tab(c: &mut Core) -> Value {
+    let sdk_downloads = c.sdk_bundles_view();
     let checks: Vec<Value> = paths(c);
     let bad = checks.iter().filter(|p| p["check"]["kind"] == "bad").count();
     let warn = checks.iter().filter(|p| p["check"]["kind"] == "warn").count();
@@ -313,6 +314,7 @@ fn advanced_tab(c: &Core) -> Value {
     json!({
         "paths": checks,
         "paths_summary": summary,
+        "sdk_downloads": sdk_downloads,
         "extra": extra_view(c),
         "log_level": c.user.log_level,
         "rows": rows,
@@ -448,8 +450,18 @@ fn write_enriched_zip_report(c: &mut Core) {
     if let (Some(st), Some(det)) = (opt["cache"]["status"].as_str(), opt["cache"]["detail"].as_str()) {
         about.push_str(&format!("  pipeline cache: {st} ({det})\n"));
     }
+    let sp_fallback;
+    let sp = if opt["shader_pack"].is_object() {
+        &opt["shader_pack"]
+    } else {
+        sp_fallback = super::warmup::shader_pack_view(c);
+        &sp_fallback
+    };
+    if let Some(line) = format_shader_pack_report_line(sp) {
+        about.push_str(&format!("  aot shader pack: {line}\n"));
+    }
     if let (Some(lbl), Some(det)) = (opt["nv_profile"]["label"].as_str(), opt["nv_profile"]["detail"].as_str()) {
-        about.push_str(&format!("  nv-profile shader heap: {lbl} — {det}\n"));
+        about.push_str(&format!("  nv-profile shader heap & dxcache: {lbl} — {det}\n"));
     }
     if opt["nv_profile"]["shader_cache_disabled"].as_bool() == Some(true) {
         about.push_str("  nvidia shader disk cache: DISABLED in NVIDIA Control Panel\n");
@@ -754,4 +766,73 @@ pub fn tools_set_log_level(app: State<App>, h: AppHandle, value: String) {
     with(&app, &h, |c| {
         c.user.log_level = (!value.trim().is_empty()).then(|| value.trim().to_owned());
     })
+}
+
+fn format_shader_pack_report_line(sp: &Value) -> Option<String> {
+    if !sp.is_object() {
+        return None;
+    }
+    let dxc = if sp["dxc_available"].as_bool() == Some(true) {
+        "dxc.exe available"
+    } else {
+        "dxc.exe not found"
+    };
+    let line = if sp["valid"].as_bool() == Some(true) {
+        let size = sp["size_text"].as_str().filter(|s| !s.is_empty()).unwrap_or("0 B");
+        match sp["entries"].as_u64().filter(|&n| n > 0) {
+            Some(n) => format!("active — shader-pack.bin ({n} shaders, {size}; {dxc})"),
+            None => format!("active — shader-pack.bin ({size}; {dxc})"),
+        }
+    } else if sp["present"].as_bool() == Some(true) {
+        format!("invalid header — shader-pack.bin ignored ({dxc})")
+    } else {
+        format!("not built ({dxc})")
+    };
+    Some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_pack_report_line_records_pack_and_dxc_states() {
+        assert_eq!(format_shader_pack_report_line(&Value::Null), None);
+
+        let active = json!({
+            "present": true,
+            "valid": true,
+            "entries": 64,
+            "size_text": "1.8 MB",
+            "dxc_available": true,
+        });
+        assert_eq!(
+            format_shader_pack_report_line(&active).as_deref(),
+            Some("active — shader-pack.bin (64 shaders, 1.8 MB; dxc.exe available)")
+        );
+
+        let unbuilt = json!({
+            "present": false,
+            "valid": false,
+            "entries": 0,
+            "size_text": "0 B",
+            "dxc_available": false,
+        });
+        assert_eq!(
+            format_shader_pack_report_line(&unbuilt).as_deref(),
+            Some("not built (dxc.exe not found)")
+        );
+
+        let invalid = json!({
+            "present": true,
+            "valid": false,
+            "entries": null,
+            "size_text": "512 B",
+            "dxc_available": true,
+        });
+        assert_eq!(
+            format_shader_pack_report_line(&invalid).as_deref(),
+            Some("invalid header — shader-pack.bin ignored (dxc.exe available)")
+        );
+    }
 }

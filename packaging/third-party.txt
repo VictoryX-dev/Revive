@@ -5,7 +5,7 @@
 # 2.4.0, Kits/FidelityFX/signedbin and docs/license.md; Microsoft.Direct3D.D3D12
 # NuGet package 1.620.2, build/native/bin/x64 and LICENSE.txt; SDL3 3.4.22
 # win32-x64 release, SDL3.dll and LICENSE.txt; Microsoft DirectXShaderCompiler
-# v1.8.2502, bin/x64 dxc.exe, dxcompiler.dll and dxil.dll). Changing a version:
+# v1.8.2502, bin/x64 dxc.exe, dxcompiler.dll and dxil.dll, and LICENSE-LLVM.txt). Changing a version:
 # change the source (FIDELITYFX_SDK_URL, AGILITY_SDK_VERSION, SDL3_VERSION,
 # DXC_VERSION) and these lines together, and SDK_VERSION in
 # runtime/apps/victory/src/agility.rs with the Agility SDK.
@@ -22,3 +22,4 @@ sdl3        LICENSE.txt                              1c040b8271b37e5076359f8fd54
 dxc         dxc.exe                                  ae4bf100b8c64ab03cdc0ee5996d5f212e96c59d6d37340359342d714ac6c004
 dxc         dxcompiler.dll                           f79943b02f73b621421b58a569fd6ee120d0023fb6bfa23844ecad6b00d6a295
 dxc         dxil.dll                                 62736e99aa534a942873f92b881a71b2cb6ad62b8d7481ea7a8ad8e9888a8056
+dxc         LICENSE-LLVM.txt                         729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f

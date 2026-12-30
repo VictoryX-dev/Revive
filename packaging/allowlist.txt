@@ -36,6 +36,12 @@ vcruntime140_1.dll
 SDL3.dll
 LICENSE-SDL3.txt
 
+# Microsoft DirectXShaderCompiler (with -WithDxc): pinned v1.8.2502 compiler and DXIL validator, unchanged, and its LLVM licence.
+dxc.exe
+dxcompiler.dll
+dxil.dll
+LICENSE-DXC.txt
+
 # AMD FidelityFX SDK (with -WithFidelityFx): AMD's signed DLLs, unchanged, and AMD's licence.
 fidelityfx/amd_fidelityfx_loader_dx12.dll
 fidelityfx/amd_fidelityfx_upscaler_dx12.dll

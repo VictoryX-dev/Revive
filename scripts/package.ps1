@@ -20,7 +20,10 @@
 #   unpacked Microsoft.Direct3D.D3D12 NuGet package in -AgilitySdkDir or
 #   $env:VICTORYX_AGILITY_SDK) into D3D12\ with Microsoft's licence: Windows 10's
 #   in-box D3D12 runtime refuses every pipeline without it, and revive-runtime.exe
-#   exports D3D12SDKVersion/D3D12SDKPath so Windows loads it from there.
+#   exports D3D12SDKVersion/D3D12SDKPath so Windows loads it from there;
+# -WithDxc: Microsoft's pinned DirectXShaderCompiler 1.8.2502 (dxc.exe,
+#   dxcompiler.dll, dxil.dll) and LICENSE-DXC.txt beside revive-runtime.exe so
+#   ahead-of-time shader-pack compilation works without a Windows SDK install.
 # Without them the runtime still starts: without D3D12\D3D12Core.dll it uses the
 # in-box D3D12 runtime (agility.rs), which a current Windows 11 may provide;
 # FSR needs the FidelityFX DLLs and says so when they are missing.
@@ -59,6 +62,11 @@ param(
     # HID either way, for their adaptive triggers and light bar.
     [switch]$WithSdl,
     [string]$SdlDir = $env:VICTORYX_SDL_DIR,
+    # Microsoft's DirectXShaderCompiler (dxc.exe, dxcompiler.dll, dxil.dll and LICENSE-DXC.txt,
+    # pinned to v1.8.2502 in packaging\third-party.txt), placed beside revive-runtime.exe so the
+    # launcher and `revive-runtime compile-shader-pack` discover dxc.exe automatically.
+    [switch]$WithDxc,
+    [string]$DxcDir = $env:VICTORYX_DXC_DIR,
     # Skip building the .msi installer (used for Diagnostic packages, which ship as ZIP only).
     [switch]$NoMsi,
     # Skip rebuilding the launcher (launcher-web; used when build-release.ps1 already built it in the Release pass).
@@ -156,6 +164,54 @@ if ($WithSdl) {
     }
     $sdlDll = Join-Path $SdlDir 'SDL3.dll'
     $sdlVersion = "$((Get-Item $sdlDll).VersionInfo.ProductVersion) (sha256 $((Get-FileHash $sdlDll -Algorithm SHA256).Hash.ToLower()))"
+}
+
+$dxcFiles = 'dxc.exe', 'dxcompiler.dll', 'dxil.dll'
+$dxcVersion = 'not included in this package'
+$dxcLicense = $null
+if ($WithDxc) {
+    if (-not $DxcDir) {
+        throw '-WithDxc needs -DxcDir (or VICTORYX_DXC_DIR): the folder with pinned dxc.exe, dxcompiler.dll, dxil.dll and LICENSE-DXC.txt'
+    }
+    $dxcPins = @{}
+    foreach ($line in Get-Content -Encoding UTF8 (Join-Path $root 'packaging\third-party.txt')) {
+        if ($line -match '^\s*(#|$)') { continue }
+        $f = [regex]::Split($line.Trim(), '\s{2,}|\t')
+        if ($f.Count -ne 3 -or $f[2] -notmatch '^[0-9a-f]{64}$') {
+            throw "packaging\third-party.txt: malformed line: $line"
+        }
+        if ($f[0] -eq 'dxc') { $dxcPins[$f[1]] = $f[2] }
+    }
+    foreach ($f in $dxcFiles) {
+        $p = Join-Path $DxcDir $f
+        if (-not (Test-Path -LiteralPath $p)) { throw "missing $p" }
+        $want = $dxcPins[$f]
+        if (-not $want) { throw "packaging\third-party.txt pins no dxc/$f" }
+        $got = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower()
+        if ($got -ne $want) {
+            throw "$f in $DxcDir has SHA-256 $got, expected $want (pinned in packaging\third-party.txt for dxc 1.8.2502)"
+        }
+        $sig = Get-AuthenticodeSignature -LiteralPath $p
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "$f is not validly signed by Microsoft ($($sig.Status))"
+        }
+    }
+    $dxcLicense = @(
+        (Join-Path $DxcDir 'LICENSE-DXC.txt'),
+        (Join-Path $DxcDir 'LICENSE-LLVM.txt'),
+        (Join-Path $DxcDir '..\..\LICENSE-LLVM.txt')
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $dxcLicense) {
+        throw "missing $(Join-Path $DxcDir 'LICENSE-DXC.txt') (LLVM Release License from Microsoft DirectXShaderCompiler 1.8.2502)"
+    }
+    if ($dxcPins['LICENSE-LLVM.txt']) {
+        $licGot = (Get-FileHash -LiteralPath $dxcLicense -Algorithm SHA256).Hash.ToLower()
+        if ($licGot -ne $dxcPins['LICENSE-LLVM.txt']) {
+            throw "$dxcLicense has SHA-256 $licGot, expected $($dxcPins['LICENSE-LLVM.txt']) (packaging\third-party.txt)"
+        }
+    }
+    $dxcProdVer = (Get-Item -LiteralPath (Join-Path $DxcDir 'dxc.exe')).VersionInfo.ProductVersion
+    $dxcVersion = "v1.8.2502, $dxcProdVer"
 }
 
 $agilityVersion = 'not included in this package'
@@ -296,6 +352,10 @@ if ($WithSdl) {
     Copy-Item (Join-Path $SdlDir 'SDL3.dll') $out
     Copy-Item (Join-Path $SdlDir 'LICENSE.txt') "$out\LICENSE-SDL3.txt"
 }
+if ($WithDxc) {
+    foreach ($f in $dxcFiles) { Copy-Item -LiteralPath (Join-Path $DxcDir $f) -Destination $out }
+    Copy-Item -LiteralPath $dxcLicense -Destination "$out\LICENSE-DXC.txt"
+}
 # The project's licence (the root LICENSE once it is there), and the notices
 # and credits the repository carries.
 $licence = @('LICENSE', 'runtime\LICENSE') | Where-Object { Test-Path (Join-Path $root $_) } | Select-Object -First 1
@@ -326,6 +386,7 @@ $binaries = @(
     "AMD FidelityFX DLLs (fidelityfx\)   : $(if ($WithFidelityFx) { "included, unchanged, $ffxVersion; licence: fidelityfx\LICENSE-AMD-FidelityFX.md" } else { 'NOT included. FSR upscaling and frame generation need them: put AMD''s signed amd_fidelityfx_*_dx12.dll files from the AMD FidelityFX SDK into a fidelityfx folder beside revive-runtime.exe.' })"
     "Microsoft Visual C++ runtime         : $(if ($WithMsvcRuntime) { "included, unchanged, $msvcVersion (msvcp140, vcruntime140, vcruntime140_1) from Visual Studio's redistributable folder" } else { 'NOT included: install the Microsoft Visual C++ 2015-2022 Redistributable (x64).' })"
     "SDL3 (SDL3.dll)                      : $(if ($WithSdl) { "included, unchanged, $sdlVersion, from the official SDL release; licence (zlib): LICENSE-SDL3.txt" } else { 'NOT included. The DualSense and DualShock 4 need it: put SDL3.dll from the official SDL3 win32-x64 release beside revive-runtime.exe.' })"
+    "DirectXShaderCompiler (dxc.exe)      : $(if ($WithDxc) { "included, unchanged, $dxcVersion (dxc.exe, dxcompiler.dll, dxil.dll); licence (LLVM/UoI-NCSA): LICENSE-DXC.txt" } else { 'NOT included. Shader-pack compilation looks for dxc.exe beside revive-runtime.exe, in an installed Windows 10/11 SDK, or on PATH.' })"
     "Replacement shaders (shader-replace\): $shaderVersion, from runtime\shaders\replace (GPL-3.0-or-later)"
     "Microsoft D3D12 Agility SDK (D3D12\) : $(if ($WithAgilitySdk) { "included, unchanged, $agilityVersion; licence: D3D12\LICENSE-Microsoft-D3D12-Agility-SDK.txt" } else { 'NOT included. Without D3D12\D3D12Core.dll the in-box D3D12 runtime is used: a current Windows 11 may suffice; Windows 10 refuses every pipeline. Put D3D12Core.dll from the matching Microsoft.Direct3D.D3D12 NuGet package into a D3D12 folder beside revive-runtime.exe.' })"
 )
@@ -347,6 +408,7 @@ $lines = @(
     "agility sdk  $agilityVersion"
     "msvc runtime $msvcVersion"
     "sdl3         $sdlVersion"
+    "dxc          $dxcVersion"
     "shaders      $shaderVersion"
     "notices      $(if ($notices) { $notices -join ', ' } else { 'none in the repository yet' })"
     ''

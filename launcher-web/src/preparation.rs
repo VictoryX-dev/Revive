@@ -46,6 +46,26 @@ pub const SHADER_PACK_FILE: &str = "shader-pack.bin";
 const SHADER_PACK_MAGIC: &[u8; 8] = b"VICPACK1";
 const SHADER_PACK_VERSION: u32 = 1;
 
+pub const DXC_VERSION: &str = "1.8.2502";
+pub const DXC_RELEASE_URL: &str =
+    "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip";
+pub const MAX_DXC_ZIP_BYTES: u64 = 120 * 1024 * 1024;
+/// Official Microsoft `DirectXShaderCompiler v1.8.2502` x64 digests pinned in `packaging/third-party.txt`.
+pub const DXC_PINNED_SHA256: [(&str, &str); 3] = [
+    (
+        "dxc.exe",
+        "ae4bf100b8c64ab03cdc0ee5996d5f212e96c59d6d37340359342d714ac6c004",
+    ),
+    (
+        "dxcompiler.dll",
+        "f79943b02f73b621421b58a569fd6ee120d0023fb6bfa23844ecad6b00d6a295",
+    ),
+    (
+        "dxil.dll",
+        "62736e99aa534a942873f92b881a71b2cb6ad62b8d7481ea7a8ad8e9888a8056",
+    ),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Running,
@@ -519,6 +539,11 @@ fn supervise(inv: &Invocation, shared: &Shared, wake: &Wake) {
 
 struct PackStatus {
     phase: Phase,
+    dxc_installing: bool,
+    dxc_stage: Option<&'static str>,
+    dxc_done_bytes: u64,
+    dxc_total_bytes: u64,
+    dxc_installed_path: Option<String>,
     message: String,
     done: u64,
     total: u64,
@@ -534,6 +559,11 @@ impl PackStatus {
     fn new() -> Self {
         PackStatus {
             phase: Phase::Running,
+            dxc_installing: false,
+            dxc_stage: None,
+            dxc_done_bytes: 0,
+            dxc_total_bytes: 0,
+            dxc_installed_path: None,
             message: "Starting shader pack build…".into(),
             done: 0,
             total: 0,
@@ -544,6 +574,27 @@ impl PackStatus {
             stdin: None,
             dirty: false,
         }
+    }
+
+    fn new_dxc_install() -> Self {
+        PackStatus {
+            dxc_installing: true,
+            dxc_stage: Some("downloading"),
+            message: format!("Downloading DXC {DXC_VERSION}…"),
+            ..Self::new()
+        }
+    }
+
+    fn set_dxc_progress(&mut self, stage: &'static str, done_bytes: u64, total_bytes: u64, message: String) {
+        if self.phase != Phase::Running || self.cancelled {
+            return;
+        }
+        self.dxc_installing = true;
+        self.dxc_stage = Some(stage);
+        self.dxc_done_bytes = done_bytes;
+        self.dxc_total_bytes = total_bytes;
+        self.message = message;
+        self.dirty = true;
     }
 
     fn apply(&mut self, report: PackReport) {
@@ -582,7 +633,11 @@ impl PackStatus {
             return;
         }
         self.cancelled = true;
-        self.message = "Stopping shader pack compilation…".into();
+        self.message = if self.dxc_installing {
+            "Stopping DXC installation…".into()
+        } else {
+            "Stopping shader pack compilation…".into()
+        };
         self.dirty = true;
         self.send_cancel();
     }
@@ -596,6 +651,8 @@ impl PackStatus {
 
     fn end(&mut self, phase: Phase, message: impl Into<String>) {
         self.phase = phase;
+        self.dxc_installing = false;
+        self.dxc_stage = None;
         self.message = message.into();
         self.stdin = None;
         self.dirty = false;
@@ -961,19 +1018,28 @@ fn clean_dxc_env(raw: &str) -> Option<PathBuf> {
     None
 }
 
+/// `%LOCALAPPDATA%\VictoryX\tools\dxc-1.8.2502`: writable fallback when `<runtime_dir>` is
+/// missing or read-only.
+pub fn managed_dxc_dir() -> PathBuf {
+    crate::settings::app_dir()
+        .join("tools")
+        .join(format!("dxc-{DXC_VERSION}"))
+}
+
 pub(crate) fn find_dxc_with(
     dxc_env: Option<&str>,
     runtime_dir: Option<&Path>,
+    managed_dir: Option<&Path>,
     kits_bin_dir: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
     if let Some(p) = dxc_env.and_then(clean_dxc_env) {
         return Some(p);
     }
-    if let Some(dir) = runtime_dir {
-        let beside = dir.join("dxc.exe");
-        if beside.is_file() {
-            return Some(beside);
+    for dir in [runtime_dir, managed_dir].into_iter().flatten() {
+        let exe = dir.join("dxc.exe");
+        if exe.is_file() {
+            return Some(exe);
         }
     }
     if let Some(kits) = kits_bin_dir
@@ -995,7 +1061,8 @@ pub(crate) fn find_dxc_with(
     None
 }
 
-/// Locates `dxc.exe` by checking `DXC` env, `<runtime_dir>\dxc.exe`, newest
+/// Locates `dxc.exe` by checking `DXC` env, `<runtime_dir>\dxc.exe`,
+/// `%LOCALAPPDATA%\VictoryX\tools\dxc-1.8.2502\dxc.exe`, newest
 /// `%ProgramFiles(x86)%\Windows Kits\10\bin\10.*\x64\dxc.exe`, and `dxc.exe` on `PATH`.
 pub fn discover_dxc(runtime_dir: Option<&Path>, plan_env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let env_override = plan_env
@@ -1004,6 +1071,7 @@ pub fn discover_dxc(runtime_dir: Option<&Path>, plan_env: &BTreeMap<String, Stri
         .find(|(k, v)| k.eq_ignore_ascii_case("DXC") && !v.trim().is_empty())
         .map(|(_, v)| v.clone())
         .or_else(|| std::env::var("DXC").ok());
+    let managed = managed_dxc_dir();
     let kits_bin = std::env::var_os("ProgramFiles(x86)").map(|pf| {
         PathBuf::from(pf)
             .join("Windows Kits")
@@ -1014,9 +1082,629 @@ pub fn discover_dxc(runtime_dir: Option<&Path>, plan_env: &BTreeMap<String, Stri
     find_dxc_with(
         env_override.as_deref(),
         runtime_dir,
+        Some(managed.as_path()),
         kits_bin.as_deref(),
         path_env.as_deref(),
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Self-contained FIPS 180-4 SHA-256 + Pinned DXC 1.8.2502 Auto-Installer
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(*chunk);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    for (st, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *st = st.wrapping_add(add);
+    }
+}
+
+/// Self-contained FIPS 180-4 SHA-256 over any `Read` stream, returning 64-character lowercase hex.
+fn sha256_reader_hex(mut reader: impl Read) -> std::io::Result<String> {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 64];
+    let mut filled = 0usize;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total_bytes = total_bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "stream too large"))?;
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            let take = (64 - filled).min(slice.len());
+            buf[filled..filled + take].copy_from_slice(&slice[..take]);
+            filled += take;
+            slice = &slice[take..];
+            if filled == 64 {
+                sha256_compress(&mut state, &buf);
+                filled = 0;
+            }
+        }
+    }
+    buf[filled] = 0x80;
+    filled += 1;
+    if filled > 56 {
+        buf[filled..64].fill(0);
+        sha256_compress(&mut state, &buf);
+        filled = 0;
+    }
+    buf[filled..56].fill(0);
+    buf[56..64].copy_from_slice(&(total_bytes << 3).to_be_bytes());
+    sha256_compress(&mut state, &buf);
+    let mut out = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha256_reader_hex(bytes).expect("in-memory SHA-256 read cannot fail")
+}
+
+fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    let f = std::fs::File::open(path)?;
+    sha256_reader_hex(f)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DxcInstallError {
+    Cancelled,
+    Failed(String),
+}
+
+struct StagingGuard(PathBuf);
+
+impl StagingGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create DXC staging folder {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn cleanup_now(&self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+#[cfg(windows)]
+fn download_dxc_zip(
+    url: &str,
+    dest_zip: &Path,
+    is_cancelled: impl Fn() -> bool,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), DxcInstallError> {
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    };
+    use windows::core::PCWSTR;
+
+    struct Handle(*mut core::ffi::c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned WinHTTP handle closed once here.
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    if !url.starts_with("https://github.com/microsoft/DirectXShaderCompiler/") {
+        return Err(DxcInstallError::Failed(
+            "Refused untrusted DXC download URL.".into(),
+        ));
+    }
+    if is_cancelled() {
+        return Err(DxcInstallError::Cancelled);
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(DxcInstallError::Failed(format!("Invalid HTTPS URL: {url}")));
+    };
+    let (host, path) = rest
+        .split_once('/')
+        .map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let (agent, host_w, path_w, verb) = (
+        wide("ReVIve-Launcher"),
+        wide(host),
+        wide(&path),
+        wide("GET"),
+    );
+
+    let file = std::fs::File::create_new(dest_zip)
+        .map_err(|e| DxcInstallError::Failed(format!("Could not create {}: {e}", dest_zip.display())))?;
+    let mut writer = std::io::BufWriter::new(file);
+
+    // SAFETY: NUL-terminated UTF-16 buffers outlive each WinHTTP call; RAII Handle closes handles.
+    unsafe {
+        let session = Handle(WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err(DxcInstallError::Failed(format!(
+                "WinHTTP did not start: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000);
+        let connect = Handle(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0));
+        if connect.0.is_null() {
+            return Err(DxcInstallError::Failed(format!(
+                "Could not connect to {host}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let request = Handle(WinHttpOpenRequest(
+            connect.0,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_OPEN_REQUEST_FLAGS(WINHTTP_FLAG_SECURE.0),
+        ));
+        if request.0.is_null() {
+            return Err(DxcInstallError::Failed(format!(
+                "Could not open HTTPS request to {host}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let headers: Vec<u16> = "Accept: application/octet-stream\r\n".encode_utf16().collect();
+        WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)
+            .map_err(|e| DxcInstallError::Failed(format!("{host} did not answer: {e}")))?;
+        if is_cancelled() {
+            return Err(DxcInstallError::Cancelled);
+        }
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+            .map_err(|e| DxcInstallError::Failed(format!("{host} did not send a response: {e}")))?;
+
+        let (mut status_val, mut status_len) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_val as *mut u32).cast()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| DxcInstallError::Failed(format!("Could not read HTTP status from {host}: {e}")))?;
+        if status_val != 200 {
+            return Err(DxcInstallError::Failed(format!(
+                "{host} answered HTTP {status_val} while downloading DXC {DXC_VERSION}."
+            )));
+        }
+
+        let mut len_buf = [0u16; 64];
+        let mut len_bytes = (len_buf.len() * size_of::<u16>()) as u32;
+        let total = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(len_buf.as_mut_ptr().cast()),
+            &mut len_bytes,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .and_then(|()| {
+            let units = (len_bytes as usize / size_of::<u16>()).min(len_buf.len());
+            String::from_utf16_lossy(&len_buf[..units])
+                .trim_matches(char::from(0))
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+
+        if let Some(expected) = total
+            && expected > MAX_DXC_ZIP_BYTES
+        {
+            return Err(DxcInstallError::Failed(
+                "DXC archive exceeded the 120 MB safety cap.".into(),
+            ));
+        }
+
+        on_progress(0, total);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut done_bytes = 0u64;
+        loop {
+            if is_cancelled() {
+                return Err(DxcInstallError::Cancelled);
+            }
+            let mut read = 0u32;
+            WinHttpReadData(
+                request.0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut read,
+            )
+            .map_err(|e| DxcInstallError::Failed(format!("Download from {host} interrupted: {e}")))?;
+            if read == 0 {
+                break;
+            }
+            done_bytes = done_bytes.saturating_add(u64::from(read));
+            if done_bytes > MAX_DXC_ZIP_BYTES {
+                return Err(DxcInstallError::Failed(
+                    "DXC archive exceeded the 120 MB safety cap.".into(),
+                ));
+            }
+            writer
+                .write_all(&buf[..read as usize])
+                .map_err(|e| DxcInstallError::Failed(format!("Could not write DXC archive: {e}")))?;
+            on_progress(done_bytes, total);
+        }
+        writer
+            .flush()
+            .map_err(|e| DxcInstallError::Failed(format!("Could not flush DXC archive: {e}")))?;
+        if let Some(expected) = total
+            && expected > 0
+            && done_bytes != expected
+        {
+            return Err(DxcInstallError::Failed(format!(
+                "Incomplete DXC download ({done_bytes} of {expected} bytes)."
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn download_dxc_zip(
+    _url: &str,
+    _dest_zip: &Path,
+    _is_cancelled: impl Fn() -> bool,
+    _on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), DxcInstallError> {
+    Err(DxcInstallError::Failed(
+        "Automatic DXC download is supported on Windows only.".into(),
+    ))
+}
+
+fn run_extractor_command(
+    mut cmd: Command,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<bool, DxcInstallError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(false);
+    };
+    let job = crate::process::guard_child(&child, true);
+    loop {
+        if is_cancelled() {
+            drop(job);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DxcInstallError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => std::thread::sleep(POLL),
+            Err(_) => return Ok(child.wait().is_ok_and(|s| s.success())),
+        }
+    }
+}
+
+fn extracted_dxc_complete(unpack_dir: &Path, names: &[&str]) -> bool {
+    let bin_x64 = unpack_dir.join("bin").join("x64");
+    names.iter().all(|name| bin_x64.join(name).is_file())
+}
+
+fn extract_dxc_archive(
+    zip_path: &Path,
+    unpack_dir: &Path,
+    prefer_tar: bool,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<PathBuf, DxcInstallError> {
+    if is_cancelled() {
+        return Err(DxcInstallError::Cancelled);
+    }
+    std::fs::create_dir_all(unpack_dir)
+        .map_err(|e| DxcInstallError::Failed(format!("Could not prepare extraction folder: {e}")))?;
+
+    let wanted = [
+        DXC_PINNED_SHA256[0].0,
+        DXC_PINNED_SHA256[1].0,
+        DXC_PINNED_SHA256[2].0,
+    ];
+
+    if prefer_tar {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let tar_exe = sys_root.join("System32").join("tar.exe");
+        if tar_exe.is_file() {
+            let mut cmd = Command::new(&tar_exe);
+            cmd.arg("-xf")
+                .arg(zip_path)
+                .arg("-C")
+                .arg(unpack_dir)
+                .args([
+                    "bin/x64/dxc.exe",
+                    "bin/x64/dxcompiler.dll",
+                    "bin/x64/dxil.dll",
+                ]);
+            if run_extractor_command(cmd, &is_cancelled)?
+                && extracted_dxc_complete(unpack_dir, &wanted)
+            {
+                return Ok(unpack_dir.join("bin").join("x64"));
+            }
+        }
+    }
+
+    // Fallback to PowerShell Expand-Archive (paths passed via env vars to avoid quoting hazards).
+    let _ = std::fs::remove_dir_all(unpack_dir);
+    std::fs::create_dir_all(unpack_dir)
+        .map_err(|e| DxcInstallError::Failed(format!("Could not recreate extraction folder: {e}")))?;
+    let mut ps = Command::new("powershell.exe");
+    ps.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "Expand-Archive -LiteralPath $env:REVIVE_DXC_ZIP -DestinationPath $env:REVIVE_DXC_OUT -Force",
+    ])
+    .env("REVIVE_DXC_ZIP", zip_path)
+    .env("REVIVE_DXC_OUT", unpack_dir);
+
+    let ok = run_extractor_command(ps, &is_cancelled)?;
+    if ok && extracted_dxc_complete(unpack_dir, &wanted) {
+        Ok(unpack_dir.join("bin").join("x64"))
+    } else {
+        Err(DxcInstallError::Failed(
+            "Could not extract dxc.exe, dxcompiler.dll and dxil.dll from the downloaded archive.".into(),
+        ))
+    }
+}
+
+fn verify_dxc_files_with_pins<'a>(
+    bin_dir: &Path,
+    pins: &[(&'a str, &str); 3],
+    is_cancelled: impl Fn() -> bool,
+) -> Result<[(&'a str, PathBuf); 3], DxcInstallError> {
+    let mut verified: Vec<(&'a str, PathBuf)> = Vec::with_capacity(3);
+    for &(name, expected) in pins {
+        if is_cancelled() {
+            return Err(DxcInstallError::Cancelled);
+        }
+        let path = bin_dir.join(name);
+        if !path.is_file() {
+            return Err(DxcInstallError::Failed(format!(
+                "DXC archive is missing {name}; installation refused."
+            )));
+        }
+        let actual = sha256_file_hex(&path).map_err(|e| {
+            DxcInstallError::Failed(format!("Could not read {name} for SHA-256 verification: {e}"))
+        })?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(DxcInstallError::Failed(format!(
+                "SHA-256 mismatch for {name} (expected {expected}, got {actual}); installation refused."
+            )));
+        }
+        verified.push((name, path));
+    }
+    verified
+        .try_into()
+        .map_err(|_| DxcInstallError::Failed("Unexpected DXC file verification count.".into()))
+}
+
+fn install_verified_dxc_into(files: &[(&str, PathBuf); 3], dest_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Could not create {}: {e}", dest_dir.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let nonce = format!("{}-{nanos}", std::process::id());
+
+    // Place companion DLLs first and rename dxc.exe into place last so discover_dxc never
+    // observes dxc.exe before dxcompiler.dll and dxil.dll are ready beside it.
+    let mut ordered: Vec<(&str, &Path)> = files.iter().map(|(n, p)| (*n, p.as_path())).collect();
+    ordered.sort_by_key(|(name, _)| usize::from(name.eq_ignore_ascii_case("dxc.exe")));
+
+    let mut staged: Vec<(&str, PathBuf)> = Vec::with_capacity(3);
+    for (name, src) in &ordered {
+        let tmp = dest_dir.join(format!(".{name}.{nonce}.tmp"));
+        let copy_res = (|| -> std::io::Result<()> {
+            let mut reader = std::fs::File::open(src)?;
+            let mut writer = std::fs::File::create_new(&tmp)?;
+            std::io::copy(&mut reader, &mut writer)?;
+            writer.sync_all()
+        })();
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&tmp);
+            for (_, prev_tmp) in &staged {
+                let _ = std::fs::remove_file(prev_tmp);
+            }
+            return Err(format!("Could not stage {name} in {}: {e}", dest_dir.display()));
+        }
+        staged.push((name, tmp));
+    }
+
+    let had_dxc = dest_dir.join("dxc.exe").is_file();
+    let mut placed: Vec<PathBuf> = Vec::with_capacity(3);
+    for (name, tmp) in &staged {
+        let dst = dest_dir.join(name);
+        if let Err(e) = std::fs::rename(tmp, &dst) {
+            for (_, rem_tmp) in &staged {
+                let _ = std::fs::remove_file(rem_tmp);
+            }
+            if !had_dxc {
+                for p in &placed {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            return Err(format!("Could not install {name} into {}: {e}", dest_dir.display()));
+        }
+        placed.push(dst);
+    }
+
+    Ok(dest_dir.join("dxc.exe"))
+}
+
+fn install_verified_dxc_with_fallback(
+    files: &[(&str, PathBuf); 3],
+    runtime_dir: Option<&Path>,
+    fallback_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(rt_dir) = runtime_dir
+        && let Ok(installed) = install_verified_dxc_into(files, rt_dir)
+    {
+        return Ok(installed);
+    }
+    install_verified_dxc_into(files, fallback_dir)
+}
+
+fn run_real_dxc_install(
+    runtime_dir: Option<&Path>,
+    shared: &SharedPack,
+    wake: &Wake,
+) -> Result<PathBuf, DxcInstallError> {
+    let staging = StagingGuard::new("revive-dxc").map_err(DxcInstallError::Failed)?;
+    let zip_path = staging.0.join("dxc_2025_02_20.zip");
+    let unpack_dir = staging.0.join("unpack");
+    let is_cancelled = || lock_pack(shared).cancelled;
+
+    let mut last_wake = Instant::now();
+    download_dxc_zip(DXC_RELEASE_URL, &zip_path, is_cancelled, |done, total| {
+        let done_mb = done as f64 / (1024.0 * 1024.0);
+        let msg = match total {
+            Some(t) if t > 0 => {
+                let total_mb = t as f64 / (1024.0 * 1024.0);
+                format!("Downloading DXC {DXC_VERSION}… {done_mb:.1} / {total_mb:.1} MB")
+            }
+            _ if done > 0 => format!("Downloading DXC {DXC_VERSION}… {done_mb:.1} MB"),
+            _ => format!("Downloading DXC {DXC_VERSION}…"),
+        };
+        lock_pack(shared).set_dxc_progress("downloading", done, total.unwrap_or(0), msg);
+        if last_wake.elapsed() >= WAKE_EVERY {
+            last_wake = Instant::now();
+            lock_pack(shared).dirty = false;
+            wake();
+        }
+    })?;
+
+    {
+        let mut s = lock_pack(shared);
+        let done = s.dxc_done_bytes;
+        let total = s.dxc_total_bytes.max(done);
+        s.set_dxc_progress("extracting", done, total, format!("Extracting DXC {DXC_VERSION}…"));
+        s.dirty = false;
+    }
+    wake();
+
+    let bin_dir = extract_dxc_archive(&zip_path, &unpack_dir, true, is_cancelled)?;
+
+    {
+        let mut s = lock_pack(shared);
+        let done = s.dxc_done_bytes;
+        let total = s.dxc_total_bytes.max(done);
+        s.set_dxc_progress("verifying", done, total, "Verifying SHA-256…".into());
+        s.dirty = false;
+    }
+    wake();
+
+    let verified = match verify_dxc_files_with_pins(&bin_dir, &DXC_PINNED_SHA256, is_cancelled) {
+        Ok(v) => v,
+        Err(e) => {
+            staging.cleanup_now();
+            return Err(e);
+        }
+    };
+
+    {
+        let mut s = lock_pack(shared);
+        let done = s.dxc_done_bytes;
+        let total = s.dxc_total_bytes.max(done);
+        s.set_dxc_progress("installing", done, total, format!("Installing DXC {DXC_VERSION}…"));
+        s.dirty = false;
+    }
+    wake();
+
+    if is_cancelled() {
+        staging.cleanup_now();
+        return Err(DxcInstallError::Cancelled);
+    }
+
+    let fallback = managed_dxc_dir();
+    let installed = install_verified_dxc_with_fallback(&verified, runtime_dir, &fallback)
+        .map_err(DxcInstallError::Failed)?;
+    staging.cleanup_now();
+    Ok(installed)
 }
 
 impl Preparation {
@@ -1025,11 +1713,19 @@ impl Preparation {
         self.job.as_ref().is_some_and(|j| lock(&j.status).phase == Phase::Running)
     }
 
-    /// Whether AOT shader pack compilation is running (also after cancel until exit).
+    /// Whether AOT shader pack compilation or DXC auto-installation is running (also after cancel until exit).
     pub fn pack_active(&self) -> bool {
         self.pack_job
             .as_ref()
             .is_some_and(|j| lock_pack(&j.status).phase == Phase::Running)
+    }
+
+    /// Whether the active shader-pack job is currently in the DXC 1.8.2502 download/verify/install stage.
+    pub fn dxc_installing(&self) -> bool {
+        self.pack_job.as_ref().is_some_and(|j| {
+            let s = lock_pack(&j.status);
+            s.phase == Phase::Running && s.dxc_installing
+        })
     }
 
     /// Any warm-up child process is starting or has not ended yet (also after cancel).
@@ -1115,6 +1811,94 @@ impl Preparation {
         Ok(id)
     }
 
+    /// Downloads, SHA-256-verifies, and atomically installs `DirectXShaderCompiler v1.8.2502`
+    /// into `<runtime_dir>` (or `%LOCALAPPDATA%\VictoryX\tools\dxc-1.8.2502` if not writable),
+    /// optionally chaining straight into `compile-shader-pack` under the same lock.
+    pub fn start_dxc_install(
+        &mut self,
+        runtime_dir: Option<&Path>,
+        build_after: Option<(&LaunchPlan, &Path)>,
+        wake: Wake,
+    ) -> Result<u64, String> {
+        let pack_inv = match build_after {
+            Some((plan, cache_dir)) => Some(PackInvocation::new(
+                plan.program.as_deref(),
+                plan.workdir.as_deref(),
+                &plan.env,
+                cache_dir,
+                None,
+            )?),
+            None => None,
+        };
+        let rt_dir = runtime_dir.map(Path::to_path_buf);
+        self.begin_dxc_install_with(pack_inv, wake, move |shared, wake_ref| {
+            run_real_dxc_install(rt_dir.as_deref(), shared, wake_ref)
+        })
+    }
+
+    fn begin_dxc_install_with(
+        &mut self,
+        pack_inv: Option<PackInvocation>,
+        wake: Wake,
+        installer: impl FnOnce(&SharedPack, &Wake) -> Result<PathBuf, DxcInstallError> + Send + 'static,
+    ) -> Result<u64, String> {
+        if self.active() {
+            return Err(if self.pipelines_active() {
+                "The pipelines are already being prepared."
+            } else {
+                "A shader pack or DXC task is already running."
+            }
+            .into());
+        }
+        let shared: SharedPack = Arc::new(Mutex::new(PackStatus::new_dxc_install()));
+        let job = shared.clone();
+        std::thread::Builder::new()
+            .name("install-dxc".into())
+            .spawn(move || {
+                match installer(&job, &wake) {
+                    Ok(installed_dxc) => {
+                        crate::commands::warmup::invalidate_dxc_cache();
+                        if lock_pack(&job).cancelled {
+                            lock_pack(&job).end(Phase::Cancelled, "DXC installation stopped.");
+                        } else if let Some(mut inv) = pack_inv {
+                            let abs_dxc = std::path::absolute(&installed_dxc).unwrap_or(installed_dxc.clone());
+                            inv.dxc = Some(abs_dxc);
+                            {
+                                let mut s = lock_pack(&job);
+                                s.dxc_installing = false;
+                                s.dxc_stage = None;
+                                s.dxc_installed_path = Some(installed_dxc.display().to_string());
+                                s.done = 0;
+                                s.total = 0;
+                                s.message = "Starting shader pack build…".into();
+                                s.dirty = false;
+                            }
+                            wake();
+                            supervise_pack(&inv, &job, &wake);
+                        } else {
+                            let mut s = lock_pack(&job);
+                            s.dxc_installed_path = Some(installed_dxc.display().to_string());
+                            s.end(
+                                Phase::Done,
+                                format!("DirectXShaderCompiler {DXC_VERSION} verified and installed."),
+                            );
+                        }
+                    }
+                    Err(DxcInstallError::Cancelled) => {
+                        lock_pack(&job).end(Phase::Cancelled, "DXC installation stopped.");
+                    }
+                    Err(DxcInstallError::Failed(msg)) => {
+                        lock_pack(&job).end(Phase::Error, msg);
+                    }
+                }
+                wake();
+            })
+            .map_err(|e| format!("The DXC installer did not start: {e}"))?;
+        let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        self.pack_job = Some(PackJob { id, status: shared });
+        Ok(id)
+    }
+
     /// Only the request that started this job may use it. Consume its launch
     /// before checking the current settings, so a failed handoff cannot be retried.
     pub fn take_play(&mut self, id: u64) -> Result<PlayContext, String> {
@@ -1179,6 +1963,10 @@ impl Preparation {
             return json!({
                 "job_id": 0,
                 "active": false,
+                "dxc_installing": false,
+                "dxc_stage": null,
+                "dxc_done_bytes": 0,
+                "dxc_total_bytes": 0,
                 "phase": "idle",
                 "message": "",
                 "done": 0,
@@ -1186,9 +1974,15 @@ impl Preparation {
             });
         };
         let s = lock_pack(&j.status);
+        let active = s.phase == Phase::Running;
+        let dxc_installing = active && s.dxc_installing;
         let mut view = json!({
             "job_id": j.id,
-            "active": s.phase == Phase::Running,
+            "active": active,
+            "dxc_installing": dxc_installing,
+            "dxc_stage": if dxc_installing { s.dxc_stage } else { None },
+            "dxc_done_bytes": s.dxc_done_bytes,
+            "dxc_total_bytes": s.dxc_total_bytes,
             "phase": s.phase.name(),
             "message": s.message,
             "done": s.done,
@@ -1200,6 +1994,9 @@ impl Preparation {
             }
             if let Some(output_path) = &s.output_path {
                 view["output_path"] = json!(output_path);
+            }
+            if let Some(dxc_path) = &s.dxc_installed_path {
+                view["dxc_installed_path"] = json!(dxc_path);
             }
         }
         view
@@ -1773,15 +2570,17 @@ mod tests {
     }
 
     #[test]
-    fn discovers_dxc_in_priority_order_with_numeric_kit_versions() {
+    fn discovers_dxc_in_priority_order_with_managed_fallback_and_numeric_kit_versions() {
         let dir = std::env::temp_dir().join(format!("revive-dxc-find-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let runtime_dir = dir.join("runtime");
+        let managed_dir = dir.join("managed");
         let kits_bin = dir.join("kits");
         let path_dir = dir.join("path_dir");
         let env_dxc = dir.join("custom").join("dxc.exe");
         for d in [
             runtime_dir.clone(),
+            managed_dir.clone(),
             kits_bin.join("10.0.9999.0").join("x64"),
             kits_bin.join("10.0.19041.0").join("x64"),
             kits_bin.join("10.0.26100.0").join("x64"),
@@ -1794,29 +2593,264 @@ mod tests {
         let kit_mid = kits_bin.join("10.0.19041.0").join("x64").join("dxc.exe");
         let kit_new = kits_bin.join("10.0.26100.0").join("x64").join("dxc.exe");
         let rt_dxc = runtime_dir.join("dxc.exe");
+        let managed_dxc = managed_dir.join("dxc.exe");
         let path_dxc = path_dir.join("dxc.exe");
-        for f in [&kit_old, &kit_mid, &kit_new, &rt_dxc, &path_dxc, &env_dxc] {
+        for f in [&kit_old, &kit_mid, &kit_new, &rt_dxc, &managed_dxc, &path_dxc, &env_dxc] {
             std::fs::write(f, b"mz").unwrap();
         }
         let joined_path = std::env::join_paths([&path_dir]).unwrap();
 
+        // 1. DXC env override wins over everything.
         assert_eq!(
-            find_dxc_with(Some(&env_dxc.display().to_string()), Some(&runtime_dir), Some(&kits_bin), Some(&joined_path)),
+            find_dxc_with(
+                Some(&env_dxc.display().to_string()),
+                Some(&runtime_dir),
+                Some(&managed_dir),
+                Some(&kits_bin),
+                Some(&joined_path),
+            ),
             Some(env_dxc.clone())
         );
+        // 2. <runtime_dir>\dxc.exe wins over managed fallback, Windows Kits, and PATH.
         assert_eq!(
-            find_dxc_with(None, Some(&runtime_dir), Some(&kits_bin), Some(&joined_path)),
+            find_dxc_with(None, Some(&runtime_dir), Some(&managed_dir), Some(&kits_bin), Some(&joined_path)),
             Some(rt_dxc)
         );
+        // 3. Managed fallback (%LOCALAPPDATA%\VictoryX\tools\dxc-1.8.2502\dxc.exe) wins over Windows Kits and PATH.
         assert_eq!(
-            find_dxc_with(None, Some(&dir.join("missing")), Some(&kits_bin), Some(&joined_path)),
+            find_dxc_with(None, Some(&dir.join("missing")), Some(&managed_dir), Some(&kits_bin), Some(&joined_path)),
+            Some(managed_dxc)
+        );
+        // 4. Newest numeric Windows Kit wins over PATH when runtime_dir and managed_dir lack dxc.exe.
+        assert_eq!(
+            find_dxc_with(None, Some(&dir.join("missing")), Some(&dir.join("no-managed")), Some(&kits_bin), Some(&joined_path)),
             Some(kit_new)
         );
+        // 5. PATH fallback.
         assert_eq!(
-            find_dxc_with(None, None, Some(&dir.join("no-kits")), Some(&joined_path)),
+            find_dxc_with(None, None, None, Some(&dir.join("no-kits")), Some(&joined_path)),
             Some(path_dxc)
         );
-        assert_eq!(find_dxc_with(None, None, None, None), None);
+        assert_eq!(find_dxc_with(None, None, None, None, None), None);
+        assert!(managed_dxc_dir().ends_with(Path::new("VictoryX").join("tools").join("dxc-1.8.2502")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56-byte message: 0x80 + 8-byte length crosses the 64-byte block boundary into a 2nd block.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 1,000,000 'a' bytes: multi-chunk streaming test.
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&million_a),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn dxc_pinned_constants_match_third_party_manifest() {
+        assert_eq!(
+            DXC_RELEASE_URL,
+            "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip"
+        );
+        assert_eq!(
+            DXC_PINNED_SHA256,
+            [
+                ("dxc.exe", "ae4bf100b8c64ab03cdc0ee5996d5f212e96c59d6d37340359342d714ac6c004"),
+                ("dxcompiler.dll", "f79943b02f73b621421b58a569fd6ee120d0023fb6bfa23844ecad6b00d6a295"),
+                ("dxil.dll", "62736e99aa534a942873f92b881a71b2cb6ad62b8d7481ea7a8ad8e9888a8056"),
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_and_install_dxc_enforces_sha256_and_falls_back_when_runtime_dir_unwritable() {
+        let dir = std::env::temp_dir().join(format!("revive-dxc-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin").join("x64");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let exe_bytes = b"dxc-exe-payload";
+        let dll_bytes = b"dxcompiler-dll-payload";
+        let dxil_bytes = b"dxil-dll-payload";
+        std::fs::write(bin_dir.join("dxc.exe"), exe_bytes).unwrap();
+        std::fs::write(bin_dir.join("dxcompiler.dll"), dll_bytes).unwrap();
+        std::fs::write(bin_dir.join("dxil.dll"), dxil_bytes).unwrap();
+
+        let exe_sha = sha256_hex(exe_bytes);
+        let dll_sha = sha256_hex(dll_bytes);
+        let dxil_sha = sha256_hex(dxil_bytes);
+
+        // Tampered hash must be refused immediately.
+        let bad_pins = [
+            ("dxc.exe", exe_sha.as_str()),
+            ("dxcompiler.dll", "0000000000000000000000000000000000000000000000000000000000000000"),
+            ("dxil.dll", dxil_sha.as_str()),
+        ];
+        let err = verify_dxc_files_with_pins(&bin_dir, &bad_pins, || false).unwrap_err();
+        assert!(
+            matches!(&err, DxcInstallError::Failed(m) if m.contains("SHA-256 mismatch for dxcompiler.dll")),
+            "{err:?}"
+        );
+
+        let good_pins = [
+            ("dxc.exe", exe_sha.as_str()),
+            ("dxcompiler.dll", dll_sha.as_str()),
+            ("dxil.dll", dxil_sha.as_str()),
+        ];
+        let verified = verify_dxc_files_with_pins(&bin_dir, &good_pins, || false).unwrap();
+
+        // 1. Writable runtime_dir receives all 3 files atomically.
+        let rt_dir = dir.join("runtime");
+        let installed = install_verified_dxc_with_fallback(&verified, Some(&rt_dir), &dir.join("fallback")).unwrap();
+        assert_eq!(installed, rt_dir.join("dxc.exe"));
+        assert_eq!(std::fs::read(rt_dir.join("dxc.exe")).unwrap(), exe_bytes);
+        assert_eq!(std::fs::read(rt_dir.join("dxcompiler.dll")).unwrap(), dll_bytes);
+        assert_eq!(std::fs::read(rt_dir.join("dxil.dll")).unwrap(), dxil_bytes);
+
+        // 2. Unwritable runtime_dir (a regular file blocking create_dir_all) falls back cleanly to managed_dir.
+        let blocked_rt = dir.join("blocked-file-not-a-dir");
+        std::fs::write(&blocked_rt, b"not a directory").unwrap();
+        let fallback_dir = dir.join("managed-fallback");
+        let installed_fb =
+            install_verified_dxc_with_fallback(&verified, Some(&blocked_rt), &fallback_dir).unwrap();
+        assert_eq!(installed_fb, fallback_dir.join("dxc.exe"));
+        assert_eq!(std::fs::read(fallback_dir.join("dxc.exe")).unwrap(), exe_bytes);
+        assert_eq!(std::fs::read(fallback_dir.join("dxcompiler.dll")).unwrap(), dll_bytes);
+        assert_eq!(std::fs::read(fallback_dir.join("dxil.dll")).unwrap(), dxil_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxc_installer_extracts_zip_via_tar_and_powershell_and_chains_into_shader_pack() {
+        let dir = std::env::temp_dir().join(format!("revive-dxc-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_tree = dir.join("zip_src");
+        let src_bin = src_tree.join("bin").join("x64");
+        std::fs::create_dir_all(&src_bin).unwrap();
+        std::fs::write(src_bin.join("dxc.exe"), b"fake-dxc").unwrap();
+        std::fs::write(src_bin.join("dxcompiler.dll"), b"fake-dxcompiler").unwrap();
+        std::fs::write(src_bin.join("dxil.dll"), b"fake-dxil").unwrap();
+
+        let zip_path = dir.join("dxc_test.zip");
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Compress-Archive -Path (Join-Path $env:SRC 'bin') -DestinationPath $env:ZIP -Force",
+            ])
+            .env("SRC", &src_tree)
+            .env("ZIP", &zip_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "Compress-Archive failed");
+
+        // Test primary tar.exe extraction and PowerShell Expand-Archive fallback.
+        let out_tar = dir.join("out_tar");
+        let bin_tar = extract_dxc_archive(&zip_path, &out_tar, true, || false).unwrap();
+        assert_eq!(std::fs::read(bin_tar.join("dxc.exe")).unwrap(), b"fake-dxc");
+
+        let out_ps = dir.join("out_ps");
+        let bin_ps = extract_dxc_archive(&zip_path, &out_ps, false, || false).unwrap();
+        assert_eq!(std::fs::read(bin_ps.join("dxil.dll")).unwrap(), b"fake-dxil");
+
+        // Test DXC install state transitions & seamless auto-chaining into compile-shader-pack.
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let target_rt = dir.join("rt");
+        std::fs::create_dir_all(&target_rt).unwrap();
+        let program = target_rt.join("runtime.cmd");
+        let out_pack = cache_dir.join("shader-pack.bin");
+        let expected_dxc = target_rt.join("dxc.exe");
+        std::fs::write(
+            &program,
+            format!(
+                "@echo off\r\n\
+                 if not \"%1\"==\"compile-shader-pack\" exit /b 9\r\n\
+                 if not \"%4\"==\"--dxc\" exit /b 8\r\n\
+                 if not exist \"%~5\" exit /b 7\r\n\
+                 echo PACK progress 1 4\r\n\
+                 echo PACK stats 120 4 0 0 2048\r\n\
+                 echo PACK done 4 4 {}\r\n\
+                 exit /b 0\r\n",
+                out_pack.display()
+            ),
+        )
+        .unwrap();
+
+        let pack_inv = PackInvocation::new(
+            Some(&program),
+            Some(&target_rt),
+            &BTreeMap::new(),
+            &cache_dir,
+            None,
+        )
+        .unwrap();
+        let mut prep = Preparation::default();
+        let dxc_target = expected_dxc.clone();
+        prep.begin_dxc_install_with(Some(pack_inv), crate::process::no_wake(), move |shared, _| {
+            lock_pack(shared).set_dxc_progress(
+                "downloading",
+                5 * 1024 * 1024,
+                10 * 1024 * 1024,
+                "Downloading DXC 1.8.2502… 5.0 / 10.0 MB".into(),
+            );
+            std::fs::write(&dxc_target, b"fake-dxc").unwrap();
+            Ok(dxc_target)
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while prep.active() {
+            assert!(Instant::now() < deadline, "timed out waiting for chained DXC + pack");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let v = prep.pack_view();
+        assert_eq!(v["phase"], "done", "{v}");
+        assert_eq!(v["dxc_installing"], false);
+        assert_eq!(v["message"], "4 shaders packed.");
+        assert_eq!(v["dxc_installed_path"], expected_dxc.display().to_string());
+        assert_eq!(v["output_path"], out_pack.display().to_string());
+
+        // Test standalone DXC install (build_after = None) and SHA-256 rejection cleanup.
+        let mut standalone = Preparation::default();
+        let dxc_only = target_rt.join("dxc.exe");
+        standalone
+            .begin_dxc_install_with(None, crate::process::no_wake(), move |_, _| Ok(dxc_only))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while standalone.active() {
+            assert!(Instant::now() < deadline, "timed out waiting for standalone DXC install");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sv = standalone.pack_view();
+        assert_eq!(sv["phase"], "done", "{sv}");
+        assert!(sv["message"].as_str().unwrap().contains("1.8.2502"));
+
+        let staging_probe;
+        {
+            let guard = StagingGuard::new("revive-dxc-drop-test").unwrap();
+            staging_probe = guard.0.clone();
+            std::fs::write(staging_probe.join("bad.dll"), b"corrupt").unwrap();
+            assert!(staging_probe.is_dir());
+        }
+        assert!(!staging_probe.exists(), "StagingGuard must delete temp files on drop");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

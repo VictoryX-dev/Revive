@@ -93,9 +93,54 @@ function packSizeText(bytes) {
   return `${bytes.toLocaleString(language())} B`;
 }
 
+function dxcMbText(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0.0';
+  return (bytes / (1024 * 1024)).toLocaleString(language(), {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+}
+
+function dxcStageText(sp) {
+  const stage = sp.dxc_stage || 'downloading';
+  const doneBytes = Math.max(0, sp.dxc_done_bytes || 0);
+  const totalBytes = Math.max(0, sp.dxc_total_bytes || 0);
+  if (stage === 'verifying') return t('Verifying SHA-256…');
+  if (stage === 'extracting') return t('Extracting DXC 1.8.2502…');
+  if (stage === 'installing') return t('Installing DXC 1.8.2502…');
+  if (totalBytes > 0) {
+    const clamped = Math.min(totalBytes, doneBytes);
+    return t('Downloading DXC 1.8.2502… {done} / {total} MB', {
+      done: dxcMbText(clamped),
+      total: dxcMbText(totalBytes),
+    });
+  }
+  if (doneBytes > 0) {
+    return t('Downloading DXC 1.8.2502… {done} MB', { done: dxcMbText(doneBytes) });
+  }
+  return tb(sp.message || 'Downloading DXC 1.8.2502…');
+}
+
 function packProgress(api, sp) {
   const { esc } = api.ui;
   if (!sp.active) return '';
+  if (sp.dxc_installing) {
+    const stage = sp.dxc_stage || 'downloading';
+    const doneBytes = Math.max(0, sp.dxc_done_bytes || 0);
+    const totalBytes = Math.max(0, sp.dxc_total_bytes || 0);
+    const labelText = dxcStageText(sp);
+    const aria = `role="progressbar" aria-label="${esc(t('Installing DirectXShaderCompiler 1.8.2502'))}"`;
+    if (stage === 'downloading' && totalBytes > 0) {
+      const clamped = Math.min(totalBytes, doneBytes);
+      const pct = Math.floor(clamped * 100 / totalBytes);
+      const valText = `${labelText} · ${pct}%`;
+      return `<div class="pack-bar dxc" data-key="pack-bar" ${aria} aria-valuemin="0" aria-valuemax="${totalBytes}" aria-valuenow="${clamped}" aria-valuetext="${esc(valText)}">
+          <i style="transform:scaleX(${clamped / totalBytes})"></i></div>
+        <div class="pack-count" data-key="pack-count" aria-hidden="true"><span>${esc(labelText)}</span><b>${pct}%</b></div>`;
+    }
+    return `<div class="pack-bar dxc indet" data-key="pack-scan" ${aria} aria-valuetext="${esc(labelText)}"><i class="ambient"></i></div>
+      <div class="pack-count" data-key="pack-count" aria-hidden="true"><span>${esc(labelText)}</span></div>`;
+  }
   const total = Math.max(0, sp.total || 0);
   const done = Math.min(total, Math.max(0, sp.done || 0));
   const count = t('{done} / {total} shaders', { done: done.toLocaleString(language()), total: total.toLocaleString(language()) });
@@ -126,18 +171,23 @@ function shaderPackCard(api, v, { pending }) {
   if (!sp) return '';
   const stopping = sp.active && pending === 'cancel-pack';
   const phase = sp.active ? 'running' : ['idle', 'done', 'error', 'cancelled'].includes(sp.phase) ? sp.phase : 'idle';
+  const busyReason = v.running ? 'Close the game first.'
+    : v.copying ? 'Wait for the copy to finish first.'
+      : v.prep?.active ? 'Wait for pipeline preparation to finish first.'
+        : '';
   const blocked = sp.active ? ''
-    : v.running ? 'Close the game first.'
-      : v.copying ? 'Wait for the copy to finish first.'
-        : v.prep?.active ? 'Wait for pipeline preparation to finish first.'
-          : sp.available ? ''
-            : sp.blocked || 'Shader pack compilation is not available right now.';
+    : busyReason || (sp.available ? '' : sp.blocked || 'Shader pack compilation is not available right now.');
   const sizeLabel = sp.size_text || packSizeText(sp.bytes);
   let badge;
   let titleTone = '';
   let tileTone = '';
   let iconName = 'cube';
-  if (sp.active) {
+  if (sp.active && sp.dxc_installing) {
+    badge = ui.badge(t(sp.dxc_stage === 'verifying' ? 'Verifying' : 'Installing DXC'), 'yellow');
+    titleTone = 'warn';
+    tileTone = 'warn';
+    iconName = 'download';
+  } else if (sp.active) {
     badge = ui.badge(t('Building'), 'yellow');
     titleTone = 'warn';
   } else if (phase === 'error') {
@@ -152,39 +202,110 @@ function shaderPackCard(api, v, { pending }) {
   } else if (phase === 'cancelled') {
     badge = ui.badge(t('Cancelled'), 'yellow');
     titleTone = 'warn';
+  } else if (!sp.dxc_available) {
+    badge = ui.badge(t('DXC missing'), 'yellow');
+  } else if (!sp.has_shaders) {
+    badge = ui.badge(t('DXC ready'), 'green');
+    if (phase === 'done') {
+      titleTone = 'ok';
+      tileTone = 'ok';
+      iconName = 'check';
+    }
   } else {
     badge = ui.badge(t('Not built yet'), 'yellow');
   }
   let statusText;
-  if (stopping) statusText = t('Stopping shader pack compilation…');
-  else if (sp.active) statusText = tb(sp.message || (sp.total > 0 ? 'Compiling shader pack with DXC…' : 'Scanning recorded shaders…'));
-  else if (phase === 'error') statusText = tb(sp.message || 'Shader pack compilation is not available right now.');
-  else if (phase === 'cancelled') statusText = tb(sp.message || 'Shader pack build stopped.');
-  else if (phase === 'done' && sp.message) statusText = tb(sp.message);
-  else if (sp.valid) {
+  if (stopping) {
+    statusText = t(sp.dxc_installing ? 'Stopping DXC installation…' : 'Stopping shader pack compilation…');
+  } else if (sp.active && sp.dxc_installing) {
+    statusText = dxcStageText(sp);
+  } else if (sp.active) {
+    statusText = tb(sp.message || (sp.total > 0 ? 'Compiling shader pack with DXC…' : 'Scanning recorded shaders…'));
+  } else if (phase === 'error') {
+    statusText = tb(sp.message || 'Shader pack compilation is not available right now.');
+  } else if (phase === 'cancelled') {
+    statusText = tb(sp.message || 'Shader pack build stopped.');
+  } else if (phase === 'done' && sp.message) {
+    statusText = tb(sp.message);
+  } else if (sp.valid) {
     statusText = Number.isSafeInteger(sp.entries) && sp.entries > 0
       ? t('Ready · {n} shaders packed in shader-pack.bin ({size}).', { n: sp.entries.toLocaleString(language()), size: sizeLabel })
       : t('Ready · shader-pack.bin ({size}) on disk.', { size: sizeLabel });
+  } else if (!sp.dxc_available) {
+    statusText = sp.has_shaders
+      ? t('Not built yet · install DXC 1.8.2502 and build in one click.')
+      : t('DirectXShaderCompiler v1.8.2502 not installed yet.');
+  } else if (!sp.has_shaders) {
+    statusText = t('DXC ready · play once or import a cache to record shaders.');
   } else {
     statusText = t('Not built yet · build locally from recorded shaders.');
   }
-  const button = sp.active
-    ? ui.btn(t(stopping ? 'Cancelling…' : 'Cancel'), { cls: 'prep-btn', act: 'cancel-pack', kind: 'danger', disabled: stopping, data: { key: 'pack-action' } })
-    : ui.btn(t(pending === 'start-pack' ? 'Starting…' : 'Build shader pack'), {
-      cls: 'prep-btn', act: 'build-pack', kind: sp.valid ? '' : 'primary', disabled: !!blocked || !!pending, title: tb(blocked) || null, data: { key: 'pack-action' },
+
+  let button;
+  if (sp.active) {
+    button = ui.btn(t(stopping ? 'Cancelling…' : 'Cancel'), {
+      cls: 'prep-btn', act: 'cancel-pack', kind: 'danger', disabled: stopping, data: { key: 'pack-action' },
     });
+  } else if (!sp.dxc_available && sp.has_shaders) {
+    const canInstallAndBuild = !v.running && !v.copying && !v.prep?.active && Boolean(sp.runtime_ready) && sp.can_install_dxc !== false;
+    const whyNot = busyReason || (!sp.runtime_ready ? 'revive-runtime.exe was not found. Check Tools > Advanced > Paths.' : sp.blocked || '');
+    button = ui.btn(t(pending === 'start-pack' ? 'Starting…' : 'Install DXC & build'), {
+      cls: 'prep-btn',
+      act: 'install-dxc-build',
+      kind: 'primary',
+      icon: 'bolt',
+      disabled: !canInstallAndBuild || !!pending,
+      title: canInstallAndBuild
+        ? t('Fetches and SHA-256-verifies Microsoft DirectXShaderCompiler v1.8.2502, then builds shader-pack.bin.')
+        : tb(whyNot) || null,
+      data: { key: 'pack-action' },
+    });
+  } else if (!sp.dxc_available) {
+    const canInstallOnly = !v.running && !v.copying && !v.prep?.active && sp.can_install_dxc !== false;
+    const whyNot = busyReason || (sp.can_install_dxc === false ? sp.blocked || '' : '');
+    button = ui.btn(t(pending === 'start-pack' ? 'Starting…' : 'Install DXC'), {
+      cls: 'prep-btn',
+      act: 'install-dxc',
+      icon: 'download',
+      disabled: !canInstallOnly || !!pending,
+      title: canInstallOnly
+        ? t('Fetches and SHA-256-verifies Microsoft DirectXShaderCompiler v1.8.2502.')
+        : tb(whyNot) || null,
+      data: { key: 'pack-action' },
+    });
+  } else {
+    button = ui.btn(t(pending === 'start-pack' ? 'Starting…' : 'Build shader pack'), {
+      cls: 'prep-btn',
+      act: 'build-pack',
+      kind: sp.valid ? '' : 'primary',
+      disabled: !!blocked || !!pending,
+      title: tb(blocked) || null,
+      data: { key: 'pack-action' },
+    });
+  }
+
   const stats = phase === 'done' && !pending && !v.running ? sp.stats : null;
   const elapsed = duration(stats?.elapsed_ms);
   const time = elapsed ? `<span class="pack-time" lang="${language()}">${api.icon('clock', 14)}${ui.esc(elapsed)}</span>` : '';
   let hintText = '';
   let hintWarn = false;
-  if (!sp.active) {
-    if (!sp.has_shaders && !sp.dxc_available) hintText = t('Needs created-shaders.bin (play once or import a cache) and Windows SDK dxc.exe.');
-    else if (!sp.has_shaders) hintText = t('Needs created-shaders.bin — play once or import a cache to record shaders first.');
-    else if (!sp.dxc_available) hintText = t('Windows SDK dxc.exe not found — install the Windows SDK, set DXC, or place dxc.exe beside the runtime.');
-    else if (sp.present && !sp.valid) { hintText = t('Existing shader-pack.bin has an unrecognised header and will be replaced.'); hintWarn = true; }
-    else if (phase === 'error' && sp.valid) hintText = t('Previous shader-pack.bin ({size}) remains on disk.', { size: sizeLabel });
-    else if (blocked && blocked !== statusText) hintText = tb(blocked);
+  if (sp.active && sp.dxc_installing) {
+    hintText = t('Pinned to Microsoft DirectXShaderCompiler v1.8.2502 with mandatory SHA-256 verification before install.');
+  } else if (!sp.active) {
+    if (!sp.has_shaders && !sp.dxc_available) {
+      hintText = t('Clicking Install DXC fetches and SHA-256-verifies Microsoft\'s official DirectXShaderCompiler v1.8.2502 automatically. Play once or import a cache to record created-shaders.bin.');
+    } else if (!sp.dxc_available) {
+      hintText = t('Clicking Install DXC & build fetches and SHA-256-verifies Microsoft\'s official DirectXShaderCompiler v1.8.2502 automatically, then compiles shader-pack.bin.');
+    } else if (!sp.has_shaders) {
+      hintText = t('Needs created-shaders.bin — play once or import a cache to record shaders first.');
+    } else if (sp.present && !sp.valid) {
+      hintText = t('Existing shader-pack.bin has an unrecognised header and will be replaced.');
+      hintWarn = true;
+    } else if (phase === 'error' && sp.valid) {
+      hintText = t('Previous shader-pack.bin ({size}) remains on disk.', { size: sizeLabel });
+    } else if (blocked && blocked !== statusText) {
+      hintText = tb(blocked);
+    }
   }
   const hint = hintText
     ? `<div class="pack-hint${hintWarn ? ' warn' : ''}" data-key="pack-hint">${api.icon(hintWarn ? 'warn' : 'info', 14)}<span>${ui.esc(hintText)}</span></div>`
@@ -212,9 +333,10 @@ function prepCard(api, v, { pending, drawnOnly, seconds, playJob }) {
   const title = stopping ? 'Cancelling…' : empty ? 'No recorded pipelines yet' : heading;
   const blocked = p.active || empty ? '' : v.running ? 'Close the game first.'
     : v.copying ? 'Wait for the copy to finish first.'
-      : v.shader_pack?.active ? 'Wait for shader pack compilation to finish first.'
-        : p.available ? ''
-          : p.blocked || 'Preparation is not available right now.';
+      : v.shader_pack?.dxc_installing ? 'Wait for DXC installation to finish first.'
+        : v.shader_pack?.active ? 'Wait for shader pack compilation to finish first.'
+          : p.available ? ''
+            : p.blocked || 'Preparation is not available right now.';
   const idleMessage = canPlayAfter ? 'Prepare now builds pipelines without starting the game.'
     : 'Builds the pipelines ReVIve already knows, without starting the game.';
   let message = p.message || blocked || idleMessage;
@@ -329,7 +451,8 @@ function toolsFold(api, v, open) {
   const { ui } = api;
   // The cache is being written: nothing else may change it.
   const busy = v.prep?.active ? 'Wait for the preparation to finish, or cancel it.'
-    : v.shader_pack?.active ? 'Wait for shader pack compilation to finish, or cancel it.' : '';
+    : v.shader_pack?.dxc_installing ? 'Wait for DXC installation to finish, or cancel it.'
+      : v.shader_pack?.active ? 'Wait for shader pack compilation to finish, or cancel it.' : '';
   const rebuild = `<div class="tool" data-key="rebuild">
     <div class="h3">Clear the graphics cache</div>
     <p class="muted para">Use this only to recover from a broken cache. It deletes the pipeline recording and compiled shaders. Play again or import a cache to replace the recording. Saves, settings and the streaming cache stay in place.</p>
@@ -442,14 +565,14 @@ export function mount(el, api) {
       await load();
     }
   };
-  const runPack = async (what, cmd) => {
+  const runPack = async (what, cmd, args) => {
     if (!live() || prepState.pending) return;
     prepState.pending = what;
     paint();
     const n = ++asked;
     shown = n;
     try {
-      const v = await api.call(cmd);
+      const v = await api.call(cmd, args);
       if (!live()) return;
       if (what !== 'cancel-pack') prepState.pending = '';
       if (!draw(v, n)) { paint(); await load(); }
@@ -506,6 +629,8 @@ export function mount(el, api) {
       case 'prepare-play': prep('start-play', 'prepare_pipelines', { drawnOnly: prepState.drawnOnly, playAfter: true }); break;
       case 'cancel-prep': prep('cancel', 'cancel_preparation'); break;
       case 'build-pack': runPack('start-pack', 'warmup_compile_shader_pack'); break;
+      case 'install-dxc-build': runPack('start-pack', 'warmup_install_dxc', { buildAfter: true }); break;
+      case 'install-dxc': runPack('start-pack', 'warmup_install_dxc', { buildAfter: false }); break;
       case 'cancel-pack': runPack('cancel-pack', 'warmup_cancel_shader_pack'); break;
       case 'browse': act('warmup_pick_install'); break;
       case 'import-recording': {

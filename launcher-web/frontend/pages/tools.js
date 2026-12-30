@@ -41,29 +41,42 @@ export function mount(el, api, opts = {}) {
     `<section class="glass card tl-fold ${cls}" data-key="foldcard-${id}">${ui.fold(id, `<span class="h3">${esc(title)}</span><span class="spacer"></span><span class="tl-sum ${sumKind || ''}">${esc(summary)}</span>`, body, folds.has(id))}</section>`;
 
   const nvHeapBanner = (nv) => {
-    if (!nv?.applicable || nv.configured !== false) return '';
+    if (!nv?.applicable || (nv.configured !== false && !nv.shader_cache_disabled)) return '';
     const curMb = nv.mb || 512;
     const recMb = nv.recommended_mb || 2048;
-    const fixBtn = ui.btn(
-      fixingNvHeap ? t('Applying…') : t('Fix NVIDIA Shader Heap ({mb} MB)', { mb: recMb }),
-      {
-        kind: 'slant',
-        act: 'fix-nvprofile',
-        icon: 'bolt',
-        disabled: fixingNvHeap || nv.can_fix === false,
-        data: { mb: recMb },
-        title: nv.command || '',
-      },
-    );
+    const heapUnconfigured = nv.configured === false;
+    const showFix = heapUnconfigured || nv.can_fix === true;
+    const fixBtn = showFix
+      ? ui.btn(
+          fixingNvHeap ? t('Applying…') : t('Fix NVIDIA Profile ({mb} MB + DXCache)', { mb: recMb }),
+          {
+            kind: 'slant',
+            act: 'fix-nvprofile',
+            icon: 'bolt',
+            disabled: fixingNvHeap || nv.can_fix === false,
+            data: { mb: recMb },
+            title: nv.command || '',
+          },
+        )
+      : '';
     const copyBtn = nv.command
       ? ui.btn(t('Copy command'), { kind: 'sm ghost', act: 'copy-nvprofile', icon: 'copy', title: nv.command })
+      : '';
+    const titleText = heapUnconfigured
+      ? t('NVIDIA {mb} MiB shader heap limit detected', { mb: curMb })
+      : t('NVIDIA global shader cache disabled');
+    const subText = heapUnconfigured
+      ? t("NVIDIA's default 512 MiB driver shader heap causes 0x887A0005 / 0x887A0006 GPU crashes. Apply the ReVIve driver profile once to set a {mb} MiB shader heap and an isolated unlimited DXCache (asks for Administrator permission).", { mb: recMb })
+      : (nv.shader_cache_warning || t('NVIDIA Shader Cache Size is Disabled in NVIDIA Control Panel — every start recompiles shaders from scratch. Apply the ReVIve driver profile for an isolated unlimited DXCache and set Shader Cache Size to Driver Default or 10 GB+.'));
+    const extraWarn = heapUnconfigured && nv.shader_cache_disabled
+      ? `<div class="sub" style="margin-top:4px">${esc(nv.shader_cache_warning || t('Enable Shader Cache Size in NVIDIA Control Panel, or apply the ReVIve NVIDIA profile for an isolated unlimited DXCache.'))}</div>`
       : '';
     return `<section class="glass card tl-nv-banner" data-key="nv-heap-banner">
       <div class="tl-nv-head">
         <div class="icon-tile warn">${icon('warn', 18)}</div>
         <div class="grow">
-          <div class="hstack"><span class="h2">${esc(t('NVIDIA {mb} MiB shader heap limit detected', { mb: curMb }))}</span>${ui.badge(t('Action advised'), 'yellow')}</div>
-          <div class="sub">${esc(t("NVIDIA's default 512 MiB driver shader heap causes 0x887A0005 / 0x887A0006 GPU crashes in this game. Apply the ReVIve driver profile once (asks for Administrator permission)."))}</div>
+          <div class="hstack"><span class="h2">${esc(titleText)}</span>${ui.badge(t('Action advised'), 'yellow')}</div>
+          <div class="sub">${esc(subText)}</div>${extraWarn}
         </div>
         <div class="hstack">${fixBtn}${copyBtn}</div>
       </div>
@@ -282,7 +295,9 @@ export function mount(el, api, opts = {}) {
   const pcOptCard = (opt) => {
     if (!opt) return '';
     const toneCls = (tone) => (tone === 'ok' ? 'ok' : tone ? 'attn' : '');
-    const allOk = [opt.vram_tone, opt.upscaler?.tone, opt.cache?.tone, opt.nv_profile?.tone, opt.power?.tone, opt.vram_usage?.tone]
+    const sp = opt.shader_pack;
+    const spBad = sp?.present && !sp.valid ? 'warn' : 'ok';
+    const allOk = [opt.vram_tone, opt.upscaler?.tone, opt.cache?.tone, spBad, opt.nv_profile?.tone, opt.power?.tone, opt.vram_usage?.tone]
       .every((x) => !x || x === 'ok');
     const headBadge = ui.badge(t(allOk ? 'Ready' : 'Action advised'), allOk ? 'green' : 'yellow');
     const rows = [
@@ -290,8 +305,27 @@ export function mount(el, api, opts = {}) {
       [t('VRAM & stream budget'), `${opt.vram} · ${opt.vram_budget}`, toneCls(opt.vram_tone)],
       [t('Active upscaler'), `${opt.upscaler.active} · ${opt.upscaler.dll}`, toneCls(opt.upscaler.tone)],
       [t('Pipeline cache'), `${opt.cache.status} · ${opt.cache.detail}`, toneCls(opt.cache.tone)],
-      [t('NVIDIA shader heap'), `${opt.nv_profile.label} — ${opt.nv_profile.detail}`, toneCls(opt.nv_profile.tone)],
     ];
+    if (sp && typeof sp === 'object') {
+      if (sp.valid) {
+        const n = Number.isInteger(sp.entries) && sp.entries > 0 ? sp.entries : null;
+        const main = n && sp.size_text
+          ? t('Ready · {n} shaders ({size})', { n: n.toLocaleString(), size: sp.size_text })
+          : sp.size_text
+            ? t('Ready · {size}', { size: sp.size_text })
+            : t('Ready');
+        rows.push([t('AOT DXC Shader Pack'), sp.dxc_available ? `${main} · ${t('DXC ready')}` : main, 'ok']);
+      } else if (sp.present) {
+        rows.push([t('AOT DXC Shader Pack'), t('Rebuild needed · invalid shader-pack.bin header (rebuild in Warm-up)'), 'attn']);
+      } else {
+        rows.push([
+          t('AOT DXC Shader Pack'),
+          sp.dxc_available ? t('Not built yet · build in Warm-up (DXC ready)') : t('Not built yet · build in Warm-up'),
+          'attn',
+        ]);
+      }
+    }
+    rows.push([t('NVIDIA shader heap & DXCache'), `${opt.nv_profile.label} — ${opt.nv_profile.detail}`, toneCls(opt.nv_profile.tone)]);
     if (opt.power) {
       rows.push([t('Windows power mode'), `${opt.power.label} — ${opt.power.detail}`, toneCls(opt.power.tone)]);
     }
@@ -302,13 +336,18 @@ export function mount(el, api, opts = {}) {
       ? `<div class="tl-seed-chips tl-vram-chips" data-key="pc-vram-apps">${opt.vram_usage.apps.map((a) => `<span class="mono tl-seed-chip">${esc(a.name)} · ${esc(a.mb.toLocaleString())} MB</span>`).join('')}</div>`
       : '';
     const cacheOff = opt.nv_profile?.shader_cache_disabled
-      ? `<div class="tl-nv-cache-warn" data-key="pc-nv-cache-off">${icon('warn', 15)}<div><b>${esc(t('NVIDIA global shader cache disabled'))}</b> — ${esc(opt.nv_profile.shader_cache_warning || 'Enable Shader Cache Size in NVIDIA Control Panel.')}</div></div>`
+      ? `<div class="tl-nv-cache-warn" data-key="pc-nv-cache-off">${icon('warn', 15)}<div><b>${esc(t('NVIDIA global shader cache disabled'))}</b> — ${esc(opt.nv_profile.shader_cache_warning || t('Enable Shader Cache Size in NVIDIA Control Panel, or apply the ReVIve NVIDIA profile for an isolated unlimited DXCache.'))}</div></div>`
       : '';
     const recMb = opt.nv_profile?.recommended_mb || 2048;
     const actions = [];
-    if (opt.nv_profile?.applicable && opt.nv_profile.configured === false) {
+    if ((sp && typeof sp === 'object' && !sp.valid) || opt.cache?.tone !== 'ok') {
+      actions.push(ui.btn(t('Open Warm-up'), { kind: 'sm', act: 'go-warmup', icon: 'bolt' }));
+    }
+    const nvNeedsFix = opt.nv_profile?.applicable
+      && (opt.nv_profile.configured === false || (opt.nv_profile.shader_cache_disabled && opt.nv_profile.can_fix === true));
+    if (nvNeedsFix) {
       actions.push(ui.btn(
-        fixingNvHeap ? t('Applying…') : t('Fix NVIDIA Shader Heap ({mb} MB)', { mb: recMb }),
+        fixingNvHeap ? t('Applying…') : t('Fix NVIDIA Profile ({mb} MB + DXCache)', { mb: recMb }),
         {
           kind: 'sm primary',
           act: 'fix-nvprofile',
@@ -349,15 +388,25 @@ export function mount(el, api, opts = {}) {
   };
 
   // ---- Advanced ----------------------------------------------------------------------------
+  const PATH_SDK = { fidelityfx_dir: 'fidelityfx', dlss_dir: 'dlss', xess_dir: 'xess' };
   const pathRow = (p) => {
     const found = p.found && p.found.length > 1
       ? ui.select('runtime-found', '', p.found.map((f) => ({ v: f, label: f })), { width: 110, label: 'found…' })
       : '';
+    const sdkId = PATH_SDK[p.id];
+    const sdk = v?.advanced?.sdk_downloads;
+    const sdkBundle = sdkId ? (sdk?.bundles || []).find((b) => b.kind === sdkId) : null;
+    const sdkActive = sdk?.job?.active && sdk.job.kind === sdkId;
+    const sdkBtn = sdkActive
+      ? ui.btn(`${sdk.job.pct ? `${sdk.job.pct}% · ` : ''}Cancel`, { kind: 'sm danger', act: 'sdk-cancel', title: sdk.job.step_label || 'Cancel download' })
+      : sdkBundle && !sdkBundle.installed
+        ? ui.btn(sdkBundle.install_label || 'Install', { kind: 'sm primary', act: 'sdk-install', icon: 'download', disabled: !sdkBundle.can_install || !!sdk?.busy, data: { kind: sdkId }, title: sdkBundle.blocked_reason || `One-click SHA-256-verified download from ${sdkBundle.source}` })
+        : '';
     return `<div class="tl-pathrow" data-key="path-${p.id}">
       <div class="tl-plabel">${esc(p.label)}</div>
       <div class="tl-pinput"><input class="field mono" data-path="${p.id}" value="${esc(p.value ?? '')}" placeholder="${esc(p.auto ? `auto: ${p.auto}` : '(not found)')}" spellcheck="false">
-        ${ui.btn('Browse…', { kind: 'sm', act: 'browse', data: { id: p.id } })}${ui.btn('auto', { kind: 'sm ghost', act: 'auto', data: { id: p.id }, title: 'Use the discovered path', disabled: p.value == null })}</div>
-      <div class="tl-check ${p.check.kind}">${esc(p.check.text)}${found}</div>
+        ${sdkBtn}${ui.btn('Browse…', { kind: 'sm', act: 'browse', data: { id: p.id } })}${ui.btn('auto', { kind: 'sm ghost', act: 'auto', data: { id: p.id }, title: 'Use the discovered path', disabled: p.value == null })}</div>
+      <div class="tl-check ${p.check.kind}">${esc(sdkActive ? (sdk.job.step_label || 'Downloading…') : p.check.text)}${found}</div>
       ${p.hash ? `<div class="faint mono">${esc(p.hash)}</div>` : ''}${p.note ? `<div class="faint tl-small">${esc(p.note)}</div>` : ''}</div>`;
   };
 
@@ -538,6 +587,8 @@ export function mount(el, api, opts = {}) {
       case 'shortcut': act('tools_shortcut'); break;
       case 'browse': api.call('tools_pick_path', { id: d.id }).then(load).catch(() => {}); break;
       case 'auto': act('tools_set_path', { id: d.id, value: null }); break;
+      case 'sdk-install': if (d.kind) act('settings_install_sdk', { kind: d.kind }); break;
+      case 'sdk-cancel': act('settings_cancel_sdk'); break;
       case 'extra-paste': act('tools_extra', { op: 'paste' }); break;
       case 'extra-copy': api.copy(v.advanced.extra.text, 'Test switches copied.'); break;
       case 'extra-clear': act('tools_extra', { op: 'clear' }); break;

@@ -111,9 +111,11 @@ pub fn view(c: &mut Core) -> Value {
     let why_list = why_rows(c);
     let hardware = super::warmup::hardware_and_optimizations(c);
     let seeds = super::warmup::session_seeds_view(c);
+    let sdk_downloads = c.sdk_bundles_view();
     json!({
         "preparing": c.preparing(),
         "copying": c.copying(),
+        "sdk_downloads": sdk_downloads,
         "title": if c.preparing() { "Preparing pipelines" } else if running { "Game running" } else if !ready { "Almost ready" } else { "Ready to play" },
         "running": running,
         "game_line": game_line,

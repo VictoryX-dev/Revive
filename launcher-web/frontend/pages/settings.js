@@ -197,6 +197,78 @@ export function mount(el, api, opts = {}) {
       ${p.reasons.length ? ui.fold('tune-why', `<span class="semi">${esc(t('Why these settings'))}</span>`, `<ul class="tune-why">${p.reasons.map((r) => `<li>${esc(tb(r))}</li>`).join('')}</ul>`, openMore.has('tune-why')) : ''}</section>`;
   };
 
+  const fmtMb = (n) => `${(Number(n || 0) / 1048576).toFixed(1)} MB`;
+
+  /** One-click official vendor Upscaler & Frame-Gen SDK bar (Quick setup and Upscaling & frames). */
+  const sdkCard = () => {
+    const sdks = v.sdk_downloads;
+    if (!sdks || !Array.isArray(sdks.bundles)) return '';
+    const job = sdks.job || {};
+    const list = sdks.bundles
+      .filter((b) => b.upscaler && (b.relevant || job.kind === b.kind))
+      .sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended));
+    if (!list.length) return '';
+    const allReady = list.every((b) => b.installed);
+    const rows = list.map((b) => {
+      const active = !!(job.active && job.kind === b.kind);
+      const failed = !job.active && job.phase === 'failed' && job.kind === b.kind && job.error;
+      const pct = typeof job.pct === 'number' ? Math.max(0, Math.min(100, job.pct)) : null;
+      const bytesText = job.bytes_total > 0
+        ? `${fmtMb(job.bytes_done)} / ${fmtMb(job.bytes_total)}${pct != null ? ` · ${Math.round(pct)}%` : ''}`
+        : job.bytes_done > 0
+          ? `${fmtMb(job.bytes_done)}${pct != null ? ` · ${Math.round(pct)}%` : ''}`
+          : pct != null ? `${Math.round(pct)}%` : '';
+      const right = active
+        ? ui.btn(t('Cancel'), { kind: 'sm danger', icon: 'cross', act: 'sdk-cancel', aria: t('Cancel {name} download', { name: b.name }) })
+        : b.installed
+          ? `<span class="sdk-badge ok" data-key="sdk-ok-${esc(b.kind)}">${icon('check', 13)}<span>${esc(t('Installed'))}</span></span>`
+          : ui.btn(t(b.install_label), {
+              kind: b.recommended ? 'sm primary' : 'sm',
+              icon: 'download',
+              act: 'sdk-install',
+              data: { kind: b.kind },
+              disabled: !b.can_install || !!job.active || v.running,
+              title: b.blocked_reason || sdks.blocked || t('Download official {name} ({version}) and verify SHA-256 digests.', { name: b.name, version: b.version }),
+            });
+      const note = active ? ''
+        : failed ? `<div class="sdk-note err">${esc(job.error)}</div>`
+          : b.partial && Array.isArray(b.missing_dlls) && b.missing_dlls.length
+            ? `<div class="sdk-note warn">${esc(t('Missing {files} — click {btn} to install the complete bundle.', { files: b.missing_dlls.join(', '), btn: t(b.install_label) }))}</div>`
+            : '';
+      const prog = active
+        ? `<div class="sdk-prog-wrap" data-key="sdk-prog-${esc(b.kind)}">
+             <div class="sdk-bar" role="progressbar" aria-label="${esc(b.name)}" aria-valuemin="0" aria-valuemax="100"${pct != null ? ` aria-valuenow="${Math.round(pct)}"` : ''}><i class="${pct == null ? 'indet ambient' : ''}" style="${pct != null ? `width:${pct.toFixed(1)}%` : ''}"></i></div>
+             <div class="hstack sdk-meta"><span class="faint">${esc(job.step_label || t('Downloading…'))}</span><span class="spacer"></span>${bytesText ? `<span class="mono faint">${esc(bytesText)}</span>` : ''}</div>
+           </div>`
+        : '';
+      return `<div class="sdk-item${b.installed ? ' is-ok' : ''}${active ? ' is-active' : ''}" data-key="sdk-item-${esc(b.kind)}">
+        <div class="hstack sdk-row">
+          <div class="sdk-info">
+            <div class="hstack sdk-title-line">
+              <span class="sdk-name">${esc(b.name)}</span>
+              <span class="mono sdk-ver">${esc(b.version)}</span>
+              <span class="muted sdk-feat">(${esc(b.features)})</span>
+              ${b.recommended && !b.installed ? ui.badge(t('For this GPU'), 'rec') : ''}
+            </div>
+            ${note}
+          </div>
+          <div class="sdk-ctl">${right}</div>
+        </div>
+        ${prog}
+      </div>`;
+    }).join('');
+    return `<section class="sdk-card" data-key="sdk-downloads" aria-label="${esc(t('Upscaler & Frame-Gen SDKs'))}">
+      <div class="hstack sdk-head">
+        <div class="grow">
+          <div class="h3">${esc(t('Upscaler & Frame-Gen SDKs'))}</div>
+          <div class="faint sdk-sub">${esc(t('One-click official vendor downloads, verified by pinned SHA-256 digests.'))}</div>
+        </div>
+        ${allReady ? `<span class="sdk-badge ok">${icon('check', 13)}<span>${esc(t('All ready'))}</span></span>` : ''}
+      </div>
+      <div class="sdk-list">${rows}</div>
+    </section>`;
+  };
+
   const quickBody = () => {
     const available = quickGroups(v.categories);
     const summary = quickSummary(available, v.provider_ready);
@@ -214,7 +286,7 @@ export function mount(el, api, opts = {}) {
       <div class="hstack quick-head"><div class="h3">${esc(g.name)}</div><span class="spacer"></span>${ui.link(t('All options'), { act: 'cat', title: t('Open {name}', { name: g.name }), aria: `${t('All options')}: ${g.name}`, data: { i: g.i, focus: 1 } })}</div>
       <div class="rows">${g.rows.map(settingRow).join('')}</div></div>`).join('');
     return ui.card(`<div class="h2 cat-title">${esc(t('Quick setup'))}</div>
-      <div class="sub" aria-live="polite" data-key="quick-summary">${esc(summary || t('Adjust display, upscaling and frame rate here.'))}</div>${tuneCard()}${native}${groups}`, { accent: true, key: `body-${QUICK}`, cls: 'cat-body' });
+      <div class="sub" aria-live="polite" data-key="quick-summary">${esc(summary || t('Adjust display, upscaling and frame rate here.'))}</div>${tuneCard()}${sdkCard()}${native}${groups}`, { accent: true, key: `body-${QUICK}`, cls: 'cat-body' });
   };
 
   const body = () => {
@@ -228,7 +300,7 @@ export function mount(el, api, opts = {}) {
       const warn = c.untested ? ui.infoLine(t('Untested: read by the game, but their effect on PC is not checked. Leave them on Auto unless you are testing.'), 'attn') : '';
       more = ui.fold(`more-${cat}`, head, `${warn}${c.more.map(settingRow).join('')}`, openMore.has(`more-${cat}`));
     }
-    return ui.card(`<div class="h2 cat-title">${esc(c.name)}</div><div class="sub">${esc(c.about)}</div><div class="rows">${rows}</div>${c.hud ? hudBlock() : ''}${more}`, { accent: true, key: `body-${cat}`, cls: 'cat-body' });
+    return ui.card(`<div class="h2 cat-title">${esc(c.name)}</div><div class="sub">${esc(c.about)}</div>${cat === 1 ? sdkCard() : ''}<div class="rows">${rows}</div>${c.hud ? hudBlock() : ''}${more}`, { accent: true, key: `body-${cat}`, cls: 'cat-body' });
   };
 
   const draw = async () => {
@@ -303,6 +375,14 @@ export function mount(el, api, opts = {}) {
       case 'w-remove': { const l = hudList(); l.splice(Number(d.i), 1); await set('h:hud_widgets', l.join(',')); focusWidget(Number(d.i), ['[data-act="w-remove"]']); return; }
       case 'w-add': return set('h:hud_widgets', [...hudList(), d.w].join(','));
       case 'w-preset': return set('h:hud_widgets', d.list);
+      case 'sdk-install':
+        await set('sdk:install', d.kind);
+        if (lostFocus()) (el.querySelector('[data-act="sdk-cancel"]') || el.querySelector(`[data-key="cat-${cat}"]`))?.focus();
+        return;
+      case 'sdk-cancel':
+        await set('sdk:cancel', '');
+        if (lostFocus()) el.querySelector(`[data-key="cat-${cat}"]`)?.focus();
+        return;
       case 'profile':
         await api.call('apply_profile', { name: d.name }).catch(() => {});
         if (d.name !== 'auto-tune') break;

@@ -8,7 +8,7 @@ Contents:
 1. Code in the source tree
 2. Fonts embedded in the launcher
 3. Rust crates (both lock files)
-4. Binaries in release packages: AMD FidelityFX, Microsoft D3D12 Agility SDK, Microsoft Visual C++ runtime
+4. Binaries in release packages: AMD FidelityFX, Microsoft D3D12 Agility SDK, SDL3, Microsoft DirectXShaderCompiler, Microsoft Visual C++ runtime
 
 ## 1. Code in the source tree
 
@@ -959,6 +959,61 @@ freely, subject to the following restrictions:
 2. Altered source versions must be plainly marked as such, and must not be
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
+```
+
+### Microsoft DirectXShaderCompiler (1.8.2502)
+
+Files: `dxc.exe`, `dxcompiler.dll`, `dxil.dll` (signed by Microsoft), from the official
+DirectXShaderCompiler release `dxc_2025_02_20.zip`
+(https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.8.2502), redistributed
+unmodified beside `revive-runtime.exe` for ahead-of-time shader-pack compilation. Licence (LLVM
+Release License / University of Illinois/NCSA Open Source License, `LICENSE-LLVM.txt` in the
+release archive), shipped beside them as `LICENSE-DXC.txt`:
+
+```
+==============================================================================
+LLVM Release License
+==============================================================================
+University of Illinois/NCSA
+Open Source License
+
+Copyright (c) 2003-2015 University of Illinois at Urbana-Champaign.
+All rights reserved.
+
+Developed by:
+
+    LLVM Team
+
+    University of Illinois at Urbana-Champaign
+
+    http://llvm.org
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal with
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+    * Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimers.
+
+    * Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimers in the
+      documentation and/or other materials provided with the distribution.
+
+    * Neither the names of the LLVM Team, University of Illinois at
+      Urbana-Champaign, nor the names of its contributors may be used to
+      endorse or promote products derived from this Software without specific
+      prior written permission.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+CONTRIBUTORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
+SOFTWARE.
 ```
 
 ### Microsoft Visual C++ runtime (14.44)

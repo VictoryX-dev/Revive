@@ -2,6 +2,7 @@
 // shortcuts, getting started with the walkthrough, the community links and the logs zip.
 // Commands: src/commands/help.rs; checking for and installing an update are the shell's
 // update_check / update_install (the same updater as the sidebar's).
+import { t } from '../js/i18n.js';
 
 // The keyboard shortcuts: key groups (keys in a group pressed together), the separator between
 // groups, what it does.
@@ -11,7 +12,8 @@ const SHORTCUTS = [
   [[['F5']], '', 'Play'],
   [[['Ctrl', 'S']], '', 'Save settings'],
   [[['Esc']], '', 'Clear the search, close a question'],
-  [[['F9'], ['F10']], '·', 'In the game: overlay · menu'],
+  [[['F9'], ['Shift', 'F9']], '·', 'In the game: toggle HUD · cycle preset'],
+  [[['F10']], '', 'In the game: settings menu'],
 ];
 
 export function mount(el, api) {
@@ -58,7 +60,7 @@ export function mount(el, api) {
     const s = [
       { done: v.game_found, title: 'Find your game', text: 'Point ReVIve at your own copy of the game (Play, step 1).', go: 'play' },
       { done: v.detected, title: 'Set up for this PC', text: 'Select Detect and save, or review the suggestions in Quick setup.', go: 'play' },
-      { done: v.played, title: 'Play', text: 'Press PLAY (or F5). Warm-up prepares recorded pipelines before later runs.', go: 'warmup' },
+      { done: v.played, title: 'Play', text: 'Press PLAY (or F5). Warm-up prepares recorded pipelines and builds the AOT DXC shader pack before later runs.', go: 'warmup' },
     ];
     const next = s.findIndex((x) => !x.done);
     const rows = s.map((x, i) => `<div class="hp-step${x.done ? ' done' : ''}${i === next ? ' next' : ''}" data-key="hstep-${i}">
@@ -74,11 +76,37 @@ export function mount(el, api) {
         ${ui.link('Copy link', { act: 'copy-link', data: { url: l.url } })}${ui.btn('Open', { kind: 'sm', act: 'open-link', data: { which: l.id }, title: l.url })}</div>`).join('')}</div>
       <div class="hstack hp-foot">${ui.btn('Zip logs for a report', { act: 'zip', icon: 'download', title: 'One zip with the newest logs and your settings, your Windows user and PC names taken out. Nothing is sent by itself.' })}</div>`, { accent: true, key: 'gethelp' });
 
+  const features = () => {
+    const items = [
+      {
+        key: 'aot-pack',
+        title: t('AOT DXC Shader Pack'),
+        desc: 'Warm-up compiles the heaviest recorded shaders ahead of time with DXC 1.8.2502 (-O3) into shader-pack.bin to lower GPU register pressure while keeping 100% identical visuals. Release packages bundle dxc.exe + dxcompiler.dll, or Warm-up installs pinned DXC 1.8.2502 in one click.',
+        btn: ui.btn(t('Open Warm-up'), { kind: 'sm', act: 'go', data: { page: 'warmup' } }),
+      },
+      {
+        key: 'nv-profile',
+        title: t('NVIDIA shader heap & DXCache'),
+        desc: 'The one-click NVIDIA driver profile fix on Play and Tools > This PC configures a 2048 MiB shader heap (1024 MiB on 6 GB cards) to prevent 0x887A0005 / 0x887A0006 crashes and sets an isolated unlimited DXCache (--isolate-dxcache).',
+        btn: ui.btn('This PC', { kind: 'sm', act: 'pc' }),
+      },
+      {
+        key: 'perf-hud',
+        title: 'Performance HUD (F9 / Shift+F9)',
+        desc: 'Configurable 20-widget overlay including FPS, frame-time graph, 1%/0.1% lows, min/avg/max, hitches, pacing, GPU/CPU load, VRAM pools, RAM, upscaler, frame generation, resolution, pipeline compiles, copied memory, clock and session runtime (session). Edit presets and layout in Settings > Performance overlay or live in F10.',
+        btn: ui.btn(t('Settings'), { kind: 'sm', act: 'go', data: { page: 'settings' } }),
+      },
+    ];
+    return ui.card(`${ui.cardHead('Warm-up, driver profile & Performance HUD', 'Key runtime features managed directly from the launcher.', 'bolt')}
+      <div class="hp-links">${items.map((it) => `<div class="hp-link" data-key="feat-${it.key}"><div class="grow"><div class="t">${esc(it.title)}</div><div class="sub">${esc(it.desc)}</div></div>${it.btn}</div>`).join('')}</div>`, { accent: true, key: 'features' });
+  };
+
   const draw = async () => {
     v = await api.invoke('help_view');
     api.render(el, `<div class="page-head" data-key="head"><div><h1 class="h1">Help &amp; about</h1>${ui.infoLine('Point at anything in the launcher to read what it does.')}</div></div>
       <div class="grid2 collapse hp-grid" data-key="row1">${about()}${keys()}</div>
-      <div class="grid2 collapse hp-grid" data-key="row2">${steps()}${help()}</div>`);
+      <div class="grid2 collapse hp-grid" data-key="row2">${steps()}${help()}</div>
+      ${features()}`);
   };
 
   const after = () => draw().catch(console.error);
@@ -99,6 +127,7 @@ export function mount(el, api) {
         document.dispatchEvent(new CustomEvent('revive:guide'));
         break;
       case 'fix': api.go('tools', { tab: 'fix' }); break;
+      case 'pc': api.go('tools', { tab: 'pc' }); break;
       case 'go': api.go(d.page); break;
     }
   }

@@ -72,6 +72,8 @@ fn can_import(c: &Core) -> bool {
 fn unavailable(c: &Core, filled: bool) -> Option<&'static str> {
     if c.preparation.pipelines_active() {
         Some("Wait for preparation to finish, or cancel it.")
+    } else if c.preparation.dxc_installing() {
+        Some("Wait for DXC installation to finish, or cancel it.")
     } else if c.preparation.pack_active() {
         Some("Wait for shader pack compilation to finish, or cancel it.")
     } else if c.running() || c.copying() {
@@ -97,8 +99,32 @@ fn runtime_ready_for_pack(c: &Core) -> bool {
             .is_none_or(crate::settings::is_vx_runtime_version)
 }
 
+fn dxc_install_unavailable(c: &Core, build_after: bool, has_shaders: bool) -> Option<&'static str> {
+    if !cfg!(windows) {
+        Some("Automatic DXC installation is supported on Windows only.")
+    } else if c.preparation.dxc_installing() {
+        Some("DXC installation is already running.")
+    } else if c.preparation.pack_active() {
+        Some("A shader pack build is already running.")
+    } else if c.preparation.pipelines_active() {
+        Some("Wait for preparation to finish, or cancel it.")
+    } else if c.running() || c.copying() {
+        Some("Close the game and wait for any file copy to finish.")
+    } else if updating(c) {
+        Some("Wait for the launcher update to finish.")
+    } else if build_after && !runtime_ready_for_pack(c) {
+        Some("revive-runtime.exe was not found. Check Tools > Advanced > Paths.")
+    } else if build_after && !has_shaders {
+        Some("No recorded shaders (created-shaders.bin) yet. Play once or import a cache first.")
+    } else {
+        None
+    }
+}
+
 fn shader_pack_unavailable(c: &Core, has_shaders: bool, dxc_available: bool) -> Option<&'static str> {
-    if c.preparation.pack_active() {
+    if c.preparation.dxc_installing() {
+        Some("DXC installation is already running.")
+    } else if c.preparation.pack_active() {
         Some("A shader pack build is already running.")
     } else if c.preparation.pipelines_active() {
         Some("Wait for preparation to finish, or cancel it.")
@@ -111,7 +137,7 @@ fn shader_pack_unavailable(c: &Core, has_shaders: bool, dxc_available: bool) -> 
     } else if !has_shaders {
         Some("No recorded shaders (created-shaders.bin) yet. Play once or import a cache first.")
     } else if !dxc_available {
-        Some("Windows SDK dxc.exe was not found. Install the Windows SDK, set DXC, or place dxc.exe beside the runtime.")
+        Some("DirectXShaderCompiler (dxc.exe) is not installed yet. Click Install DXC to fetch v1.8.2502 automatically.")
     } else {
         None
     }
@@ -119,6 +145,12 @@ fn shader_pack_unavailable(c: &Core, has_shaders: bool, dxc_available: bool) -> 
 
 type DxcCacheKey = (Option<String>, Option<PathBuf>, Option<std::ffi::OsString>);
 static DXC_CACHE: Mutex<Option<(DxcCacheKey, Instant, Option<PathBuf>)>> = Mutex::new(None);
+
+pub(crate) fn invalidate_dxc_cache() {
+    if let Ok(mut guard) = DXC_CACHE.lock() {
+        *guard = None;
+    }
+}
 
 fn discover_dxc_cached(c: &Core) -> Option<PathBuf> {
     let runtime_dir = c.d.facts.paths.workdir();
@@ -147,11 +179,24 @@ fn discover_dxc_cached(c: &Core) -> Option<PathBuf> {
     found
 }
 
+pub(crate) fn shader_pack_summary_json(cache_dir: &Path, dxc_available: bool) -> Value {
+    let info = crate::preparation::inspect_shader_pack(cache_dir);
+    json!({
+        "present": info.present,
+        "valid": info.valid,
+        "entries": info.entries,
+        "size_text": crate::saves::size_text(info.bytes),
+        "dxc_available": dxc_available,
+    })
+}
+
 pub(crate) fn shader_pack_view(c: &Core) -> Value {
     let cache_dir = c.effective_cache_dir();
     let info = crate::preparation::inspect_shader_pack(&cache_dir);
     let has_shaders = c.has_effective_shader_catalogue();
+    let runtime_ready = runtime_ready_for_pack(c);
     let dxc = discover_dxc_cached(c);
+    let can_install_dxc = dxc_install_unavailable(c, false, has_shaders).is_none();
     let why = shader_pack_unavailable(c, has_shaders, dxc.is_some());
     let mut sp = c.preparation.pack_view();
     sp["present"] = json!(info.present);
@@ -161,8 +206,10 @@ pub(crate) fn shader_pack_view(c: &Core) -> Value {
     sp["entries"] = json!(info.entries);
     sp["cache_dir"] = json!(cache_dir.display().to_string());
     sp["has_shaders"] = json!(has_shaders);
+    sp["runtime_ready"] = json!(runtime_ready);
     sp["dxc_available"] = json!(dxc.is_some());
     sp["dxc_path"] = json!(dxc.as_ref().map(|p| p.display().to_string()));
+    sp["can_install_dxc"] = json!(can_install_dxc);
     sp["available"] = json!(why.is_none());
     if let Some(reason) = why.filter(|_| !c.preparation.pack_active()) {
         sp["blocked"] = json!(reason);
@@ -197,7 +244,13 @@ pub fn view(c: &mut Core) -> Value {
     let built = std::fs::metadata(&folder).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .filter(|_| filled).map(|d| crate::runs::ago(d.as_secs(), now));
-    let (state, sub, tone) = if c.preparation.pack_active() {
+    let (state, sub, tone) = if c.preparation.dxc_installing() {
+        (
+            "Installing DXC 1.8.2502",
+            "Downloading and verifying Microsoft DirectXShaderCompiler.",
+            "warn",
+        )
+    } else if c.preparation.pack_active() {
         ("Building shader pack", "You can use the launcher while the runtime works.", "warn")
     } else if c.preparing() {
         ("Preparing for this PC", "You can use the launcher while the runtime works.", "warn")
@@ -370,8 +423,17 @@ pub fn cancel_preparation(app: State<App>, h: AppHandle) -> Value {
 }
 
 #[tauri::command(async)]
-pub fn warmup_compile_shader_pack(app: State<App>, h: AppHandle) -> Value {
-    with(&app, &h, compile_shader_pack)
+pub fn warmup_compile_shader_pack(
+    app: State<App>,
+    h: AppHandle,
+    install_dxc_only: Option<bool>,
+) -> Value {
+    with(&app, &h, |c| compile_shader_pack(c, install_dxc_only.unwrap_or(false)))
+}
+
+#[tauri::command(async)]
+pub fn warmup_install_dxc(app: State<App>, h: AppHandle, build_after: Option<bool>) -> Value {
+    with(&app, &h, |c| install_dxc(c, build_after.unwrap_or(false)))
 }
 
 #[tauri::command(async)]
@@ -382,12 +444,54 @@ pub fn warmup_cancel_shader_pack(app: State<App>, h: AppHandle) -> Value {
     })
 }
 
-pub(crate) fn compile_shader_pack(c: &mut Core) -> Value {
+pub(crate) fn install_dxc(c: &mut Core, build_after: bool) -> Value {
     c.rederive();
+    invalidate_dxc_cache();
+    let has_shaders = c.has_effective_shader_catalogue();
+    let runtime_dir = c.d.facts.paths.workdir();
+    if crate::preparation::discover_dxc(runtime_dir.as_deref(), &c.d.plan.env).is_some() {
+        if build_after {
+            return compile_shader_pack(c, false);
+        }
+        c.say("DirectXShaderCompiler (dxc.exe) is already available.", "ok");
+        return view(c);
+    }
+    if let Some(reason) = dxc_install_unavailable(c, build_after, has_shaders) {
+        c.say(reason, "attn");
+        return view(c);
+    }
+    let cache_dir = c.effective_cache_dir();
+    let chain = build_after.then_some((&c.d.plan, cache_dir.as_path()));
+    match c
+        .preparation
+        .start_dxc_install(runtime_dir.as_deref(), chain, c.wake.clone())
+    {
+        Ok(_) => {
+            if build_after {
+                c.preparation_stats_pending = true;
+            }
+            view(c)
+        }
+        Err(e) => {
+            c.say(e, "err");
+            view(c)
+        }
+    }
+}
+
+pub(crate) fn compile_shader_pack(c: &mut Core, install_dxc_only: bool) -> Value {
+    if install_dxc_only {
+        return install_dxc(c, false);
+    }
+    c.rederive();
+    invalidate_dxc_cache();
     let cache_dir = c.effective_cache_dir();
     let has_shaders = c.has_effective_shader_catalogue();
     let runtime_dir = c.d.facts.paths.workdir();
     let dxc = crate::preparation::discover_dxc(runtime_dir.as_deref(), &c.d.plan.env);
+    if dxc.is_none() && cfg!(windows) {
+        return install_dxc(c, true);
+    }
     if let Some(reason) = shader_pack_unavailable(c, has_shaders, dxc.is_some()) {
         c.say(reason, "attn");
         return view(c);
@@ -790,7 +894,7 @@ pub fn fix_nvidia_heap(app: State<App>, h: AppHandle, mb: Option<u32>) -> Result
             ""
         };
         c.say(
-            format!("NVIDIA shader heap set to {confirmed} MiB.{suffix}"),
+            format!("NVIDIA shader heap set to {confirmed} MiB with isolated DXCache.{suffix}"),
             "ok",
         );
         hw_view
@@ -966,6 +1070,9 @@ pub(crate) fn hardware_and_optimizations(c: &mut Core) -> Value {
     let folder = c.pipeline_folder();
     let filled = c.cache_filled();
     let cache = cache_readiness_json(&folder, filled, c.preparing());
+    let eff_cache = c.effective_cache_dir();
+    let dxc_available = discover_dxc_cached(c).is_some();
+    let shader_pack = shader_pack_summary_json(&eff_cache, dxc_available);
     let upscaler = upscaler_status(c);
     let power = preflight::power_preflight_json();
     let Some(g) = c.hw.gpu().cloned() else {
@@ -978,6 +1085,7 @@ pub(crate) fn hardware_and_optimizations(c: &mut Core) -> Value {
             "vram_tone": "warn",
             "upscaler": upscaler,
             "cache": cache,
+            "shader_pack": shader_pack,
             "power": power,
             "vram_usage": {
                 "available": false,
@@ -992,6 +1100,7 @@ pub(crate) fn hardware_and_optimizations(c: &mut Core) -> Value {
             "nv_profile": {
                 "applicable": false,
                 "configured": null,
+                "needs_cache_fix": false,
                 "mb": null,
                 "recommended_mb": null,
                 "can_fix": false,
@@ -1050,6 +1159,7 @@ pub(crate) fn hardware_and_optimizations(c: &mut Core) -> Value {
         "vram_tone": vram_tone,
         "upscaler": upscaler,
         "cache": cache,
+        "shader_pack": shader_pack,
         "power": power,
         "vram_usage": vram_usage,
         "nv_profile": nv_profile,
@@ -1299,6 +1409,23 @@ mod tests {
             plan.env.get("VICTORYX_CACHE_DIR").map(String::as_str),
             Some(custom_cache.to_string_lossy().as_ref())
         );
+        // Validate shader_pack_summary_json shape used by hardware_and_optimizations.
+        let summary = super::shader_pack_summary_json(&dir, true);
+        assert_eq!(summary["present"], true);
+        assert_eq!(summary["valid"], true);
+        assert_eq!(summary["entries"], 12);
+        assert_eq!(summary["dxc_available"], true);
+        assert!(summary["size_text"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let missing_summary = super::shader_pack_summary_json(&dir.join("empty-cache"), false);
+        assert_eq!(missing_summary["present"], false);
+        assert_eq!(missing_summary["valid"], false);
+        assert!(missing_summary["entries"].is_null());
+        assert_eq!(missing_summary["dxc_available"], false);
+
+        super::invalidate_dxc_cache();
+        assert!(super::DXC_CACHE.lock().unwrap().is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

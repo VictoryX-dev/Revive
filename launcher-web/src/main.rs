@@ -72,6 +72,7 @@ mod runs;
 #[path = "../../launcher/src/saves.rs"]
 #[allow(dead_code)]
 mod saves;
+mod sdk_install;
 #[path = "../../launcher/src/session.rs"]
 #[allow(dead_code)]
 mod session;
