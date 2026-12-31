@@ -44,6 +44,13 @@
 //!   stores a program guards with sizes from its data are reached too.
 //! - `VX_DIFF_A` / `VX_DIFF_B`: `REVIVE_EXACT_OPT` of each side (default `0` / `1`).
 //!   `VX_DIFF_B=0` compares the baseline with itself: the harness's own check.
+//! - `VX_DIFF_PROFILE_B`: WARP only. Compare the normal profile against this override,
+//!   with the production `emit::exact_opt()` setting on both sides (ignores `VX_DIFF_A/B`).
+//!   Each file must contain exactly one compute container, with its 16 lowercase hex
+//!   program hash as the file stem. Proofs accept 1 to 4096 distinct seeds.
+//!   Each program emits a `TUNE_PROOF` line. Passing requires different DXIL, every output
+//!   stable and bit-identical on every seed, and at least one output per seed that differs
+//!   from its initial contents and is not all zero. Skips and partial runs fail the test.
 //! - `VX_DIFF_ATTRS`: the pixel programs' vertex attributes: `flat` (one value per draw, the
 //!   same at every corner), `vary` (random per corner), or by default flat for even seeds and
 //!   varied for odd ones. A console program may read a lane's value as the wave's (the
@@ -141,6 +148,7 @@ struct Settings {
     programs: Vec<PathBuf>,
     seeds: Vec<u64>,
     sides: [bool; 2],
+    profile_b: Option<String>,
     groups: [u32; 3],
     size: u32,
     show: usize,
@@ -169,7 +177,20 @@ fn settings() -> Result<Option<Settings>, String> {
     if hardware && finished.as_ref().is_none_or(|f| !f.is_file()) {
         return Err("VX_DIFF_ADAPTER=hw runs only programs that finished on WARP: set VX_DIFF_FINISHED to the file a WARP run wrote".into());
     }
-    let Some(set) = settings_of_programs()? else {
+    let profile_b = match std::env::var("VX_DIFF_PROFILE_B") {
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(format!("VX_DIFF_PROFILE_B: {e}")),
+        Ok(value) => {
+            if hardware {
+                return Err("VX_DIFF_PROFILE_B requires WARP".into());
+            }
+            let profile = value.trim();
+            emit::with_profile_override(profile, || ())
+                .ok_or_else(|| format!("unknown VX_DIFF_PROFILE_B={profile:?}"))?;
+            Some(profile.to_owned())
+        }
+    };
+    let Some(set) = settings_of_programs(profile_b)? else {
         return Ok(None);
     };
     let mut set = Settings { hardware, as_rdna4, finished, ..set };
@@ -195,30 +216,54 @@ fn finished_names(path: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-fn settings_of_programs() -> Result<Option<Settings>, String> {
+fn settings_of_programs(profile_b: Option<String>) -> Result<Option<Settings>, String> {
     let Ok(programs) = std::env::var("VX_DIFF_PROGRAMS") else {
+        if profile_b.is_some() {
+            return Err("VX_DIFF_PROFILE_B requires VX_DIFF_PROGRAMS".into());
+        }
         return Ok(None);
     };
     let mut paths = Vec::new();
     for part in programs.split([';', ',']).map(str::trim).filter(|p| !p.is_empty()) {
         let p = PathBuf::from(part);
         if p.is_dir() {
-            let mut found: Vec<PathBuf> = std::fs::read_dir(&p)
-                .map_err(|e| format!("VX_DIFF_PROGRAMS {}: {e}", p.display()))?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|f| f.extension().is_some_and(|x| x == "bin"))
-                .collect();
+            let entries = std::fs::read_dir(&p).map_err(|e| format!("VX_DIFF_PROGRAMS {}: {e}", p.display()))?;
+            let mut found = Vec::new();
+            for entry in entries {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(e) if profile_b.is_some() => return Err(format!("VX_DIFF_PROGRAMS {}: {e}", p.display())),
+                    Err(_) => continue,
+                };
+                if path.extension().is_some_and(|x| x == "bin") {
+                    found.push(path);
+                }
+            }
+            if profile_b.is_some() && found.is_empty() {
+                return Err(format!("VX_DIFF_PROGRAMS {}: no .bin programs", p.display()));
+            }
             found.sort();
             paths.extend(found);
         } else {
             paths.push(p);
         }
     }
-    let seeds = parse_seeds(std::env::var("VX_DIFF_SEEDS").ok().as_deref());
+    let seed_spec = match std::env::var("VX_DIFF_SEEDS") {
+        Err(e @ std::env::VarError::NotUnicode(_)) if profile_b.is_some() => return Err(format!("VX_DIFF_SEEDS: {e}")),
+        spec => spec.ok(),
+    };
     let side = |name: &str, default: bool| match std::env::var(name).ok().as_deref().map(str::trim) {
         Some("0") => false,
         Some("1") => true,
         _ => default,
+    };
+    let (seeds, sides) = if profile_b.is_some() {
+        if paths.is_empty() {
+            return Err("VX_DIFF_PROFILE_B requires at least one program".into());
+        }
+        (parse_proof_seeds(seed_spec.as_deref())?, [emit::exact_opt(); 2])
+    } else {
+        (parse_seeds(seed_spec.as_deref()), [side("VX_DIFF_A", false), side("VX_DIFF_B", true)])
     };
     let groups = std::env::var("VX_DIFF_GROUPS")
         .ok()
@@ -233,7 +278,8 @@ fn settings_of_programs() -> Result<Option<Settings>, String> {
     Ok(Some(Settings {
         programs: paths,
         seeds,
-        sides: [side("VX_DIFF_A", false), side("VX_DIFF_B", true)],
+        sides,
+        profile_b,
         groups,
         size: number("VX_DIFF_SIZE", 64).clamp(8, 1024) as u32,
         show: number("VX_DIFF_SHOW", 8),
@@ -263,12 +309,73 @@ fn parse_seeds(value: Option<&str>) -> Vec<u64> {
     (0..v.parse().unwrap_or(8)).collect()
 }
 
+const MAX_PROOF_SEEDS: usize = 4096;
+
+/// A proof must cover exactly the requested inputs. Bound counts before expanding ranges.
+fn parse_proof_seeds(spec: Option<&str>) -> Result<Vec<u64>, String> {
+    let Some(spec) = spec else { return Ok(parse_seeds(None)) };
+    let invalid = || {
+        format!("VX_DIFF_SEEDS must specify 1 to {MAX_PROOF_SEEDS} distinct seeds for a profile proof")
+    };
+    let number = |s: &str| s.trim().parse::<u64>().map_err(|_| invalid());
+    let (start, end) = if let Some((a, b)) = spec.split_once("..") {
+        (number(a)?, number(b)?)
+    } else if spec.contains(',') {
+        let mut seeds = Vec::new();
+        let mut seen = BTreeSet::new();
+        for item in spec.split(',') {
+            let seed = number(item)?;
+            if seeds.len() == MAX_PROOF_SEEDS || !seen.insert(seed) {
+                return Err(invalid());
+            }
+            seeds.push(seed);
+        }
+        return Ok(seeds);
+    } else {
+        (0, number(spec)?)
+    };
+    if end <= start || end - start > MAX_PROOF_SEEDS as u64 {
+        return Err(invalid());
+    }
+    Ok((start..end).collect())
+}
+
 #[test]
 fn seeds_parse_as_count_list_or_range() {
     assert_eq!(parse_seeds(None), [0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(parse_seeds(Some("2")), [0, 1]);
     assert_eq!(parse_seeds(Some("3, 7,11")), [3, 7, 11]);
     assert_eq!(parse_seeds(Some("5..8")), [5, 6, 7]);
+}
+
+#[test]
+fn profile_seeds_cannot_fall_back_or_drop_inputs() {
+    for spec in ["0", "7..7", "7..2", "bad..2", "..2", "2..", "3,bad,7", "3,", "2,2", ""] {
+        assert!(parse_proof_seeds(Some(spec)).is_err(), "{spec:?}");
+    }
+    for spec in [None, Some("2"), Some("11, 3,7"), Some("5..8")] {
+        assert_eq!(parse_proof_seeds(spec).unwrap(), parse_seeds(spec));
+    }
+}
+
+#[test]
+fn profile_seeds_bound_expansion_without_limiting_seed_ids() {
+    let max = u64::MAX;
+    let too_many = MAX_PROOF_SEEDS + 1;
+    for spec in [
+        max.to_string(),
+        format!("0..{max}"),
+        format!("bad..{max}"),
+        format!("1..{}", too_many + 1),
+    ] {
+        assert!(parse_proof_seeds(Some(&spec)).is_err(), "{spec}");
+    }
+    let list = (0..too_many).map(|s| s.to_string()).collect::<Vec<_>>().join(",");
+    assert!(parse_proof_seeds(Some(&list)).is_err());
+    assert_eq!(parse_proof_seeds(Some(&MAX_PROOF_SEEDS.to_string())).unwrap().len(), MAX_PROOF_SEEDS);
+    assert_eq!(parse_proof_seeds(Some(&format!("{}..{max}", max - 2))).unwrap(), [max - 2, max - 1]);
+    assert_eq!(parse_proof_seeds(Some(&format!("{max},0"))).unwrap(), [max, 0]);
+    assert_eq!(parse_seeds(Some(&too_many.to_string())).len(), too_many);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2120,9 +2227,15 @@ fn differing_names_each_changed_dword_once() {
 #[derive(Default)]
 struct Outcome {
     name: String,
+    /// Filled only after checking the compute container read for this proof.
+    proof_hash: Option<String>,
     stage: String,
     status: String,
-    same_dxil: bool,
+    /// None until both translations are available.
+    changed_dxil: Option<bool>,
+    completed: usize,
+    written_seeds: usize,
+    device_lost: bool,
     outputs: usize,
     written: BTreeSet<String>,
     zero: BTreeSet<String>,
@@ -2133,6 +2246,143 @@ struct Outcome {
     compared: BTreeMap<String, (usize, usize)>,
     differences: usize,
     notes: BTreeSet<String>,
+}
+
+impl Outcome {
+    /// Heap picks can share a name. Use the readback ordinal among writable resources
+    /// because the number of read-only views in the plan can vary with the seed.
+    fn output_key(&self, ordinal: usize, name: &str) -> String {
+        if self.proof_hash.is_some() { format!("[{ordinal}] {name}") } else { name.to_owned() }
+    }
+
+    /// Record one output for this seed and report whether it has a stable, nonzero write.
+    fn record_output(
+        &mut self,
+        ordinal: usize,
+        name: &str,
+        unstable: usize,
+        data: &[u8],
+        init: &[u8],
+    ) -> bool {
+        let key = self.output_key(ordinal, name);
+        let tally = self.compared.entry(key.clone()).or_default();
+        if unstable != 0 {
+            tally.1 += 1;
+            let most = self.nondeterministic.entry(key).or_default();
+            *most = (*most).max(unstable);
+            return false;
+        }
+        tally.0 += 1;
+        if data.iter().all(|&x| x == 0) {
+            self.zero.insert(key);
+        } else if data == init {
+            self.unwritten.insert(key);
+        } else {
+            self.written.insert(key);
+            return true;
+        }
+        false
+    }
+
+    /// Counts in `compared` cover individual outputs. Checking the totals as well as the
+    /// seed count prevents a missing output or a skipped comparison from passing.
+    fn tune_proof(&self, profile: &str, seeds: &[u64]) -> (bool, String) {
+        let requested = seeds.len();
+        let changed = self.changed_dxil == Some(true);
+        let complete = !self.device_lost
+            && requested > 0
+            && self.completed == requested
+            && self.outputs > 0
+            && self.compared.len() == self.outputs
+            && self.compared.values().all(|&(checked, skipped)| checked + skipped == requested);
+        let deterministic = complete
+            && self.nondeterministic.is_empty()
+            && self.compared.values().all(|&(_, skipped)| skipped == 0);
+        let matching = deterministic && self.differences == 0;
+        let non_vacuous = complete && self.written_seeds == requested && !self.written.is_empty();
+        let pass = self.proof_hash.as_ref() == Some(&self.name) && changed && matching && non_vacuous;
+        // Windows file stems can contain spaces. Keep each key=value a single token.
+        let name = self.name.replace('%', "%25").replace(' ', "%20").replace('=', "%3D");
+        let ids = seeds.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        let line = format!(
+            "TUNE_PROOF name={name} profile={profile} seeds={requested} seed_ids={ids} completed={} \
+             changed_dxil={} complete={} deterministic={} matching={} non_vacuous={} \
+             outputs={} written={} written_seeds={} unstable={} differences={} pass={}",
+            self.completed, u8::from(changed), u8::from(complete), u8::from(deterministic),
+            u8::from(matching), u8::from(non_vacuous), self.outputs, self.written.len(),
+            self.written_seeds, self.nondeterministic.len(), self.differences, u8::from(pass)
+        );
+        (pass, line)
+    }
+}
+
+#[test]
+fn profile_proof_tracks_same_named_outputs_by_readback_ordinal() {
+    let mut o = Outcome {
+        name: "0123456789abcdef".into(),
+        proof_hash: Some("0123456789abcdef".into()),
+        changed_dxil: Some(true),
+        completed: 2,
+        written_seeds: 2,
+        outputs: 2,
+        ..Default::default()
+    };
+    let name = "picked from the heap by data RW Typed";
+    for _ in 0..2 {
+        assert!(o.record_output(0, name, 0, &[1], &[0]));
+        assert!(o.record_output(1, name, 0, &[2], &[0]));
+    }
+    let (pass, line) = o.tune_proof("balanced", &[3, 7]);
+    assert!(pass && line.contains("outputs=2 written=2 "), "{line}");
+
+    o.completed += 1;
+    o.written_seeds += 1;
+    assert!(o.record_output(0, name, 0, &[1], &[0]));
+    assert!(o.record_output(1, "other UAV", 0, &[2], &[0]));
+    let (pass, line) = o.tune_proof("balanced", &[3, 7, 11]);
+    assert!(!pass && line.contains(" complete=0 "), "{line}");
+}
+
+#[test]
+fn profile_proof_requires_changed_dxil_and_a_stable_write_on_every_seed() {
+    let good = || Outcome {
+        name: "0123456789abcdef".into(),
+        proof_hash: Some("0123456789abcdef".into()),
+        changed_dxil: Some(true),
+        completed: 2,
+        written_seeds: 2,
+        outputs: 1,
+        written: BTreeSet::from(["out".into()]),
+        compared: BTreeMap::from([("out".into(), (2, 0))]),
+        ..Default::default()
+    };
+    let proof = |o: Outcome| o.tune_proof("balanced", &[3, 7]);
+    let (pass, line) = proof(good());
+    assert!(pass);
+    assert_eq!(line, "TUNE_PROOF name=0123456789abcdef profile=balanced seeds=2 seed_ids=3,7 completed=2 \
+                      changed_dxil=1 complete=1 deterministic=1 matching=1 non_vacuous=1 \
+                      outputs=1 written=1 written_seeds=2 unstable=0 differences=0 pass=1");
+    let (pass, line) = proof(Outcome { name: "test shader".into(), ..good() });
+    assert!(!pass && line.starts_with("TUNE_PROOF name=test%20shader "));
+    for rejected in [
+        Outcome::default(),
+        Outcome { proof_hash: None, ..good() },
+        Outcome { name: "0123456789abcdee".into(), ..good() },
+        Outcome { name: "0123456789ABCDEF".into(), ..good() },
+        Outcome { changed_dxil: Some(false), ..good() },
+        Outcome { completed: 1, ..good() },
+        Outcome { device_lost: true, ..good() },
+        Outcome { outputs: 0, ..good() },
+        Outcome { written_seeds: 1, ..good() },
+        Outcome { written: BTreeSet::new(), ..good() },
+        Outcome { compared: BTreeMap::from([("out".into(), (1, 0))]), ..good() },
+        Outcome { compared: BTreeMap::from([("out".into(), (1, 1))]), ..good() },
+        Outcome { nondeterministic: BTreeMap::from([("out".into(), 1)]), ..good() },
+        Outcome { differences: 1, ..good() },
+    ] {
+        let (pass, line) = proof(rejected);
+        assert!(!pass && line.ends_with(" pass=0"), "{line}");
+    }
 }
 
 fn translate(bytes: &[u8], on: bool, undeclared_wave: bool) -> (Result<HostShader, String>, Vec<(u8, u32, (u32, u32))>) {
@@ -2152,13 +2402,64 @@ fn declared_wave(dxil: &[u8]) -> Option<u32> {
     (min != 0).then_some(min)
 }
 
-fn native_of(bytes: &[u8]) -> Option<NativeProgram> {
+fn native_of(bytes: &[u8]) -> Option<(Container<'_>, NativeProgram)> {
     let c = Container::parse(bytes).ok()?;
     let part = c.part(FourCC::DXIL)?;
-    vx_shader::native_programs(part.data)
+    let native = vx_shader::native_programs(part.data)
         .ok()?
         .into_iter()
-        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))?;
+    Some((c, native))
+}
+
+/// Match emit::by_hash::hash on the declared DXBC bytes. A proof file must end there.
+fn proof_hash(c: &Container<'_>, file_len: usize, stage: HwStage, name: &str) -> Result<String, String> {
+    if c.raw.len() != file_len {
+        return Err("trailing data after the program container".into());
+    }
+    if stage != HwStage::Cs {
+        return Err(format!("profile proof requires a compute program, found {stage:?}"));
+    }
+    let hash = blake3::hash(c.raw).to_hex()[..16].to_owned();
+    if name != hash {
+        return Err(format!("profile proof requires the file stem to equal the program hash {hash}"));
+    }
+    Ok(hash)
+}
+
+#[path = "page_boundaries/page_boundary_input.rs"]
+mod page_boundary_input;
+
+#[test]
+fn profile_proof_requires_compute_and_an_exact_program_hash() {
+    let bytes = page_boundary_input::boundary_container(&[0xbf81_0000], 1, 0, [1; 3]);
+    let (c, native) = native_of(&bytes).unwrap();
+    let digest = blake3::hash(&bytes);
+    let key = u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
+    let name = format!("{key:016x}");
+    assert_eq!(proof_hash(&c, bytes.len(), native.stage, &name).unwrap(), name);
+    for bad in [
+        format!("{:016x}", key ^ 1), name[..15].to_owned(), format!("0{name}"), format!("g{}", &name[1..]),
+    ] {
+        assert!(proof_hash(&c, bytes.len(), native.stage, &bad).is_err(), "{bad}");
+    }
+    for stage in [HwStage::Ps, HwStage::Vs, HwStage::Ms] {
+        assert!(proof_hash(&c, bytes.len(), stage, &name).is_err(), "{stage:?}");
+    }
+}
+
+#[test]
+fn profile_proof_rejects_trailing_bytes_under_either_hash() {
+    let mut bytes = page_boundary_input::boundary_container(&[0xbf81_0000], 1, 0, [1; 3]);
+    assert!(native_of(&bytes[..bytes.len() - 1]).is_none());
+    let declared = blake3::hash(&bytes).to_hex();
+    bytes.push(0);
+    let whole = blake3::hash(&bytes).to_hex();
+    // Ordinary comparisons still accept the declared container at the start of the file.
+    let (c, native) = native_of(&bytes).unwrap();
+    for name in [&declared[..16], &whole[..16]] {
+        assert!(proof_hash(&c, bytes.len(), native.stage, name).is_err());
+    }
 }
 
 /// Runs one program for every seed; differences go to `failures`.
@@ -2172,11 +2473,20 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
             return o;
         }
     };
-    let Some(native) = native_of(&bytes) else {
+    let Some((container, native)) = native_of(&bytes) else {
         o.status = "no console program in the container".into();
         return o;
     };
     o.stage = format!("{:?}", native.stage);
+    if set.profile_b.is_some() {
+        match proof_hash(&container, bytes.len(), native.stage, &name) {
+            Ok(hash) => o.proof_hash = Some(hash),
+            Err(reason) => {
+                o.status = reason;
+                return o;
+            }
+        }
+    }
     // A device whose waves cannot be of the size the translation declares (WARP: 4 lanes)
     // refuses its pipeline: there both sides are translated without the declaration.
     let declared = match translate(&bytes, set.sides[0], false).0 {
@@ -2191,7 +2501,11 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
         ));
     }
     let (a, ka) = translate(&bytes, set.sides[0], undeclared);
-    let (b, kb) = translate(&bytes, set.sides[1], undeclared);
+    let side_b = || translate(&bytes, set.sides[1], undeclared);
+    let (b, kb) = match &set.profile_b {
+        Some(profile) => emit::with_profile_override(profile, side_b).expect("profile checked in settings"),
+        None => side_b(),
+    };
     let (a, b) = match (a, b) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), Ok(_)) => {
@@ -2208,12 +2522,12 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
             return o;
         }
     };
+    o.changed_dxil = Some(a.dxil != b.dxil);
     if interface(&a) != interface(&b) || ka != kb {
         o.status = "FAIL: the two translations bind differently".into();
         failures.push(format!("{name}: interface differs between the sides:\nA {:?}\nB {:?}", interface(&a), interface(&b)));
         return o;
     }
-    o.same_dxil = a.dxil == b.dxil;
     // The two DXIL containers, for counting what a rewrite changed (`dxc -dumpbin`), and for
     // the programs nothing here can run.
     if let Some(dir) = std::env::var_os("VX_DIFF_DUMP").map(PathBuf::from) {
@@ -2226,6 +2540,10 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
     }
     if std::env::var_os("VX_DIFF_TRANSLATE_ONLY").is_some() {
         o.status = "translated only (VX_DIFF_TRANSLATE_ONLY)".into();
+        return o;
+    }
+    if set.profile_b.is_some() && o.changed_dxil == Some(false) {
+        o.status = "skipped: identical profile DXIL".into();
         return o;
     }
     let pixel = match a.stage {
@@ -2281,7 +2599,7 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
         a.stage,
         a.dxil.len(),
         b.dxil.len(),
-        if o.same_dxil { " (identical)" } else { "" },
+        if o.changed_dxil == Some(false) { " (identical)" } else { "" },
         t.elapsed().as_secs_f64()
     );
     if verbose() {
@@ -2342,34 +2660,25 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
         o.notes.extend(plan.notes.iter().cloned());
         let outputs: Vec<&Res> = plan.res.iter().filter(|r| r.output).collect();
         o.outputs = outputs.len();
+        let mut wrote = false;
         for (k, r) in outputs.iter().enumerate() {
             let (ra, rb) = (&results[0][0][k], &results[1][0][k]);
             let unstable: BTreeSet<usize> = differing(ra, &results[0][1][k])
                 .into_iter()
                 .chain(differing(rb, &results[1][1][k]))
                 .collect();
-            let tally = o.compared.entry(r.name.clone()).or_default();
+            wrote |= o.record_output(k, &r.name, unstable.len(), ra, &r.init);
             if !unstable.is_empty() {
                 // The whole output is left out for this seed, not only the dwords seen to move:
                 // a program whose result depends on the wave's lanes can give any dword either
                 // way, and two runs of a side do not show every way.
-                tally.1 += 1;
-                let most = o.nondeterministic.entry(r.name.clone()).or_default();
-                *most = (*most).max(unstable.len());
                 continue;
-            }
-            tally.0 += 1;
-            if ra.iter().all(|&x| x == 0) {
-                o.zero.insert(r.name.clone());
-            } else if *ra == r.init {
-                o.unwritten.insert(r.name.clone());
-            } else {
-                o.written.insert(r.name.clone());
             }
             let diffs = differing(ra, rb);
             if !diffs.is_empty() {
                 o.differences += diffs.len();
-                let mut text = format!("{name}: seed {seed}, {}: {} dwords differ (A vs B)", r.name, diffs.len());
+                let output = o.output_key(k, &r.name);
+                let mut text = format!("{name}: seed {seed}, {output}: {} dwords differ (A vs B)", diffs.len());
                 for &at in diffs.iter().take(set.show) {
                     let w = |v: &[u8]| u32::from_le_bytes(v[at..at + 4].try_into().unwrap_or([0; 4]));
                     text.push_str(&format!(
@@ -2385,6 +2694,8 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
                 failures.push(text);
             }
         }
+        o.completed += 1;
+        o.written_seeds += usize::from(wrote);
         eprintln!(
             "  seed {seed}: {} outputs, {} view slots, {} differing dwords so far",
             outputs.len(),
@@ -2406,7 +2717,11 @@ fn one_program(gpu: &mut Gpu, set: &Settings, path: &Path, failures: &mut Vec<St
 #[test]
 #[ignore]
 fn translate_dump_rdna4() {
-    let Ok(Some(set)) = settings_of_programs() else {
+    // When all ignored tests are selected, the WARP profile run owns its DXIL dumps.
+    if std::env::var_os("VX_DIFF_PROFILE_B").is_some() {
+        return;
+    }
+    let Ok(Some(set)) = settings_of_programs(None) else {
         eprintln!("translate_dump_rdna4: set VX_DIFF_PROGRAMS");
         return;
     };
@@ -2435,6 +2750,66 @@ fn translate_dump_rdna4() {
     }
 }
 
+/// Run with `--ignored --exact profile_production_rdna4` to compare with game warm-up dumps.
+/// Keep production heap picks and wave sizes on both sides, without creating a device.
+#[test]
+#[ignore]
+fn profile_production_rdna4() {
+    let Some(profile) = std::env::var_os("VX_DIFF_PROFILE_B") else { return };
+    let Some(dir) = std::env::var_os("VX_DIFF_DUMP") else { return };
+    let profile = profile.to_str().expect("VX_DIFF_PROFILE_B").trim();
+    let set = settings_of_programs(Some(profile.to_owned())).expect("profile inputs").expect("VX_DIFF_PROGRAMS");
+    let dir = PathBuf::from(dir);
+    vx_core::ensure_outside_repo(&dir).expect("VX_DIFF_DUMP must be outside the workspace");
+    std::fs::create_dir_all(&dir).expect("VX_DIFF_DUMP");
+    set_host_rdna4();
+    for path in &set.programs {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let (container, native) = native_of(&bytes).unwrap_or_else(|| panic!("{name}: no console program"));
+        let hash = proof_hash(&container, bytes.len(), native.stage, &name).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let a = emit::translate(&bytes).unwrap_or_else(|e| panic!("{hash}: side A: {e}"));
+        let ka = emit::take_last_heap_kinds();
+        let b = emit::with_profile_override(profile, || emit::translate(&bytes))
+            .unwrap_or_else(|| panic!("unknown VX_DIFF_PROFILE_B={profile:?}"))
+            .unwrap_or_else(|e| panic!("{hash}: side B: {e}"));
+        let kb = emit::take_last_heap_kinds();
+        assert_eq!(interface(&a), interface(&b), "{hash}: binding interface differs");
+        assert_eq!(ka, kb, "{hash}: heap kinds differ");
+        for (side, shader) in [("a", &a), ("b", &b)] {
+            let file = dir.join(format!("{hash}.production.{side}.dxil"));
+            std::fs::write(&file, &shader.dxil).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        }
+    }
+}
+
+/// WARP processes the requested paths in order. A lost or unavailable device leaves a
+/// suffix without outcomes. Emit explicit rejections for that suffix too.
+fn report_proofs(set: &Settings, outcomes: &[Outcome], failures: &mut Vec<String>) {
+    let Some(profile) = &set.profile_b else { return };
+    for (i, path) in set.programs.iter().enumerate() {
+        let skipped;
+        let outcome = match outcomes.get(i) {
+            Some(o) => o,
+            None => {
+                skipped = Outcome {
+                    name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                    status: "skipped: WARP unavailable".into(),
+                    ..Default::default()
+                };
+                &skipped
+            }
+        };
+        let (pass, line) = outcome.tune_proof(profile, &set.seeds);
+        // Start on a fresh line even when libtest has printed a test name without a newline.
+        println!("\n{line}");
+        if !pass {
+            failures.push(format!("{}: rejected profile {profile} ({})", outcome.name, outcome.status));
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn gpu_diff_exact_opt() {
@@ -2447,9 +2822,14 @@ fn gpu_diff_exact_opt() {
         Err(e) => panic!("gpu_diff: {e}"),
     };
     report_crashes();
+    let mut failures = Vec::new();
     let mut gpu = match Gpu::new(set.hardware, set.as_rdna4) {
         Ok(g) => g,
         Err(e) => {
+            if set.profile_b.is_some() {
+                report_proofs(&set, &[], &mut failures);
+                panic!("gpu_diff: no WARP device: {e}");
+            }
             eprintln!("gpu_diff: no {} device: {e}", if set.hardware { "hardware" } else { "WARP" });
             return;
         }
@@ -2468,7 +2848,6 @@ fn gpu_diff_exact_opt() {
     // On the card: only what ran to the end on WARP (`VX_DIFF_FINISHED`).
     let allowed = set.hardware.then(|| finished_names(set.finished.as_deref().expect("checked in settings")));
     let mut finished = Vec::new();
-    let mut failures = Vec::new();
     let mut outcomes = Vec::new();
     for path in &set.programs {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2476,7 +2855,7 @@ fn gpu_diff_exact_opt() {
             outcomes.push(Outcome { name: stem, status: "skipped: not recorded as finished on WARP".into(), ..Default::default() });
             continue;
         }
-        let o = one_program(&mut gpu, &set, path, &mut failures);
+        let mut o = one_program(&mut gpu, &set, path, &mut failures);
         eprintln!("{}: {}", o.name, o.status);
         if o.status.starts_with("ran") || o.status == "FAIL: differences" {
             finished.push(o.name.clone());
@@ -2489,6 +2868,7 @@ fn gpu_diff_exact_opt() {
             || removed.is_err()
             || (set.hardware && o.status.starts_with("FAIL: run"));
         if let Err(e) = removed {
+            o.device_lost = true;
             eprintln!("gpu_diff: the device is gone ({}); the programs after {} are not run", hr(e), o.name);
         }
         outcomes.push(o);
@@ -2496,6 +2876,7 @@ fn gpu_diff_exact_opt() {
             break;
         }
     }
+    report_proofs(&set, &outcomes, &mut failures);
     if let (false, Some(path)) = (set.hardware, &set.finished) {
         let mut all = finished_names(path);
         all.extend(finished);
@@ -2509,7 +2890,7 @@ fn gpu_diff_exact_opt() {
             o.name,
             o.stage,
             o.status,
-            if o.same_dxil { " (same DXIL)" } else { "" },
+            if o.changed_dxil == Some(false) { " (same DXIL)" } else { "" },
             o.outputs,
             o.written.len(),
             o.zero.len(),

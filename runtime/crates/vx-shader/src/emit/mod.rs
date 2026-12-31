@@ -106,7 +106,7 @@ mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{
     classifier_uint, code_key, code_rules_digest, profile_overrides_digest, rules_for,
-    static_rules_for,
+    static_rules_for, with_profile_override,
 };
 pub mod sites;
 mod container;

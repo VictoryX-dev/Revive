@@ -521,6 +521,16 @@ struct EnvProfiles {
 }
 
 impl EnvProfiles {
+    fn resolve(&self, h: u64) -> OptProfile {
+        if let Some(profile) = self.map.get(&h).copied().or(self.wildcard) {
+            return profile;
+        }
+        PROFILES
+            .iter()
+            .find(|e| e.0 == h)
+            .map_or(OptProfile::Auto, |e| e.1)
+    }
+
     fn digest(&self) -> [u8; 32] {
         let mut f = Feed(blake3::Hasher::new());
         // An explicit Auto can override a built-in pin, even as a wildcard.
@@ -600,23 +610,33 @@ fn env_profiles() -> &'static EnvProfiles {
     })
 }
 
+thread_local! {
+    static PROFILE_OVERRIDE: std::cell::Cell<Option<OptProfile>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the given optimization profile for nonzero program hashes on this thread.
+/// Wrap one translation to compare profiles without changing `REVIVE_SHADER_PROFILES`.
+/// The same profile names and aliases are accepted, including `auto` to bypass a pin.
+/// An unknown name returns `None` without calling `f`. Nested calls and unwinding restore
+/// the previous choice.
+pub fn with_profile_override<R>(profile: &str, f: impl FnOnce() -> R) -> Option<R> {
+    let profile = OptProfile::parse(profile)?;
+    Some(crate::with_translation_setting(
+        &PROFILE_OVERRIDE,
+        Some(profile),
+        f,
+    ))
+}
+
 /// The resolved optimization profile for program hash `h`.
 /// Returns `OptProfile::Auto` for `h == 0` (synthetic modules outside `enter_hash`).
 pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if h == 0 {
         return OptProfile::Auto;
     }
-    let env = env_profiles();
-    if let Some(&prof) = env.map.get(&h) {
-        return prof;
-    }
-    if let Some(prof) = env.wildcard {
-        return prof;
-    }
-    PROFILES
-        .iter()
-        .find(|e| e.0 == h)
-        .map_or(OptProfile::Auto, |e| e.1)
+    PROFILE_OVERRIDE
+        .get()
+        .unwrap_or_else(|| env_profiles().resolve(h))
 }
 
 /// The resolved optimization profile of the program currently being emitted on this thread.
@@ -1295,6 +1315,68 @@ mod tests {
             Some(&OptProfile::Aggressive)
         );
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+
+    #[test]
+    fn profile_selection_prefers_named_over_wildcard_over_builtin() {
+        let (pinned, builtin) = PROFILES[0];
+        assert_eq!(parse_profile_spec("").resolve(pinned), builtin);
+        assert_eq!(
+            parse_profile_spec("*=std").resolve(pinned),
+            OptProfile::Standard
+        );
+        let env = parse_profile_spec(&format!("{pinned:016x}=auto, *=agg"));
+        assert_eq!(env.resolve(pinned), OptProfile::Auto);
+        assert_eq!(env.resolve(1), OptProfile::Aggressive);
+    }
+
+    #[test]
+    fn profile_override_is_thread_local_and_restored_even_on_unwind() {
+        let pinned = PROFILES[0].0;
+        let before = opt_profile_of(pinned);
+        let result = with_profile_override(" AGG ", || {
+            assert_eq!(current_opt_profile(), OptProfile::Auto);
+            let _hash = enter_hash(pinned);
+            assert_eq!(current_opt_profile(), OptProfile::Aggressive);
+            let other = std::thread::spawn(move || opt_profile_of(pinned));
+            assert_eq!(other.join().expect("thread"), before);
+            assert_eq!(
+                with_profile_override("auto", current_opt_profile),
+                Some(OptProfile::Auto)
+            );
+            assert_eq!(current_opt_profile(), OptProfile::Aggressive);
+            assert!(with_profile_override("unknown", || panic!("invalid name")).is_none());
+            let caught = std::panic::catch_unwind(|| {
+                with_profile_override("std", || panic!("translation fault"))
+            });
+            assert!(caught.is_err());
+            current_opt_profile()
+        });
+        assert_eq!(result, Some(OptProfile::Aggressive));
+        assert_eq!(opt_profile_of(pinned), before);
+    }
+
+    #[test]
+    fn profile_override_reaches_the_optimizer_and_shader_cache_key() {
+        use crate::emit::bitcode::{Module, Term, opt};
+
+        let bytes = crate::emit::container::build(&[]);
+        let h = hash(&Container::parse(&bytes).unwrap());
+        let before = static_rules_for(&bytes);
+        let run = || {
+            let key = static_rules_for(&bytes);
+            let _hash = enter_hash(h);
+            let mut module = Module::default();
+            let entry = module.new_block();
+            module.terminate(entry, Term::Ret);
+            module.optimise(opt::LICM);
+            (module.preserve_vgpr_pressure, key)
+        };
+        let (baseline, baseline_key) = with_profile_override("standard", run).unwrap();
+        let (no_hoist, no_hoist_key) = with_profile_override("no_hoist", run).unwrap();
+        assert!(!baseline && no_hoist);
+        assert_ne!(baseline_key, no_hoist_key);
+        assert_eq!(static_rules_for(&bytes), before);
     }
 
     #[test]
