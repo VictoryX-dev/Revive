@@ -44,7 +44,8 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
         return Some(v);
     }
     // SAFETY: `v` is plain data of that many bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
@@ -126,7 +127,12 @@ fn with_records_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 /// Reads the block records at `src` into `dst`: in place through the
 /// VEH-guarded copy first (as [`read`]), else through the kernel.
 fn read_records(src: *const u8, dst: &mut [u8]) -> bool {
-    read_records_with(src, dst, crate::safecopy::copy_known, crate::host::read_into)
+    read_records_with(
+        src,
+        dst,
+        crate::safecopy::copy_known,
+        crate::host::read_into,
+    )
 }
 
 /// [`read_records`] with its two readers: `in_place` first, then `kernel`
@@ -216,7 +222,13 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// list, count, descs, cpu addresses of the sources)`: the host structures alone. The DLL's
 /// call is an HRESULT (E_INVALIDARG for a source that is not dehydrated); the host
 /// build does not read the source, and answers S_OK.
-pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+pub extern "system" fn rehydrate(
+    _this: usize,
+    list: usize,
+    count: u32,
+    descs: *const u8,
+    cpu: *const u64,
+) -> i32 {
     let _zone = vx_tracy::zone!("ray tracing: the title rehydrates structures");
     crate::rt::rehydrated(list, count, descs, cpu);
     0
@@ -290,7 +302,8 @@ pub(crate) fn arena_range(at: u64) -> Option<u64> {
     let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
     let owns_entry = read::<u64>(vtable + 0xC0).filter(|&f| f != 0)?;
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_entry as usize) };
+    let owns: extern "system" fn(u64, u64) -> u8 =
+        unsafe { std::mem::transmute(owns_entry as usize) };
     if owns(arena, at) == 0 {
         return None;
     }
@@ -298,7 +311,8 @@ pub(crate) fn arena_range(at: u64) -> Option<u64> {
         return Some(0);
     };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_entry as usize) };
+    let size: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(size_entry as usize) };
     Some(size(arena, at))
 }
 
@@ -308,7 +322,9 @@ pub(crate) fn arena_range(at: u64) -> Option<u64> {
 /// lock of the layer held.
 #[allow(dead_code)]
 pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
+    let Some((arena, entry)) = arena_entry(0x48) else {
+        return 0;
+    };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
     let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
     size(arena, at)
@@ -319,7 +335,9 @@ pub(crate) fn handed_out(at: u64) -> u64 {
 /// [`handed_out`].
 #[allow(dead_code)]
 pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
+    let Some((arena, entry)) = arena_entry(0xC0) else {
+        return false;
+    };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
     let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
     owns(arena, at) != 0
@@ -380,17 +398,29 @@ pub(crate) fn report(frames: f64) {
 #[cfg(feature = "diagnostics")]
 const WALKERS: [(&str, &str); 13] = [
     ("0873f80dd84a3c5c", "RaytraceShadows_Mixed"),
-    ("17829ac71aab4e8d", "RTDistantShadowTraceTemporalUpsample4X32_Tiled"),
+    (
+        "17829ac71aab4e8d",
+        "RTDistantShadowTraceTemporalUpsample4X32_Tiled",
+    ),
     ("32ed072b9f845048", "LaserLightShadowRaytracing"),
     ("3592426e3e9142d8", "Primary_GatherVBuffer_WithFar"),
     ("36f04a4ed0ad1d9b", "GatherAlphaVBuffer_WithFar"),
     ("559d9f0184e15fe3", "TraceShadowRays_Checkerboard"),
-    ("6d7fe7745ab9c6d8", "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar"),
+    (
+        "6d7fe7745ab9c6d8",
+        "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar",
+    ),
     ("a1b20bc47e3c9597", "RTDistantShadowTrace32_Tiled"),
-    ("afeea48bbb9913ad", "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled"),
+    (
+        "afeea48bbb9913ad",
+        "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled",
+    ),
     ("b58eb3ca6ee46427", "IrradianceCache_GatherVBuffer_WithFar"),
     ("e8c962358d862e3f", "RTDistantShadowTraceLeakPlug32_Tiled"),
-    ("f22a76fcb967ee59", "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar"),
+    (
+        "f22a76fcb967ee59",
+        "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar",
+    ),
     ("f607780aa8e502d0", "IrradianceCache_ShadowTrace_WithFar"),
 ];
 
@@ -418,21 +448,30 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
     let walk_text: Vec<String> = walks
         .iter()
         .map(|(name, n, us, longest)| {
-            format!("{name} {:.2} ms in {:.1} (longest {:.2} ms)", ms(*us), *n as f64 / frames, *longest as f64 / 1e3)
+            format!(
+                "{name} {:.2} ms in {:.1} (longest {:.2} ms)",
+                ms(*us),
+                *n as f64 / frames,
+                *longest as f64 / 1e3
+            )
         })
         .collect();
     tracing::debug!(
         "  the card's time (timing run), ray tracing: the programs that walk structures {:.1} ms a frame: {}",
         ms(walks.iter().map(|w| w.2).sum()),
-        if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
+        if walk_text.is_empty() {
+            "none".to_owned()
+        } else {
+            walk_text.join(", ")
+        },
     );
 }
 
 #[cfg(test)]
 mod packed_indices_tests {
     use super::{
-        RECORDS_SCRATCH, RECORDS_SCRATCH_KEEP, packed_indices, packed_indices_len, packed_len_read, read_records,
-        read_records_with, with_records_scratch,
+        RECORDS_SCRATCH, RECORDS_SCRATCH_KEEP, packed_indices, packed_indices_len, packed_len_read,
+        read_records, read_records_with, with_records_scratch,
     };
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
@@ -459,7 +498,10 @@ mod packed_indices_tests {
         let fallback = packed_indices_len(3, 100, &[]);
         let expected_fb = (12 + 16 * 3 + 4 * 100) + 2 * 0x1_FFFF + 256 + 4;
         assert_eq!(fallback, expected_fb);
-        assert_eq!(packed_indices_len(0, 10, &[]), (12 + 40) + 2 * 0x1_FFFF + 256 + 4);
+        assert_eq!(
+            packed_indices_len(0, 10, &[]),
+            (12 + 40) + 2 * 0x1_FFFF + 256 + 4
+        );
     }
 
     /// The thread's scratch is reused across calls: same allocation, no
@@ -562,7 +604,12 @@ mod packed_indices_tests {
         assert!(ok && kernel_called);
         assert_eq!(dst, src);
         // The in-place copy served: the kernel is not asked.
-        let ok = read_records_with(src.as_ptr(), &mut dst, |_, _, _| true, |_, _| panic!("kernel read"));
+        let ok = read_records_with(
+            src.as_ptr(),
+            &mut dst,
+            |_, _, _| true,
+            |_, _| panic!("kernel read"),
+        );
         assert!(ok);
     }
 
@@ -609,17 +656,27 @@ mod packed_indices_tests {
     #[test]
     fn packed_indices_over_an_unreadable_page_takes_the_format_furthest() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-            VirtualProtect,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
         };
         const PAGE: usize = 4096;
         // SAFETY: two committed pages of ours; the second made inaccessible.
-        let base =
-            unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
         assert!(!base.is_null());
         let mut old = 0;
         // SAFETY: the second page of the allocation above.
-        assert_ne!(unsafe { VirtualProtect(base.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old) }, 0);
+        assert_ne!(
+            unsafe { VirtualProtect(base.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old) },
+            0
+        );
         let (blocks, d1) = (8u32, 5u32);
         let header = |at: *mut u8| {
             // SAFETY: 12 writable bytes at `at` in the first page.
@@ -639,14 +696,20 @@ mod packed_indices_tests {
         header(ib);
         // SAFETY: as above.
         unsafe { std::ptr::copy_nonoverlapping(records.as_ptr(), ib.add(12), records.len() - 64) };
-        assert_eq!(packed_indices(ib as u64), packed_indices_len(blocks, d1, &[]));
+        assert_eq!(
+            packed_indices(ib as u64),
+            packed_indices_len(blocks, d1, &[])
+        );
         // Wholly readable: the records' own length.
         // SAFETY: well inside the first page.
         let ib = unsafe { base.add(256) };
         header(ib);
         // SAFETY: as above.
         unsafe { std::ptr::copy_nonoverlapping(records.as_ptr(), ib.add(12), records.len()) };
-        assert_eq!(packed_indices(ib as u64), packed_indices_len(blocks, d1, &records));
+        assert_eq!(
+            packed_indices(ib as u64),
+            packed_indices_len(blocks, d1, &records)
+        );
         // SAFETY: the allocation above, released whole.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }

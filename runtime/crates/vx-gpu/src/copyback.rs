@@ -42,9 +42,9 @@
 //! triangle collection's seed) goes up whole to the card.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -227,6 +227,19 @@ pub(crate) fn behind(
     number: u64,
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
+    behind_with(host, runs, number, moved, |_| {})
+}
+
+/// As [`behind`], with final same-group barriers recorded before any
+/// readback transitions. Only consume the prefix once a real copy list
+/// is open. With no copies or no list, the original tail stays intact.
+pub(crate) fn behind_with(
+    host: &Host,
+    runs: &[&HostList],
+    number: u64,
+    moved: &mut Vec<usize>,
+    prefix: impl FnOnce(&ID3D12GraphicsCommandList),
+) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
@@ -261,11 +274,14 @@ pub(crate) fn behind(
         from.extend(back);
     }
     let list = last.record_behind(|list| {
+        prefix(list);
+        crate::cardzones::layer(list, false, "layer: copies back behind the lists");
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
+        crate::cardzones::layer_close(list);
     });
     let Some(list) = list else {
         buffers::not_recorded(&kept);
@@ -285,6 +301,27 @@ pub(crate) fn behind(
 pub(crate) fn ran(backs: Vec<Back>) {
     for Back(k, sent) in backs {
         buffers::ran(&k, sent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::FastMap;
+
+    #[test]
+    fn repeated_writes_share_one_copy_per_destination_across_runs() {
+        let target = Arc::new(1);
+        let other = Arc::new(2);
+        let watched = FastMap::from_iter([(1, target.clone()), (2, other.clone())]);
+        let source = Arc::new(7);
+        let mut work = Vec::new();
+        for resource in [1, 1, 2, 1] {
+            let writes = FastMap::from_iter([(resource, source.clone())]);
+            buffers::collect_watched(&writes, &watched, &mut work);
+        }
+        // Two distinct destinations must both survive even for one source.
+        assert_eq!(work, [(target, source.clone()), (other, source)]);
     }
 }
 
@@ -309,10 +346,19 @@ pub mod check {
         }
         // SAFETY: the title's query object, which the sampler reads.
         unsafe {
-            let count = (query as *const u8).add(12).cast::<u32>().read_unaligned().min(3) as usize;
+            let count = (query as *const u8)
+                .add(12)
+                .cast::<u32>()
+                .read_unaligned()
+                .min(3) as usize;
             for k in 0..count {
                 for at in [24 + 32 * k, 120 + 32 * k] {
-                    buffers::judge_read((query as *const u8).add(at).cast::<usize>().read_unaligned());
+                    buffers::judge_read(
+                        (query as *const u8)
+                            .add(at)
+                            .cast::<usize>()
+                            .read_unaligned(),
+                    );
                 }
             }
         }

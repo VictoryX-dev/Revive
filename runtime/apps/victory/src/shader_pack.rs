@@ -20,15 +20,18 @@
 //! A program any step fails for is left out: the title then runs its
 //! translation, as it does without a pack. The pack is written beside its
 //! final name and renamed, so a reader never sees half a file, and it is all
-//! of what this run compiled: nothing of an earlier pack stays.
+//! of this run's selection. Verified blocks for the same translator and host
+//! are reused without running dxc or making their pipelines again.
 //!
 //! Left out before anything is compiled:
 //!
 //! - a program with a file of its own in the replacement folder, which the
 //!   layer runs whatever a pack holds;
-//! - a pixel program of a pipeline whose draws can take a quad sample mask,
-//!   or whose pipelines the catalogue does not list: such draws run a variant
-//!   of the translation, which a replaced program has not.
+//! - a program pinned to a no-hoist translation.
+//!
+//! The pipeline catalogue only affects ranking and paired validation. A masked
+//! pixel stage is translated from its original container independently of the
+//! pack, so even a program with no recorded pipelines can supply the base PSO.
 //!
 //! What a launcher reads is on standard output, a line each, flushed:
 //! `PACK progress <done> <total>`, `PACK stats <elapsed ms> <packed> <skipped>
@@ -58,7 +61,7 @@ use vx_shader::emit::{self, HostShader};
 use vx_shader::{Container, FourCC, HwStage, NativeProgram, native_programs};
 
 /// How many programs a run compiles when `--top` says nothing.
-pub const DEFAULT_TOP: usize = 256;
+pub const DEFAULT_TOP: usize = 512;
 
 /// What the command line asks for.
 #[derive(Debug, Default)]
@@ -159,12 +162,25 @@ struct Candidate<'a> {
     /// The GPU time a card-times report gives it, in milliseconds; zero
     /// without a report or a row of its own.
     ms: f64,
-    /// The drawn pipelines it is a stage of.
-    drawn: u32,
+    used: pack::Use,
     weight: u64,
 }
 
 impl Candidate<'_> {
+    fn key(&self) -> (u64, u8) {
+        (self.hash, self.stage)
+    }
+
+    // Code size alone overvalues unrolled mesh attributes. Within each
+    // activity class prefer pixel and compute work, then broader use.
+    fn priority(&self) -> (bool, u32, u32) {
+        (
+            matches!(pack::stage_of(self.stage), Some("pixel" | "compute")),
+            self.used.drawn,
+            self.used.pipelines,
+        )
+    }
+
     /// The program as a replacement's file names it: `<hash>.<stage>`.
     fn name(&self) -> String {
         format!(
@@ -175,15 +191,20 @@ impl Candidate<'_> {
     }
 }
 
-/// The order programs are compiled in: by measured GPU time where a report
-/// gives one, then those of a pipeline that drew, then by [`weight`], the
-/// greatest first each time; the hash last, so that two runs agree.
+/// Measured time always wins. Only untimed programs get the stage and usage
+/// heuristic. Keep drawn work ahead of speculative work and break ties stably.
 fn hotter(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     b.ms.total_cmp(&a.ms)
-        .then((b.drawn > 0).cmp(&(a.drawn > 0)))
+        .then((b.used.drawn > 0).cmp(&(a.used.drawn > 0)))
+        .then_with(|| {
+            if a.ms == 0.0 && b.ms == 0.0 {
+                b.priority().cmp(&a.priority())
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
         .then(b.weight.cmp(&a.weight))
-        .then(a.hash.cmp(&b.hash))
-        .then(a.stage.cmp(&b.stage))
+        .then(a.key().cmp(&b.key()))
 }
 
 /// The candidates in the order of [`hotter`].
@@ -282,36 +303,30 @@ fn emits(job: &Candidate) -> bool {
     .unwrap_or(false)
 }
 
-/// Why a program is not compiled at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Left {
-    /// The replacement folder has a file for it, which the layer runs.
-    Loose,
-    /// Pinned to `NoHoist` / `NoHoistWide` in `vx-shader` to protect hot-loop VGPR pressure.
-    NoHoist,
-    /// A pixel program none of whose pipelines the catalogue lists: whether
-    /// its draws take a quad sample mask is not known.
-    Unlisted,
-    /// A pixel program of a pipeline whose draws can take a quad sample mask.
-    QuadMask,
-}
-
-/// Whether a program stays out of the pack whatever it costs, and why.
-/// `loose`: the folder has a file for it. `listed`: the folder has a pipeline
-/// catalogue. `used`: what that catalogue says of the program.
-fn left(stage: u8, loose: bool, listed: bool, used: pack::Use) -> Option<Left> {
-    if loose {
-        return Some(Left::Loose);
-    }
-    if pack::stage_of(stage) == Some("pixel") {
-        if !listed || used.pipelines == 0 {
-            return Some(Left::Unlisted);
+/// Select before splitting hits from misses so cached work consumes the same
+/// budget as new work. Drop blocks for programs that fell out of the selection.
+fn select_jobs<'a>(
+    threads: usize,
+    ranked: &[Candidate<'a>],
+    top: usize,
+    mut reusable: HashMap<(u64, u8), pack::Packed>,
+) -> (Vec<Candidate<'a>>, Vec<pack::Packed>, usize) {
+    let (mut jobs, passed) = first_emittable(
+        threads,
+        ranked,
+        top,
+        |job| reusable.contains_key(&job.key()) || emits(job),
+        cancelled,
+    );
+    let mut entries = Vec::new();
+    jobs.retain(|job| match reusable.remove(&job.key()) {
+        Some(entry) => {
+            entries.push(entry);
+            false
         }
-        if used.quad {
-            return Some(Left::QuadMask);
-        }
-    }
-    None
+        None => true,
+    });
+    (jobs, entries, passed)
 }
 
 /// The GPU time a card-times report (`REVIVE_CARD_TIMES_FILE`) gives each
@@ -1199,9 +1214,6 @@ pub fn run(options: Options) -> Result<()> {
             pipelines.display()
         );
     }
-    let dxc = DxcSearch::of_process(options.dxc.as_deref())
-        .find()
-        .map_err(anyhow::Error::msg)?;
     let times = match &options.card_times {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -1234,7 +1246,7 @@ pub fn run(options: Options) -> Result<()> {
     );
     let mut seen = HashSet::new();
     let mut by_key: HashMap<(u64, u8), &[u8]> = HashMap::new();
-    let mut out: BTreeMap<Left, usize> = BTreeMap::new();
+    let (mut pinned, mut loose) = (0, 0);
     let mut candidates = Vec::new();
     for (&container, program) in containers.iter().zip(programs) {
         let Some((hash, stage, weight)) = program else {
@@ -1247,12 +1259,11 @@ pub fn run(options: Options) -> Result<()> {
         // Shaders explicitly pinned to `NoHoist` / `NoHoistWide` in `vx-shader`
         // avoid loop-invariant hoisting to protect hot-loop VGPR pressure.
         if emit::is_no_hoist_pinned(hash) {
-            *out.entry(Left::NoHoist).or_default() += 1;
+            pinned += 1;
             continue;
         }
-        let used = catalogue.of(hash, stage);
-        if let Some(why) = left(stage, pack::covered(hash, stage), catalogue.listed, used) {
-            *out.entry(why).or_default() += 1;
+        if pack::covered(hash, stage) {
+            loose += 1;
             continue;
         }
         let ms = times.get(&(hash, stage)).copied().unwrap_or(0.0);
@@ -1261,19 +1272,14 @@ pub fn run(options: Options) -> Result<()> {
             stage,
             container,
             ms,
-            drawn: used.drawn,
+            used: catalogue.of(hash, stage),
             weight,
         });
     }
     let (programs, fit) = (seen.len(), candidates.len());
     tracing::info!(
-        "shader pack: {} containers, {programs} programs, {fit} a pack can hold ({} have a file of their own, {} pinned \
-         no-hoist, {} pixel programs can take a quad mask, {} have no listed pipeline)",
+        "shader pack: {} containers, {programs} programs, {fit} a pack can hold ({loose} have a file of their own, {pinned} pinned no-hoist)",
         containers.len(),
-        out.get(&Left::Loose).copied().unwrap_or(0),
-        out.get(&Left::NoHoist).copied().unwrap_or(0),
-        out.get(&Left::QuadMask).copied().unwrap_or(0),
-        out.get(&Left::Unlisted).copied().unwrap_or(0),
     );
     let _ = std::thread::Builder::new()
         .name("pack-cancel".into())
@@ -1292,58 +1298,39 @@ pub fn run(options: Options) -> Result<()> {
             }
         });
     let ranked = ranked(candidates);
-    let (chosen, passed) = first_emittable(threads, &ranked, options.top, emits, cancelled);
+    let reusable = if output.is_file() {
+        pack::read_reusable(&output, &abi)
+    } else {
+        HashMap::new()
+    };
+    let (jobs, mut entries, passed) = select_jobs(threads, &ranked, options.top, reusable);
     if cancelled() {
         stop_now();
     }
-    let total = chosen.len();
+    let reused = entries.len();
+    let total = reused + jobs.len();
     tracing::info!(
-        "shader pack: compiling {total} with {} on {threads} workers ({passed} costlier programs have no HLSL and \
-         were passed over)",
-        dxc.display(),
+        "shader pack: selected {total}, reusing {reused}, passed over {passed} without eligible HLSL"
     );
-    say(&progress_line(0, total));
+    say(&progress_line(reused, total));
 
-    let paired = PairedStages::load(&pipelines, &by_key);
-    let scratch = Scratch::new().context("making the folder the compiler works in")?;
-    let _ = SCRATCH.set(scratch.0.clone());
-    let done = Mutex::new(0usize);
-    let outcomes = across(
-        threads,
-        &chosen,
-        || Host::new().ok().map(|device| (device, host::stub_ps())),
-        |device, job| {
-            if cancelled() {
-                return Outcome::Skipped("cancelled".to_owned());
-            }
-            // One program the translator or the emitter cannot stand costs that program, not the run.
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                build(job, &dxc, &scratch.0, device.as_ref(), Some(&paired))
-            }))
-            .unwrap_or_else(|_| Outcome::Skipped("panic: see the lines before".to_owned()));
-            // Said as it happens: a long run shows what it leaves out while it goes on.
-            let name = job.name();
-            match &outcome {
-                Outcome::Packed(_) => {}
-                // A program without HLSL is the usual case of a run for all of them: counted
-                // at the end, not said one by one.
-                Outcome::Skipped(why) if kind_of(why) == NO_HLSL => {}
-                Outcome::Skipped(why) => tracing::info!("shader pack: {name} skipped: {why}"),
-                Outcome::Refused(why) => tracing::info!("shader pack: {name} refused: {why}"),
-            }
-            let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
-            *done += 1;
-            say(&progress_line(*done, total));
-            outcome
-        },
-    );
+    let outcomes = if jobs.is_empty() {
+        Vec::new()
+    } else {
+        let dxc = DxcSearch::of_process(options.dxc.as_deref())
+            .find()
+            .map_err(anyhow::Error::msg)?;
+        let paired = PairedStages::load(&pipelines, &by_key);
+        compile_jobs(&jobs, threads, &dxc, &paired, reused)?
+    };
     if cancelled() {
         stop_now();
     }
-    drop(scratch);
 
-    let mut tally = Tally::default();
-    let mut entries = Vec::new();
+    let mut tally = Tally {
+        packed: reused,
+        ..Tally::default()
+    };
     let mut kinds: BTreeMap<(&str, String), usize> = BTreeMap::new();
     for outcome in outcomes {
         match outcome {
@@ -1382,6 +1369,53 @@ pub fn run(options: Options) -> Result<()> {
     say(&stats_line(started.elapsed().as_millis(), tally, bytes));
     say(&done_line(tally.packed, total, &output));
     Ok(())
+}
+
+fn compile_jobs(
+    jobs: &[Candidate],
+    threads: usize,
+    dxc: &Path,
+    paired: &PairedStages<'_>,
+    reused: usize,
+) -> Result<Vec<Outcome>> {
+    let total = reused + jobs.len();
+    tracing::info!(
+        "shader pack: compiling {} with {} on {threads} workers",
+        jobs.len(),
+        dxc.display()
+    );
+    let scratch = Scratch::new().context("making the folder the compiler works in")?;
+    let _ = SCRATCH.set(scratch.0.clone());
+    let done = Mutex::new(reused);
+    Ok(across(
+        threads,
+        jobs,
+        || Host::new().ok().map(|device| (device, host::stub_ps())),
+        |device, job| {
+            if cancelled() {
+                return Outcome::Skipped("cancelled".to_owned());
+            }
+            // One program the translator or the emitter cannot stand costs that program, not the run.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build(job, dxc, &scratch.0, device.as_ref(), Some(paired))
+            }))
+            .unwrap_or_else(|_| Outcome::Skipped("panic: see the lines before".to_owned()));
+            // Said as it happens: a long run shows what it leaves out while it goes on.
+            let name = job.name();
+            match &outcome {
+                Outcome::Packed(_) => {}
+                // A program without HLSL is the usual case of a run for all of them: counted
+                // at the end, not said one by one.
+                Outcome::Skipped(why) if kind_of(why) == NO_HLSL => {}
+                Outcome::Skipped(why) => tracing::info!("shader pack: {name} skipped: {why}"),
+                Outcome::Refused(why) => tracing::info!("shader pack: {name} refused: {why}"),
+            }
+            let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+            *done += 1;
+            say(&progress_line(*done, total));
+            outcome
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -1446,13 +1480,17 @@ mod tests {
             stage: 2,
             container: b"",
             ms,
-            drawn,
+            used: pack::Use {
+                drawn,
+                pipelines: drawn,
+                quad: false,
+            },
             weight,
         }
     }
 
     #[test]
-    fn measured_time_then_drawn_then_weight_orders_the_programs() {
+    fn measured_time_then_usage_then_weight_orders_the_programs() {
         let candidates = vec![
             candidate(1, 0.0, 0, 900),
             candidate(2, 0.0, 3, 100),
@@ -1468,12 +1506,10 @@ mod tests {
                 .map(|c| c.hash)
                 .collect::<Vec<_>>()
         };
-        // Measured first by time; then the drawn by weight, however often drawn; then the rest
-        // by weight, equal ones by hash.
-        assert_eq!(order(0), [5, 3, 4, 2, 1, 6]);
-        assert_eq!(order(3), [5, 3, 4]);
+        assert_eq!(order(0), [5, 3, 2, 4, 1, 6]);
+        assert_eq!(order(3), [5, 3, 2]);
         assert_eq!(order(1), [5]);
-        assert_eq!(order(99), [5, 3, 4, 2, 1, 6]);
+        assert_eq!(order(99), [5, 3, 2, 4, 1, 6]);
         // The order does not depend on the catalogue's.
         let mut reversed = candidates.clone();
         reversed.reverse();
@@ -1482,7 +1518,7 @@ mod tests {
 
     #[test]
     fn the_costliest_programs_with_hlsl_are_taken_whatever_the_workers() {
-        assert_eq!(DEFAULT_TOP, 256);
+        assert_eq!(DEFAULT_TOP, 512);
         let items: Vec<u32> = (0..1000).collect();
         // Every third has no HLSL, and none of the first hundred.
         let emits = |item: &u32| *item >= 100 && !item.is_multiple_of(3);
@@ -1565,39 +1601,79 @@ mod tests {
     }
 
     #[test]
-    fn loose_files_and_quad_masked_pixel_programs_stay_out() {
-        let [vertex, pixel, compute, mesh] =
-            ["vertex", "pixel", "compute", "mesh"].map(|s| pack::stage_id(s).unwrap());
-        let used = |pipelines, quad| pack::Use {
-            pipelines,
-            drawn: 0,
-            quad,
+    fn untimed_pixel_and_compute_precede_large_geometry_within_activity_class() {
+        let stage = |name| pack::stage_id(name).unwrap();
+        let mesh = Candidate {
+            stage: stage("mesh"),
+            ..candidate(1, 0.0, 3, u64::MAX)
         };
-        for stage in [vertex, pixel, compute, mesh] {
-            // A file of its own wins whatever else holds.
-            assert_eq!(left(stage, true, true, used(1, false)), Some(Left::Loose));
-            assert_eq!(left(stage, true, false, used(0, true)), Some(Left::Loose));
-        }
-        for stage in [vertex, compute, mesh] {
-            // Only a pixel program has a quad mask variant: the others need no catalogue.
-            assert_eq!(left(stage, false, false, used(0, false)), None);
-            assert_eq!(left(stage, false, true, used(0, false)), None);
-            assert_eq!(left(stage, false, true, used(2, true)), None);
-        }
-        assert_eq!(left(pixel, false, true, used(2, false)), None);
+        let measured = Candidate {
+            stage: stage("vertex"),
+            ..candidate(2, 0.01, 0, 1)
+        };
+        let compute = candidate(3, 0.0, 1, 100);
+        let pixel = Candidate {
+            stage: stage("pixel"),
+            used: pack::Use {
+                pipelines: 2,
+                drawn: 1,
+                quad: true,
+            },
+            ..candidate(4, 0.0, 1, 1)
+        };
+        let unlisted = Candidate {
+            stage: pixel.stage,
+            ..candidate(5, 0.0, 0, 1)
+        };
         assert_eq!(
-            left(pixel, false, true, used(2, true)),
-            Some(Left::QuadMask)
+            ranked(vec![mesh, compute, measured, unlisted, pixel]),
+            [measured, pixel, compute, mesh, unlisted],
         );
-        // What is not known of a pixel program's pipelines counts against it.
+    }
+
+    #[test]
+    fn reuse_counts_toward_top_and_only_misses_reach_the_compiler() {
+        let pixel = Candidate {
+            stage: pack::stage_id("pixel").unwrap(),
+            ..candidate(1, 0.0, 0, 1)
+        };
+        let quad = Candidate {
+            hash: 2,
+            used: pack::Use {
+                pipelines: 1,
+                drawn: 1,
+                quad: true,
+            },
+            ..pixel
+        };
+        let miss = candidate(1, 0.0, 1, 1); // same hash, different stage
+        let cached = |c: Candidate| {
+            pack::Entry {
+                hash: c.hash,
+                stage: c.stage,
+                dxil_1m: vec![1],
+                dxil_2m: vec![2],
+                cbvs: String::new(),
+                srvs: String::new(),
+                tsrvs: String::new(),
+                tuavs: String::new(),
+            }
+            .pack()
+            .unwrap()
+        };
+        let hits = HashMap::from([(quad.key(), cached(quad)), (pixel.key(), cached(pixel))]);
+        let ranked = [miss, quad, pixel];
+        // Empty test containers cannot emit. A verified hit needs no translation.
+        let (jobs, entries, passed) = select_jobs(1, &ranked, 1, hits.clone());
+        assert!(jobs.is_empty());
+        assert_eq!(passed, 1);
         assert_eq!(
-            left(pixel, false, true, used(0, false)),
-            Some(Left::Unlisted)
+            pack::encode(&[0; 32], entries),
+            pack::encode(&[0; 32], vec![cached(quad)])
         );
-        assert_eq!(
-            left(pixel, false, false, used(2, false)),
-            Some(Left::Unlisted)
-        );
+        let (jobs, entries, passed) = select_jobs(2, &ranked, 0, hits);
+        assert_eq!(jobs, [miss]);
+        assert_eq!((entries.len(), passed), (2, 0));
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod subrender;
 mod title_ends;
 mod translate;
 mod vehpool;
+mod virage;
 mod zeroing;
 mod ziplogs;
 

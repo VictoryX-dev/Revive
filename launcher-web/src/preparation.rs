@@ -781,11 +781,8 @@ impl PackInvocation {
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
-        cmd.arg("compile-shader-pack")
-            .arg("--cache-dir")
-            .arg(&self.cache_dir)
-            .arg("--top")
-            .arg("256");
+        // Let the runtime choose its pack budget and reuse the previous output.
+        cmd.arg("compile-shader-pack").arg("--cache-dir").arg(&self.cache_dir);
         if let Some(dxc) = &self.dxc {
             cmd.arg("--dxc").arg(dxc);
         }
@@ -2187,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    fn pack_invocation_passes_top_256_and_optional_dxc() {
+    fn pack_invocation_uses_runtime_defaults_and_optional_dxc() {
         use std::ffi::OsStr;
 
         let cache = Path::new("cache folder");
@@ -2202,8 +2199,6 @@ mod tests {
             OsStr::new("compile-shader-pack"),
             OsStr::new("--cache-dir"),
             abs_cache.as_os_str(),
-            OsStr::new("--top"),
-            OsStr::new("256"),
         ]));
 
         let with_dxc = PackInvocation::new(Some(Path::new("runtime.exe")), None, &BTreeMap::new(), cache, Some(dxc))
@@ -2213,8 +2208,6 @@ mod tests {
             OsStr::new("compile-shader-pack"),
             OsStr::new("--cache-dir"),
             abs_cache.as_os_str(),
-            OsStr::new("--top"),
-            OsStr::new("256"),
             OsStr::new("--dxc"),
             abs_dxc.as_os_str(),
         ]));
@@ -2490,9 +2483,7 @@ mod tests {
                     "@echo off\r\n\
                      if not \"%1\"==\"compile-shader-pack\" exit /b 9\r\n\
                      if not \"%2\"==\"--cache-dir\" exit /b 8\r\n\
-                     if not \"%4\"==\"--top\" exit /b 11\r\n\
-                     if not \"%5\"==\"256\" exit /b 12\r\n\
-                     if not \"%6\"==\"--dxc\" exit /b 7\r\n\
+                     if not \"%4\"==\"--dxc\" exit /b 7\r\n\
                      echo PACK progress 0 10\r\n\
                      echo PACK progress 5 10\r\n\
                      echo PACK stats 456 8 2 0 12345\r\n\
@@ -2911,10 +2902,8 @@ mod tests {
             format!(
                 "@echo off\r\n\
                  if not \"%1\"==\"compile-shader-pack\" exit /b 9\r\n\
-                 if not \"%4\"==\"--top\" exit /b 11\r\n\
-                 if not \"%5\"==\"256\" exit /b 12\r\n\
-                 if not \"%6\"==\"--dxc\" exit /b 8\r\n\
-                 if not exist \"%~7\" exit /b 7\r\n\
+                 if not \"%4\"==\"--dxc\" exit /b 8\r\n\
+                 if not exist \"%~5\" exit /b 7\r\n\
                  echo PACK progress 1 4\r\n\
                  echo PACK stats 120 4 0 0 2048\r\n\
                  echo PACK done 4 4 {}\r\n\

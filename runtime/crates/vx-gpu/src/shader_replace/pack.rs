@@ -608,9 +608,8 @@ impl Pack {
             .ok()
     }
 
-    /// The entry of record `at`, its block read from the file and hashed.
-    fn entry(&self, at: usize) -> Result<Entry, String> {
-        let record = &self.records[at];
+    /// Read and verify the compressed block, including its binding declarations.
+    fn block(&self, record: &Record) -> Result<Vec<u8>, String> {
         let mut block = vec![0u8; record.len() as usize];
         {
             let mut source = self.source.lock().unwrap_or_else(|e| e.into_inner());
@@ -622,7 +621,12 @@ impl Pack {
         if *blake3::hash(&block).as_bytes() != record.block {
             return Err("its bytes in the pack changed after the pack was opened".to_owned());
         }
-        record.unpack(&block)
+        Ok(block)
+    }
+
+    fn entry(&self, at: usize) -> Result<Entry, String> {
+        let record = &self.records[at];
+        record.unpack(&self.block(record)?)
     }
 
     /// The usable file of program `hash` of stage number `stage`, made of the
@@ -648,6 +652,33 @@ impl Pack {
             )
             .as_ref()
     }
+}
+
+/// Return previously checked builds without decompressing them. A bad file or
+/// different translator invalidates the entire pack. A block that fails its
+/// own hash after opening is a miss for just that program.
+pub fn read_reusable(path: &Path, expected_abi: &[u8; 32]) -> HashMap<(u64, u8), Packed> {
+    let pack = match Pack::open(path) {
+        Ok(pack) if &pack.abi == expected_abi => pack,
+        Ok(_) => return HashMap::new(),
+        Err(why) => {
+            tracing::warn!(pack = %path.display(), "shader pack: cannot reuse file: {why}");
+            return HashMap::new();
+        }
+    };
+    pack.records
+        .iter()
+        .filter_map(|record| {
+            let block = pack.block(record).ok()?;
+            Some((
+                (record.hash, record.stage),
+                Packed {
+                    record: record.clone(),
+                    block,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// An entry as a file of the folder is: the portable build, checked as
@@ -1235,8 +1266,8 @@ pub struct Use {
     /// counts, the list has graphics pipelines only.
     pub drawn: u32,
     /// It is the pixel program of a pipeline that can take a quad sample mask,
-    /// or of one that took one (`quad-pipelines.txt`): its draws with the mask
-    /// run a variant of its translation, which a replaced program has not.
+    /// or of one that took one (`quad-pipelines.txt`). The masked variant is
+    /// translated independently from the original container, even for pack hits.
     pub quad: bool,
 }
 
@@ -2120,6 +2151,33 @@ mod tests {
             before, after,
             "the pack's content has its own part in the identity"
         );
+    }
+
+    #[test]
+    fn reuse_checks_file_abi_and_individual_blocks_and_relocates_survivors() {
+        let path = std::env::temp_dir().join(format!("vx-pack-reuse-{}.bin", std::process::id()));
+        let mut a = entry(1, 1);
+        a.stage = 1;
+        let b = entry(1, 2);
+        let mut bytes = packed(&[a, b.clone()]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_reusable(&path, &[0; 32]).is_empty());
+        let hits = read_reusable(&path, &ABI);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(encode(&ABI, hits.into_values().collect()).unwrap(), bytes);
+
+        // A bad file hash rejects even the intact second block. With the file
+        // hash repaired the first block still fails its own digest.
+        bytes[HEADER + 2 * RECORD] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_reusable(&path, &ABI).is_empty());
+        std::fs::write(&path, rehashed(bytes)).unwrap();
+        let mut hits = read_reusable(&path, &ABI);
+        assert_eq!(hits.len(), 1);
+        let kept = hits.remove(&(b.hash, b.stage)).unwrap();
+        write(&path, &ABI, vec![kept]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), packed(&[b]));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -2479,6 +2479,9 @@ impl Read {
                             | LAYOUT_GENERIC_READ
                             | LAYOUT_SHADER_RESOURCE
                             | LAYOUT_DEPTH_STENCIL_READ
+                            // The transition alone does not write depth. The next
+                            // full clear can discard the exit before its batch.
+                            | LAYOUT_DEPTH_STENCIL_WRITE
                             | LAYOUT_DIRECT_GENERIC_READ
                             | LAYOUT_DIRECT_SHADER_RESOURCE
                     )
@@ -2685,7 +2688,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
-pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+pub(crate) fn list_transition(
+    list: &HostList,
+    resource: usize,
+    subresource: u32,
+    before: u32,
+    after: u32,
+) {
     let record = TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
@@ -2695,11 +2704,24 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         flags: 0,
         _pad: 0,
     };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    let group = Group {
+        kind: GROUP_TEXTURE,
+        count: 1,
+        records: std::ptr::from_ref(&record).cast(),
+    };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
-    // Foreign upscaler SDKs (`fsr.rs`, `dlss.rs`) call `title_transition` right
-    // before passing the raw `ID3D12GraphicsCommandList` to external code
-    // without calling `mark_work()`, so flush immediately here.
+}
+
+/// External callers may hand the raw list to an SDK without `mark_work`.
+/// Only the title list recorder can use the normal deferred barrier path.
+pub(crate) fn title_transition(
+    list: &HostList,
+    resource: usize,
+    subresource: u32,
+    before: u32,
+    after: u32,
+) {
+    list_transition(list, resource, subresource, before, after);
     list.flush_pending_twin_ins();
     list.flush_pending_barriers();
 }

@@ -43,11 +43,17 @@ impl HighResTimer {
                 TIMER_ALL_ACCESS,
             )
         };
-        if handle.is_null() { None } else { Some(Self(handle)) }
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self(handle))
+        }
     }
 
     fn wait(&self, dur: Duration) -> bool {
-        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        use windows_sys::Win32::System::Threading::{
+            INFINITE, SetWaitableTimer, WaitForSingleObject,
+        };
         // Relative waitable timer due time is negative in 100-nanosecond units.
         let ticks_100ns = dur.as_nanos() / 100;
         let Ok(ticks) = i64::try_from(ticks_100ns) else {
@@ -99,7 +105,9 @@ fn sleep_until(deadline: Instant) {
             let mut slot = cell.borrow_mut();
             let timer = slot.get_or_insert_with(HighResTimer::open);
             // What is left now: a thread's first sleep opened the timer.
-            timer.as_ref().is_some_and(|t| t.wait(left().saturating_sub(SPIN_TAIL)))
+            timer
+                .as_ref()
+                .is_some_and(|t| t.wait(left().saturating_sub(SPIN_TAIL)))
         });
         if !waited {
             let dur = left();
@@ -161,7 +169,14 @@ struct Tick {
 
 impl Clock {
     fn new(start: Instant, interval: Duration, first: u64) -> Self {
-        Self { start, interval, first, generation: 0, last: [first; 3], begun: None }
+        Self {
+            start,
+            interval,
+            first,
+            generation: 0,
+            last: [first; 3],
+            begun: None,
+        }
     }
 
     /// The next tick after `now` and after `last`, and when it is.
@@ -187,7 +202,13 @@ impl Clock {
             number -= 1;
             due = now;
         }
-        Tick { generation: self.generation, event, number, due, even }
+        Tick {
+            generation: self.generation,
+            event,
+            number,
+            due,
+            even,
+        }
     }
 
     fn finish(&mut self, tick: &Tick, now: Instant) {
@@ -198,11 +219,13 @@ impl Clock {
         if tick.even {
             // Keep tiny wake-up delays from accumulating. Reset when late.
             let target = self.begun.map_or(now, |b| b + self.interval);
-            self.begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) {
-                target
-            } else {
-                now
-            });
+            self.begun = Some(
+                if now.saturating_duration_since(target) < Duration::from_millis(2) {
+                    target
+                } else {
+                    now
+                },
+            );
         }
     }
 }
@@ -241,10 +264,18 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    REQUESTED_US.store(u64::try_from(interval.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    REQUESTED_US.store(
+        u64::try_from(interval.as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     let selected = selected_interval(interval);
     let restarted = start_clock(selected);
-    tracing::info!(?interval, ?selected, restarted, "frame interval: requested and selected");
+    tracing::info!(
+        ?interval,
+        ?selected,
+        restarted,
+        "frame interval: requested and selected"
+    );
     S_OK
 }
 
@@ -254,22 +285,39 @@ static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
 /// menu's or `settings.ini`'s `frame_rate`), 0 before any.
 static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
 
-/// A cap above 60 frames a second, if one is asked for: `REVIVE_FRAME_RATE`
-/// when set (it fixes the setting), else the settings' `frame_rate`.
+/// Direct unattended runs lack the launcher's explicit host rate.
 fn rate_above_sixty() -> Option<u32> {
-    std::env::var("REVIVE_FRAME_RATE")
-        .ok()
-        .and_then(|rate| rate.trim().parse::<u32>().ok())
-        .or_else(|| Some(SETTING_RATE.load(Ordering::Relaxed)))
-        .filter(|rate| (61..=1000).contains(rate))
+    let explicit = vx_core::env::var_os("REVIVE_FRAME_RATE");
+    let unattended = explicit.is_none()
+        && (std::env::var("VIRAGE_AUTO")
+            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            || std::env::var_os("BENCHMARK_RUN_DIR").is_some_and(|s| !s.is_empty()));
+    host_rate(
+        SETTING_RATE.load(Ordering::Relaxed),
+        explicit.as_deref(),
+        unattended,
+    )
+}
+
+fn host_rate(setting: u32, explicit: Option<&std::ffi::OsStr>, unattended: bool) -> Option<u32> {
+    if unattended && explicit.is_none() && setting <= 60 {
+        return Some(1000);
+    }
+    let rate = explicit
+        .and_then(|s| s.to_str()?.trim().parse().ok())
+        .unwrap_or(setting);
+    (61..=1000).contains(&rate).then_some(rate)
 }
 
 /// The clock's interval for a requested one. The title still requests a
 /// 60 Hz device clock with a higher setting; requests for longer intervals,
 /// such as a 30 Hz sequence, are kept.
 fn selected_interval(interval: Duration) -> Duration {
-    rate_above_sixty()
-        .filter(|_| interval <= SIXTIETH)
+    interval_for_rate(interval, rate_above_sixty())
+}
+
+fn interval_for_rate(interval: Duration, rate: Option<u32>) -> Duration {
+    rate.filter(|_| interval <= SIXTIETH)
         .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate))
 }
 
@@ -293,7 +341,11 @@ fn run_at(clock: &mut Option<Clock>, interval: Duration, now: Instant) -> bool {
     }
     // Every event starts at the same tick. A different event getting
     // farther on the old clock does not mean a new tick was missed.
-    let first = clock.as_ref().and_then(|c| c.last.iter().max()).copied().unwrap_or(0);
+    let first = clock
+        .as_ref()
+        .and_then(|c| c.last.iter().max())
+        .copied()
+        .unwrap_or(0);
     let mut next = Clock::new(now, interval, first);
     if let Some(old) = clock {
         next.generation = old.generation.wrapping_add(1);
@@ -318,7 +370,12 @@ pub fn setting_rate(rate: u32) {
     let interval = Duration::from_micros(requested);
     let selected = selected_interval(interval);
     if start_clock(selected) {
-        tracing::info!(rate, ?interval, ?selected, "frame interval: the settings' frame-rate cap changed");
+        tracing::info!(
+            rate,
+            ?interval,
+            ?selected,
+            "frame interval: the settings' frame-rate cap changed"
+        );
     }
 }
 
@@ -452,6 +509,22 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    #[test]
+    fn unattended_clock_only_lifts_the_default_host_cap() {
+        assert_eq!(host_rate(60, None, false), None);
+        for setting in [0, 30, 60] {
+            let rate = host_rate(setting, None, true);
+            assert_eq!(rate, Some(1000));
+            assert_eq!(interval_for_rate(SIXTIETH, rate), Duration::from_millis(1));
+            assert_eq!(interval_for_rate(SIXTIETH * 2, rate), SIXTIETH * 2);
+        }
+        assert_eq!(host_rate(120, None, true), Some(120));
+        for explicit in ["", "0", "60", "bad"] {
+            assert_eq!(host_rate(60, Some(explicit.as_ref()), true), None);
+        }
+        assert_eq!(host_rate(60, Some("144".as_ref()), true), Some(144));
+    }
+
     fn sleep_precise(dur: Duration) {
         sleep_until(Instant::now() + dur);
     }
@@ -484,7 +557,10 @@ mod tests {
         let changed = start + Duration::from_millis(100);
         let faster = Duration::from_secs(1) / 120;
         assert!(run_at(&mut clock, faster, changed));
-        assert_eq!(clock.as_ref().unwrap().next(6, changed), (7, changed + faster));
+        assert_eq!(
+            clock.as_ref().unwrap().next(6, changed),
+            (7, changed + faster)
+        );
     }
 
     #[test]
@@ -532,11 +608,17 @@ mod tests {
         let start = Instant::now();
         let clock = Clock::new(start, SIXTIETH, 5);
         for us in [0, 1, 4_000, 16_666] {
-            assert_eq!(clock.next(5, start + Duration::from_micros(us)), (6, start + SIXTIETH));
+            assert_eq!(
+                clock.next(5, start + Duration::from_micros(us)),
+                (6, start + SIXTIETH)
+            );
         }
         // On the tick, and after two missed: the next on the same grid.
         assert_eq!(clock.next(6, start + SIXTIETH), (7, start + SIXTIETH * 2));
-        assert_eq!(clock.next(6, start + SIXTIETH * 3), (9, start + SIXTIETH * 4));
+        assert_eq!(
+            clock.next(6, start + SIXTIETH * 3),
+            (9, start + SIXTIETH * 4)
+        );
     }
 
     #[test]

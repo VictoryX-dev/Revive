@@ -9,7 +9,8 @@
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
 //! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`): the
-//! arenas are written only under it.
+//! cuts and their lifetimes are protected by that lock. An unlocked feed
+//! producer can fill its reserved cut while the drain waits for it.
 //!
 //! The lock protects the arenas; the host's call that makes upload memory is
 //! made with no lock held, since the submitting thread waits for the users'
@@ -21,15 +22,27 @@
 //! thread's arena overtook meanwhile is a spare. Idle spares go back
 //! after the load ([`Staging::trim`]).
 //!
-//! What the users keep for it: a piece's bytes are read and its copy queued
-//! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! Each user reserves the piece and its queue position together. A single
+//! piece can feed several copies, each accounted for until the drain.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
+
+/// Publish write-combined stores on the producer before handing its
+/// mapping to another thread or submitting work that consumes it.
+#[inline]
+pub(crate) fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is guaranteed on x86-64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Bytes of an upload arena (32 MiB; halves arena churn and keeps multi-MiB
 /// streaming uploads inside pooled arenas, ported from `larpcity/larp#6738`,
@@ -57,7 +70,12 @@ fn card_mapped_staging_enabled() -> bool {
     *ON.get_or_init(|| {
         !std::env::var("REVIVE_STAGING_CARD_MAPPED")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
     })
 }
 
@@ -188,9 +206,9 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     made: fn(bool, u64),
 }
 
-// SAFETY: the arenas' mappings are written only by the holder of the
-// `Staging` (each user keeps it behind its own lock); D3D12 objects are
-// free-threaded.
+// SAFETY: users serialize cuts and reuse. Writers own disjoint pieces
+// until publication and an arena waits for all its pieces and their
+// highest fence before reuse. D3D12 objects are free-threaded.
 unsafe impl<B: Send> Send for Staging<B> {}
 
 impl<B> Staging<B> {
@@ -210,7 +228,10 @@ impl<B> Staging<B> {
                 if !tails {
                     break;
                 }
-            } else if tails && a.used + piece <= ARENA && best.is_none_or(|(_, used)| a.used >= used) {
+            } else if tails
+                && a.used + piece <= ARENA
+                && best.is_none_or(|(_, used)| a.used >= used)
+            {
                 best = Some((i, a.used));
             }
         }
@@ -223,14 +244,20 @@ impl<B> Staging<B> {
     }
 
     fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+        self.current
+            .is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
 
     /// Select backing for the aligned cut. Keep the original length for
     /// a dedicated allocation if an arena cannot be made.
     fn prepare_cut(&mut self, len: u64) -> Result<u64, Want> {
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let want = |own| Want {
+            len,
+            own,
+            name,
+            made,
+        };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
@@ -251,9 +278,15 @@ impl<B> Staging<B> {
     /// submission `number`: only the highest submission's completion, with no
     /// waiting pieces, permits a rewind. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_many(arena, number, 1);
+    }
+
+    /// Coalesced copies account for all their original cuts at one fence.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, cuts: u32) {
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            debug_assert!(cuts > 0 && cuts <= usage.waiting);
+            usage.waiting = usage.waiting.saturating_sub(cuts);
             usage.sent_in = usage.sent_in.max(number);
         }
     }
@@ -273,7 +306,14 @@ impl<B> Staging<B> {
         self.trim_idle(finished, now, idle_ms(), pressure, uma)
     }
 
-    fn trim_idle(&mut self, finished: u64, now: u64, configured: u64, pressure: u32, uma: bool) -> Vec<B> {
+    fn trim_idle(
+        &mut self,
+        finished: u64,
+        now: u64,
+        configured: u64,
+        pressure: u32,
+        uma: bool,
+    ) -> Vec<B> {
         let short = retention_ms(configured, pressure);
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -292,7 +332,12 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging {
+            arenas: Vec::new(),
+            current: None,
+            name,
+            made,
+        }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -317,7 +362,12 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
-            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
+            return Ok(Piece {
+                buffer: made.buffer,
+                offset: 0,
+                data: made.data,
+                arena: None,
+            });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
@@ -329,7 +379,11 @@ impl Staging {
             used: 0,
             usage: Usage::default(),
         });
-        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        let i = self
+            .arenas
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
         } else {
@@ -363,7 +417,12 @@ impl Staging {
         let a = self.arenas[i].as_mut().unwrap();
         let at = a.append(piece);
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        Piece {
+            buffer: a.buffer.clone(),
+            offset: at,
+            data: unsafe { a.data.add(at as usize) },
+            arena: Some(i),
+        }
     }
 
     /// Another copy out of the piece cut from arena `arena` (a [`Piece`]'s) waits: each is
@@ -430,7 +489,13 @@ impl Want {
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, on_card: placement == Placement::CardMapped, own: self.own, len: bytes })
+        Some(Made {
+            buffer,
+            data,
+            on_card: placement == Placement::CardMapped,
+            own: self.own,
+            len: bytes,
+        })
     }
 }
 
@@ -453,14 +518,38 @@ mod tests {
             data: std::ptr::null_mut(),
             on_card: true,
             used: ARENA - left,
-            usage: Usage { waiting, sent_in, idle_since: None },
+            usage: Usage {
+                waiting,
+                sent_in,
+                idle_since: None,
+            },
         })
+    }
+
+    #[test]
+    fn batched_cuts_still_wait_for_unrelated_cuts_and_the_highest_fence() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 0, 6, 9)],
+            current: None,
+            name: "batched",
+            made: |_, _| {},
+        };
+        staging.taken_many(Some(0), 12, 5);
+        assert_eq!(staging.next_arena(16, 12, true), None);
+        staging.taken(Some(0), 10);
+        assert_eq!(staging.next_arena(16, 11, true), None);
+        assert_eq!(staging.next_arena(16, 12, true), Some(0));
     }
 
     #[test]
     fn tightest_busy_tail_preserves_the_prefix_and_spares_the_free_arena() {
         let mut staging = Staging {
-            arenas: vec![arena(0, 0, 0, 8), None, arena(2, 128, 1, 7), arena(3, 48, 0, 10)],
+            arenas: vec![
+                arena(0, 0, 0, 8),
+                None,
+                arena(2, 128, 1, 7),
+                arena(3, 48, 0, 10),
+            ],
             current: Some(0),
             name: "tail test",
             made: |_, _| {},
@@ -482,7 +571,13 @@ mod tests {
     #[test]
     fn tail_miss_only_rewinds_the_first_free_slot_and_ties_keep_the_last_fit() {
         let mut staging = Staging {
-            arenas: vec![None, arena(1, 8, 0, 2), arena(2, 32, 0, 4), arena(3, 64, 0, 1), arena(4, 32, 1, 0)],
+            arenas: vec![
+                None,
+                arena(1, 8, 0, 2),
+                arena(2, 32, 0, 4),
+                arena(3, 64, 0, 1),
+                arena(4, 32, 1, 0),
+            ],
             current: None,
             name: "tail selection",
             made: |_, _| {},
@@ -535,7 +630,11 @@ mod tests {
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
-        let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
+        let mut usage = Usage {
+            waiting: 1,
+            sent_in: 12,
+            idle_since: None,
+        };
         assert!(!usage.expired(12, 0, IDLE_MS));
         assert!(!usage.expired(12, IDLE_MS, IDLE_MS));
         usage.waiting = 0;
@@ -599,7 +698,11 @@ mod tests {
                 assert_eq!(freed, [0, 1]);
             } else {
                 assert_eq!(freed, [0]);
-                assert!(staging.trim_idle(7, IDLE_MS - 1, IDLE_MS, 4, uma).is_empty());
+                assert!(
+                    staging
+                        .trim_idle(7, IDLE_MS - 1, IDLE_MS, 4, uma)
+                        .is_empty()
+                );
                 assert_eq!(staging.trim_idle(7, IDLE_MS, IDLE_MS, 4, uma), [1]);
             }
         }
@@ -609,7 +712,16 @@ mod tests {
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let make = || {
+            Want {
+                len: ARENA_PIECE_MOST,
+                own: false,
+                name: "test upload",
+                made: |_, _| {},
+            }
+            .make()
+            .unwrap()
+        };
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
@@ -674,7 +786,10 @@ mod tests {
             || Some("upload"),
         );
         assert_eq!(got, Some(("upload", Placement::UploadFallback)));
-        assert!(!budget_called, "unavailable card-mapped path must not charge cardmem budget");
+        assert!(
+            !budget_called,
+            "unavailable card-mapped path must not charge cardmem budget"
+        );
     }
 
     #[test]
@@ -752,7 +867,9 @@ mod tests {
                 )
                 .unwrap();
             let qheap = qheap.unwrap();
-            let ts_buf = host.read_back_buffer(crate::hostmem::Pool::Upload, 256).unwrap();
+            let ts_buf = host
+                .read_back_buffer(crate::hostmem::Pool::Upload, 256)
+                .unwrap();
             let mut ts_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
             ts_buf.Map(0, None, Some(&mut ts_ptr)).unwrap();
 
@@ -789,7 +906,10 @@ mod tests {
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).unwrap();
                 fence.SetEventOnCompletion(fence_val, event).unwrap();
-                assert_eq!(WaitForSingleObject(event, INFINITE), windows::Win32::Foundation::WAIT_OBJECT_0);
+                assert_eq!(
+                    WaitForSingleObject(event, INFINITE),
+                    windows::Win32::Foundation::WAIT_OBJECT_0
+                );
                 let ts = std::slice::from_raw_parts(ts_ptr.cast::<u64>(), 4);
                 let pcie_us = ts[1].saturating_sub(ts[0]) as f64 * 1e6 / freq as f64;
                 let card_us = ts[3].saturating_sub(ts[2]) as f64 * 1e6 / freq as f64;

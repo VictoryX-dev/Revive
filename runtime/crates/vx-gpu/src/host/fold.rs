@@ -43,7 +43,9 @@ pub(crate) enum PreludeWork<T> {
 pub(crate) fn ends_in_full_wait<T>(work: &[PreludeWork<T>]) -> bool {
     match work.last() {
         Some(PreludeWork::Sync) => true,
-        Some(PreludeWork::TitleBarriers(batches)) => batches.last().is_some_and(crate::barriers::Batch::full),
+        Some(PreludeWork::TitleBarriers(batches)) => {
+            batches.last().is_some_and(crate::barriers::Batch::full)
+        }
         _ => false,
     }
 }
@@ -67,7 +69,10 @@ pub(crate) fn queue_prelude<T>(work: &mut Vec<PreludeWork<T>>, sync: bool, mut f
 /// A folded list's barrier calls join `work`, in order; empty batches are
 /// discarded without breaking adjacency tracking, and a full global barrier
 /// right behind another full one is dropped.
-pub(crate) fn queue_prelude_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
+pub(crate) fn queue_prelude_barriers<T>(
+    work: &mut Vec<PreludeWork<T>>,
+    batches: Vec<crate::barriers::Batch>,
+) {
     let mut previous_full = ends_in_full_wait(work);
     let keep = |batch: &crate::barriers::Batch| {
         if batch.is_empty() {
@@ -100,9 +105,7 @@ pub(crate) struct NextRun {
 
 /// Look through runs that contribute neither a GPU list nor a prelude.
 /// A write mark always stops the lookahead, even on an empty run.
-pub(crate) fn next_work(
-    runs: impl Iterator<Item = (NextRun, bool, bool)>,
-) -> Option<NextRun> {
+pub(crate) fn next_work(runs: impl Iterator<Item = (NextRun, bool, bool)>) -> Option<NextRun> {
     for (run, skipped, write_mark) in runs {
         if run.sync || run.fills || !skipped {
             return Some(run);
@@ -119,9 +122,14 @@ pub(crate) fn next_work(
 /// the run ends a group) a next run, not given back, that is barrier-only
 /// too, or has a wait recorded again or fills. Otherwise the list is sent as
 /// it is: folding it would only swap a title list for one of ours.
-pub(crate) fn can_fold_here(has_prelude: bool, write_mark: bool, next: impl FnOnce() -> Option<NextRun>) -> bool {
+pub(crate) fn can_fold_here(
+    has_prelude: bool,
+    write_mark: bool,
+    next: impl FnOnce() -> Option<NextRun>,
+) -> bool {
     has_prelude
-        || (!write_mark && next().is_some_and(|next| next.work == LIST_BARRIERS || next.sync || next.fills))
+        || (!write_mark
+            && next().is_some_and(|next| next.work == LIST_BARRIERS || next.sync || next.fills))
 }
 
 /// One run of a submission with the fold on, as the planning sees it.
@@ -155,14 +163,47 @@ pub(crate) struct RunAction {
 pub(crate) fn plan_run(facts: RunFacts, can_fold: impl FnOnce() -> bool) -> RunAction {
     let folded = !facts.released && facts.barriers_only && can_fold();
     let send = !facts.released && !folded && !facts.elide;
-    RunAction { folded, send, flush: send || facts.write_mark }
+    RunAction {
+        folded,
+        send,
+        flush: send || facts.write_mark,
+    }
+}
+
+/// Index of a standalone barrier that could share a later copy-back list.
+/// A flush replaces the previous candidate. A mark always clears it, even
+/// when attached to a skipped list. Unsent runs preserve adjacency.
+pub(crate) fn tail_barrier(
+    previous: Option<usize>,
+    index: usize,
+    facts: RunFacts,
+    action: RunAction,
+) -> Option<usize> {
+    if action.flush {
+        (action.send && facts.barriers_only && !facts.write_mark).then_some(index)
+    } else {
+        previous
+    }
+}
+
+/// A tail of waits and barriers needs no extra lifetime management. Fills
+/// stay on the normal pooled list, which owns their source shadows.
+pub(crate) fn can_prefix_copy<T>(work: &[PreludeWork<T>]) -> bool {
+    !work.iter().any(|op| matches!(op, PreludeWork::Fills(_)))
 }
 
 /// Whether the fold may run for a submission: a title submission sent
 /// ahead, every run's list of the kind of the queue's lists of ours, no
 /// list twice, and nothing that looks at every list on its own (device
 /// removed data, captures, pass recordings).
-pub(crate) fn fold_submission(switch: bool, own: bool, late: bool, same_kind: bool, unique: bool, watched: bool) -> bool {
+pub(crate) fn fold_submission(
+    switch: bool,
+    own: bool,
+    late: bool,
+    same_kind: bool,
+    unique: bool,
+    watched: bool,
+) -> bool {
     switch && !own && late && same_kind && unique && !watched
 }
 
@@ -191,8 +232,14 @@ pub(crate) enum GroupAction {
 /// end with no list since the last one takes that one's fence value instead
 /// of a signal of its own: the card reaches both at the same point. `ends`
 /// do not go down.
-pub(crate) fn plan_group_actions(ends: &[usize], reuse: bool) -> impl Iterator<Item = GroupAction> + '_ {
-    debug_assert!(ends.windows(2).all(|w| w[0] <= w[1]), "group ends go down: {ends:?}");
+pub(crate) fn plan_group_actions(
+    ends: &[usize],
+    reuse: bool,
+) -> impl Iterator<Item = GroupAction> + '_ {
+    debug_assert!(
+        ends.windows(2).all(|w| w[0] <= w[1]),
+        "group ends go down: {ends:?}"
+    );
     let mut start = 0;
     ends.iter().enumerate().map(move |(group, &end)| {
         if end > start {
@@ -214,23 +261,44 @@ mod tests {
 
     #[test]
     fn barrier_folding_requires_shared_work_in_the_same_fence_group() {
-        let commands = || Some(NextRun { work: LIST_COMMANDS, ..NextRun::default() });
-        let barriers = || Some(NextRun { work: LIST_BARRIERS, ..NextRun::default() });
+        let commands = || {
+            Some(NextRun {
+                work: LIST_COMMANDS,
+                ..NextRun::default()
+            })
+        };
+        let barriers = || {
+            Some(NextRun {
+                work: LIST_BARRIERS,
+                ..NextRun::default()
+            })
+        };
         assert!(!can_fold_here(false, false, commands));
         assert!(!can_fold_here(false, false, || None));
         assert!(can_fold_here(false, false, barriers));
         assert!(can_fold_here(true, false, commands));
         assert!(can_fold_here(true, true, commands));
         assert!(!can_fold_here(false, true, barriers));
-        assert!(can_fold_here(false, false, || Some(NextRun { work: LIST_COMMANDS, fills: true, sync: false })));
-        assert!(can_fold_here(false, false, || Some(NextRun { work: LIST_EMPTY, sync: true, fills: false })));
+        assert!(can_fold_here(false, false, || Some(NextRun {
+            work: LIST_COMMANDS,
+            fills: true,
+            sync: false
+        })));
+        assert!(can_fold_here(false, false, || Some(NextRun {
+            work: LIST_EMPTY,
+            sync: true,
+            fills: false
+        })));
     }
 
     #[test]
     fn folded_title_barriers_run_after_their_own_fills() {
         use PreludeWork::{Fills, TitleBarriers};
 
-        let narrower = Global { sync: [0, 0], access: [0, 0] };
+        let narrower = Global {
+            sync: [0, 0],
+            access: [0, 0],
+        };
         let full = || Batch::new(&[FULL], &[]);
         let mut prelude = Vec::new();
         queue_prelude(&mut prelude, false, vec![1]);
@@ -256,8 +324,10 @@ mod tests {
         queue_prelude_barriers(&mut prelude, vec![Batch::new(&[FULL], &[])]);
         queue_prelude(&mut prelude, false, vec![1]);
         queue_prelude_barriers(&mut prelude, vec![Batch::new(&[FULL], &[])]);
-        assert!(matches!(prelude.as_slice(), [Sync, Fills(fills), TitleBarriers(batches)]
-            if fills == &[1] && batches.len() == 1 && batches[0].full()));
+        assert!(
+            matches!(prelude.as_slice(), [Sync, Fills(fills), TitleBarriers(batches)]
+            if fills == &[1] && batches.len() == 1 && batches[0].full())
+        );
     }
 
     #[test]
@@ -269,16 +339,24 @@ mod tests {
         queue_prelude(&mut prelude, true, vec![1]);
         queue_prelude(&mut prelude, false, vec![2, 3]);
         queue_prelude(&mut prelude, true, vec![4]);
-        assert!(matches!(prelude.as_slice(), [Sync, Fills(a), Sync, Fills(b)] if a == &[1, 2, 3] && b == &[4]));
+        assert!(
+            matches!(prelude.as_slice(), [Sync, Fills(a), Sync, Fills(b)] if a == &[1, 2, 3] && b == &[4])
+        );
     }
 
     #[test]
     fn a_wait_behind_folded_barriers_that_end_in_a_narrower_one_stays() {
         use PreludeWork::{Sync, TitleBarriers};
 
-        let narrower = Global { sync: [0, 0], access: [0, 0] };
+        let narrower = Global {
+            sync: [0, 0],
+            access: [0, 0],
+        };
         let mut prelude: Vec<PreludeWork<u32>> = Vec::new();
-        queue_prelude_barriers(&mut prelude, vec![Batch::new(&[FULL], &[]), Batch::new(&[narrower], &[])]);
+        queue_prelude_barriers(
+            &mut prelude,
+            vec![Batch::new(&[FULL], &[]), Batch::new(&[narrower], &[])],
+        );
         queue_prelude(&mut prelude, true, vec![]);
         assert!(matches!(prelude.as_slice(), [TitleBarriers(b), Sync] if b.len() == 2));
     }
@@ -296,37 +374,97 @@ mod tests {
         );
         assert_eq!(
             plan_group_actions(&[0, 0, 3], true).collect::<Vec<_>>(),
-            vec![GroupAction::SignalEmpty, GroupAction::ReusePreviousMark, GroupAction::ExecuteAndSignal(0, 3)]
+            vec![
+                GroupAction::SignalEmpty,
+                GroupAction::ReusePreviousMark,
+                GroupAction::ExecuteAndSignal(0, 3)
+            ]
         );
         // Off: every group end signals, as before.
         assert_eq!(
-            plan_group_actions(&[0, 2, 2], false).collect::<Vec<_>>().len(),
+            plan_group_actions(&[0, 2, 2], false)
+                .collect::<Vec<_>>()
+                .len(),
             3
         );
-        assert!(
-            plan_group_actions(&[2, 2], false).all(|a| a != GroupAction::ReusePreviousMark)
-        );
+        assert!(plan_group_actions(&[2, 2], false).all(|a| a != GroupAction::ReusePreviousMark));
     }
 
     #[test]
     fn fold_requires_a_barrier_only_list_not_given_back_that_shares() {
-        let barriers = RunFacts { barriers_only: true, ..RunFacts::default() };
+        let barriers = RunFacts {
+            barriers_only: true,
+            ..RunFacts::default()
+        };
         // Folded: not sent, its work flushed only where a group ends.
-        assert_eq!(plan_run(barriers, || true), RunAction { folded: true, send: false, flush: false });
+        assert_eq!(
+            plan_run(barriers, || true),
+            RunAction {
+                folded: true,
+                send: false,
+                flush: false
+            }
+        );
         // Nothing to share with: sent as it is.
-        assert_eq!(plan_run(barriers, || false), RunAction { folded: false, send: true, flush: true });
+        assert_eq!(
+            plan_run(barriers, || false),
+            RunAction {
+                folded: false,
+                send: true,
+                flush: true
+            }
+        );
         // Given back: never folded (its barriers must not run), never sent,
         // and the sharing is not even asked.
-        let released = RunFacts { released: true, barriers_only: true, ..RunFacts::default() };
-        assert_eq!(plan_run(released, || panic!("asked")), RunAction { folded: false, send: false, flush: false });
+        let released = RunFacts {
+            released: true,
+            barriers_only: true,
+            ..RunFacts::default()
+        };
+        assert_eq!(
+            plan_run(released, || panic!("asked")),
+            RunAction {
+                folded: false,
+                send: false,
+                flush: false
+            }
+        );
         // Other work: sent, and not asked.
-        assert_eq!(plan_run(RunFacts::default(), || panic!("asked")), RunAction { folded: false, send: true, flush: true });
+        assert_eq!(
+            plan_run(RunFacts::default(), || panic!("asked")),
+            RunAction {
+                folded: false,
+                send: true,
+                flush: true
+            }
+        );
         // Empty: elided, its prelude work waits for the next list sent.
-        let empty = RunFacts { elide: true, ..RunFacts::default() };
-        assert_eq!(plan_run(empty, || panic!("asked")), RunAction { folded: false, send: false, flush: false });
+        let empty = RunFacts {
+            elide: true,
+            ..RunFacts::default()
+        };
+        assert_eq!(
+            plan_run(empty, || panic!("asked")),
+            RunAction {
+                folded: false,
+                send: false,
+                flush: false
+            }
+        );
         // A group's end flushes even with the list not sent.
-        let marked = RunFacts { released: true, write_mark: true, ..RunFacts::default() };
-        assert_eq!(plan_run(marked, || true), RunAction { folded: false, send: false, flush: true });
+        let marked = RunFacts {
+            released: true,
+            write_mark: true,
+            ..RunFacts::default()
+        };
+        assert_eq!(
+            plan_run(marked, || true),
+            RunAction {
+                folded: false,
+                send: false,
+                flush: true
+            }
+        );
     }
 
     #[test]
@@ -367,7 +505,13 @@ mod tests {
         if name == "full" {
             Batch::new(&[FULL], &[])
         } else {
-            Batch::new(&[Global { sync: [u32::from(name.as_bytes()[0]), 0], access: [0, 0] }], &[])
+            Batch::new(
+                &[Global {
+                    sync: [u32::from(name.as_bytes()[0]), 0],
+                    access: [0, 0],
+                }],
+                &[],
+            )
         }
     }
 
@@ -403,16 +547,25 @@ mod tests {
                     next_work(runs[i + 1..].iter().map(|next| {
                         let skip = next.facts.released || next.facts.elide;
                         let info = NextRun {
-                            work: if next.facts.barriers_only { LIST_BARRIERS } else { LIST_COMMANDS },
+                            work: if next.facts.barriers_only {
+                                LIST_BARRIERS
+                            } else {
+                                LIST_COMMANDS
+                            },
                             sync: next.sync,
                             fills: !next.fills.is_empty(),
                         };
                         (info, skip, next.facts.write_mark)
                     }))
                 };
-                let action = plan_run(run.facts, || can_fold_here(!work.is_empty(), run.facts.write_mark, next));
+                let action = plan_run(run.facts, || {
+                    can_fold_here(!work.is_empty(), run.facts.write_mark, next)
+                });
                 if action.folded {
-                    queue_prelude_barriers(&mut work, run.barriers.iter().map(|&n| batch(n)).collect());
+                    queue_prelude_barriers(
+                        &mut work,
+                        run.barriers.iter().map(|&n| batch(n)).collect(),
+                    );
                 }
                 if action.flush && !work.is_empty() {
                     sent.push(Sent::Ours(names(&mut work)));
@@ -425,7 +578,9 @@ mod tests {
                     sent.push(Sent::Ours(vec!["sync".to_owned()]));
                 }
                 if !run.fills.is_empty() {
-                    sent.push(Sent::Ours(run.fills.iter().map(|n| format!("fill {n}")).collect()));
+                    sent.push(Sent::Ours(
+                        run.fills.iter().map(|n| format!("fill {n}")).collect(),
+                    ));
                 }
                 if !run.facts.released && !run.facts.elide {
                     sent.push(Sent::Title(i));
@@ -448,15 +603,46 @@ mod tests {
     #[test]
     fn switch_off_keeps_today_order() {
         let runs = [
-            Run { sync: true, fills: vec![1], ..Run::default() },
-            Run { facts: RunFacts { barriers_only: true, ..RunFacts::default() }, barriers: vec!["a"], ..Run::default() },
-            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, fills: vec![2], ..Run::default() },
-            Run { facts: RunFacts { write_mark: true, ..RunFacts::default() }, ..Run::default() },
+            Run {
+                sync: true,
+                fills: vec![1],
+                ..Run::default()
+            },
+            Run {
+                facts: RunFacts {
+                    barriers_only: true,
+                    ..RunFacts::default()
+                },
+                barriers: vec!["a"],
+                ..Run::default()
+            },
+            Run {
+                facts: RunFacts {
+                    elide: true,
+                    ..RunFacts::default()
+                },
+                fills: vec![2],
+                ..Run::default()
+            },
+            Run {
+                facts: RunFacts {
+                    write_mark: true,
+                    ..RunFacts::default()
+                },
+                ..Run::default()
+            },
         ];
         let (sent, ends) = model(&runs, false);
         assert_eq!(
             sent,
-            vec![ours(&["sync"]), ours(&["fill 1"]), Sent::Title(0), Sent::Title(1), ours(&["fill 2"]), Sent::Title(3)]
+            vec![
+                ours(&["sync"]),
+                ours(&["fill 1"]),
+                Sent::Title(0),
+                Sent::Title(1),
+                ours(&["fill 2"]),
+                Sent::Title(3)
+            ]
         );
         assert_eq!(ends, vec![6]);
     }
@@ -464,13 +650,23 @@ mod tests {
     #[test]
     fn write_mark_flushes_prelude_before_group_end() {
         let barrier_only = |name| Run {
-            facts: RunFacts { barriers_only: true, ..RunFacts::default() },
+            facts: RunFacts {
+                barriers_only: true,
+                ..RunFacts::default()
+            },
             barriers: vec![name],
             ..Run::default()
         };
         let runs = [
             barrier_only("a"),
-            Run { facts: RunFacts { write_mark: true, ..RunFacts::default() }, fills: vec![1], ..Run::default() },
+            Run {
+                facts: RunFacts {
+                    write_mark: true,
+                    ..RunFacts::default()
+                },
+                fills: vec![1],
+                ..Run::default()
+            },
             barrier_only("b"),
             barrier_only("c"),
         ];
@@ -478,7 +674,10 @@ mod tests {
         // The first barrier-only run shares the write-mark run's fills, ahead
         // of it and inside its group; the two behind the group's end share a
         // list of their own behind it.
-        assert_eq!(sent, vec![ours(&["a", "fill 1"]), Sent::Title(1), ours(&["b", "c"])]);
+        assert_eq!(
+            sent,
+            vec![ours(&["a", "fill 1"]), Sent::Title(1), ours(&["b", "c"])]
+        );
         assert_eq!(ends, vec![2]);
         // Every folded barrier lands in the group its list was in.
         let (before, _) = model(&runs, false);
@@ -488,25 +687,53 @@ mod tests {
     #[test]
     fn fold_across_unsent_runs_keeps_every_barrier_and_stops_at_marks_and_commands() {
         let barrier = |name| Run {
-            facts: RunFacts { barriers_only: true, ..RunFacts::default() },
+            facts: RunFacts {
+                barriers_only: true,
+                ..RunFacts::default()
+            },
             barriers: vec![name],
             ..Run::default()
         };
         let mut runs = [
             barrier("a"),
-            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, ..Run::default() },
-            Run { facts: RunFacts { released: true, ..RunFacts::default() }, ..Run::default() },
+            Run {
+                facts: RunFacts {
+                    elide: true,
+                    ..RunFacts::default()
+                },
+                ..Run::default()
+            },
+            Run {
+                facts: RunFacts {
+                    released: true,
+                    ..RunFacts::default()
+                },
+                ..Run::default()
+            },
             barrier("b"),
         ];
         assert_eq!(model(&runs, false).0, [Sent::Title(0), Sent::Title(3)]);
         assert_eq!(model(&runs, true).0, [ours(&["a", "b"])]);
         runs[2].facts.write_mark = true;
-        assert_eq!(model(&runs, true), (vec![Sent::Title(0), Sent::Title(3)], vec![1]));
+        assert_eq!(
+            model(&runs, true),
+            (vec![Sent::Title(0), Sent::Title(3)], vec![1])
+        );
         runs[2] = Run::default();
-        assert_eq!(model(&runs, true).0, [Sent::Title(0), Sent::Title(2), Sent::Title(3)]);
+        assert_eq!(
+            model(&runs, true).0,
+            [Sent::Title(0), Sent::Title(2), Sent::Title(3)]
+        );
         runs[1].sync = true;
         runs[1].fills.push(1);
-        assert_eq!(model(&runs, true).0, [ours(&["a", "sync", "fill 1"]), Sent::Title(2), Sent::Title(3)]);
+        assert_eq!(
+            model(&runs, true).0,
+            [
+                ours(&["a", "sync", "fill 1"]),
+                Sent::Title(2),
+                Sent::Title(3)
+            ]
+        );
     }
 
     #[test]
@@ -570,9 +797,81 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_barriers_start_without_a_prelude_and_flush_at_a_mark() {
+        let barrier = |name, write_mark| Run {
+            facts: RunFacts {
+                barriers_only: true,
+                write_mark,
+                ..RunFacts::default()
+            },
+            barriers: vec![name],
+            ..Run::default()
+        };
+        let runs = [
+            barrier("a", false),
+            barrier("b", false),
+            barrier("c", true),
+            barrier("d", false),
+            barrier("e", false),
+        ];
+        assert_eq!(model(&runs, false).0.len(), 5);
+        assert_eq!(
+            model(&runs, true),
+            (vec![ours(&["a", "b", "c"]), ours(&["d", "e"])], vec![1])
+        );
+    }
+
+    #[test]
+    fn copyback_shares_only_the_unmarked_barrier_tail() {
+        let barrier = RunFacts {
+            barriers_only: true,
+            ..RunFacts::default()
+        };
+        let empty = RunFacts {
+            elide: true,
+            ..RunFacts::default()
+        };
+        let marked = RunFacts {
+            write_mark: true,
+            ..empty
+        };
+        let plan = |runs: &[RunFacts]| {
+            runs.iter().enumerate().fold(None, |tail, (i, &facts)| {
+                tail_barrier(tail, i, facts, plan_run(facts, || false))
+            })
+        };
+        assert_eq!(plan(&[barrier, empty]), Some(0));
+        assert_eq!(plan(&[barrier, marked]), None);
+        assert_eq!(plan(&[barrier, RunFacts::default()]), None);
+        assert_eq!(plan(&[barrier, marked, barrier]), Some(2));
+        assert_eq!(
+            plan(&[RunFacts {
+                write_mark: true,
+                ..barrier
+            }]),
+            None
+        );
+
+        let mut work = vec![PreludeWork::Sync];
+        queue_prelude_barriers(&mut work, vec![batch("a"), batch("b")]);
+        assert!(can_prefix_copy(&work));
+        assert_eq!(names(&mut work), ["sync", "a", "b"]);
+        queue_prelude(&mut work, false, vec![9]);
+        queue_prelude_barriers(&mut work, vec![batch("c")]);
+        assert!(!can_prefix_copy(&work));
+    }
+
+    #[test]
     fn a_lone_barrier_only_list_is_sent_as_it_is() {
         let runs = [
-            Run { facts: RunFacts { barriers_only: true, ..RunFacts::default() }, barriers: vec!["a"], ..Run::default() },
+            Run {
+                facts: RunFacts {
+                    barriers_only: true,
+                    ..RunFacts::default()
+                },
+                barriers: vec!["a"],
+                ..Run::default()
+            },
             Run::default(),
         ];
         assert_eq!(model(&runs, true).0, vec![Sent::Title(0), Sent::Title(1)]);
@@ -581,12 +880,37 @@ mod tests {
     #[test]
     fn preludes_of_unsent_runs_share_the_next_sent_runs_list_in_order() {
         let runs = [
-            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, sync: true, fills: vec![1], ..Run::default() },
-            Run { facts: RunFacts { released: true, ..RunFacts::default() }, fills: vec![2], ..Run::default() },
-            Run { sync: true, fills: vec![3], ..Run::default() },
+            Run {
+                facts: RunFacts {
+                    elide: true,
+                    ..RunFacts::default()
+                },
+                sync: true,
+                fills: vec![1],
+                ..Run::default()
+            },
+            Run {
+                facts: RunFacts {
+                    released: true,
+                    ..RunFacts::default()
+                },
+                fills: vec![2],
+                ..Run::default()
+            },
+            Run {
+                sync: true,
+                fills: vec![3],
+                ..Run::default()
+            },
         ];
         // The second wait is behind fills: kept.
-        assert_eq!(model(&runs, true).0, vec![ours(&["sync", "fill 1", "fill 2", "sync", "fill 3"]), Sent::Title(2)]);
+        assert_eq!(
+            model(&runs, true).0,
+            vec![
+                ours(&["sync", "fill 1", "fill 2", "sync", "fill 3"]),
+                Sent::Title(2)
+            ]
+        );
     }
 
     #[test]
@@ -620,19 +944,32 @@ mod tests {
     #[test]
     fn writes_only_elision_collapses_consecutive_write_marks_and_preserves_barrier_folding() {
         let barrier = |name| Run {
-            facts: RunFacts { barriers_only: true, ..RunFacts::default() },
+            facts: RunFacts {
+                barriers_only: true,
+                ..RunFacts::default()
+            },
             barriers: vec![name],
             ..Run::default()
         };
         let writes_only = |write_mark| Run {
-            facts: RunFacts { elide: true, write_mark, ..RunFacts::default() },
+            facts: RunFacts {
+                elide: true,
+                write_mark,
+                ..RunFacts::default()
+            },
             ..Run::default()
         };
 
         // Consecutive write marks with a GPU-empty writes-only run in between produce
         // identical group ends so `plan_group_actions` reuses the previous fence mark.
         let runs = [
-            Run { facts: RunFacts { write_mark: true, ..RunFacts::default() }, ..Run::default() },
+            Run {
+                facts: RunFacts {
+                    write_mark: true,
+                    ..RunFacts::default()
+                },
+                ..Run::default()
+            },
             writes_only(true),
             Run::default(),
         ];
@@ -641,37 +978,63 @@ mod tests {
         assert_eq!(ends, vec![1, 1]);
         assert_eq!(
             plan_group_actions(&ends, true).collect::<Vec<_>>(),
-            vec![GroupAction::ExecuteAndSignal(0, 1), GroupAction::ReusePreviousMark]
+            vec![
+                GroupAction::ExecuteAndSignal(0, 1),
+                GroupAction::ReusePreviousMark
+            ]
         );
 
         // A writes-only run without a write mark lets adjacent barrier-only runs fold.
         let across_unmarked = [barrier("a"), writes_only(false), barrier("b")];
-        assert_eq!(model(&across_unmarked, true), (vec![ours(&["a", "b"])], vec![]));
+        assert_eq!(
+            model(&across_unmarked, true),
+            (vec![ours(&["a", "b"])], vec![])
+        );
 
         // A writes-only run with a write mark stops folding so barriers never cross the mark.
         let across_marked = [barrier("a"), writes_only(true), barrier("b")];
-        assert_eq!(model(&across_marked, true), (vec![Sent::Title(0), Sent::Title(2)], vec![1]));
+        assert_eq!(
+            model(&across_marked, true),
+            (vec![Sent::Title(0), Sent::Title(2)], vec![1])
+        );
 
         // A barrier-only run that ends a fence group folds into preceding barrier work
         // and flushes right before the group end.
         let marked_barrier = [
             barrier("a"),
             Run {
-                facts: RunFacts { barriers_only: true, write_mark: true, ..RunFacts::default() },
+                facts: RunFacts {
+                    barriers_only: true,
+                    write_mark: true,
+                    ..RunFacts::default()
+                },
                 barriers: vec!["b"],
                 ..Run::default()
             },
             Run::default(),
         ];
-        assert_eq!(model(&marked_barrier, true), (vec![ours(&["a", "b"]), Sent::Title(2)], vec![1]));
+        assert_eq!(
+            model(&marked_barrier, true),
+            (vec![ours(&["a", "b"]), Sent::Title(2)], vec![1])
+        );
     }
 
     #[test]
     fn trailing_work_goes_behind_the_last_list() {
         let runs = [
             Run::default(),
-            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, fills: vec![7], ..Run::default() },
+            Run {
+                facts: RunFacts {
+                    elide: true,
+                    ..RunFacts::default()
+                },
+                fills: vec![7],
+                ..Run::default()
+            },
         ];
-        assert_eq!(model(&runs, true).0, vec![Sent::Title(0), ours(&["fill 7"])]);
+        assert_eq!(
+            model(&runs, true).0,
+            vec![Sent::Title(0), ours(&["fill 7"])]
+        );
     }
 }

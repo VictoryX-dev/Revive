@@ -279,6 +279,10 @@ fn srv_sub_range(desc: Option<[u32; 10]>) -> [u32; 6] {
 
 /// Evaluates whether a [`PendingTwinIn`] can be elided, kept pending, or must
 /// be flushed before a compute dispatch of `dispatch_groups` runs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the dispatch proof independent of live device and command-list objects"
+)]
 pub(crate) fn evaluate_pending_for_dispatch(
     depth_id: usize,
     dims: [u32; 2],
@@ -299,16 +303,18 @@ pub(crate) fn evaluate_pending_for_dispatch(
         return DispatchDecision::FlushNow;
     }
 
-    let [mips, slices, _] = shape;
-    let indices = twin_sync_indices(planar, sub, mips, slices);
-
     let mut touches_depth = false;
     let mut placed_view_seen = false;
     for v in bound_views {
         if v.is_placed {
             placed_view_seen = true;
         }
-        if v.depth_id == depth_id {
+        // A named SRV can be on the same texture but outside this UAV
+        // window. Use the same conservative range test as the alias check
+        // below. Unknown views and mixed flat/range encodings still overlap.
+        if v.depth_id == depth_id
+            && (v.is_uav || planar || subresources_overlap(srv_sub_range(v.desc), sub))
+        {
             touches_depth = true;
         }
     }
@@ -319,6 +325,8 @@ pub(crate) fn evaluate_pending_for_dispatch(
         return DispatchDecision::KeepPending;
     }
 
+    let [mips, slices, _] = shape;
+    let indices = twin_sync_indices(planar, sub, mips, slices);
     if indices.is_empty() || dims[0] == 0 || dims[1] == 0 {
         return DispatchDecision::FlushNow;
     }
@@ -1402,6 +1410,39 @@ mod tests {
             }],
         );
         assert_eq!(unknown, PlaneWrites::BOTH);
+    }
+
+    #[test]
+    fn only_proven_non_target_srvs_keep_a_twin_input_pending() {
+        let decide = |id, desc, placed| {
+            evaluate_pending_for_dispatch(
+                7,
+                [64, 64],
+                [3, 2, 1],
+                false,
+                true,
+                [1, 1, 0, 1, 0, 1],
+                &ComputeOverwriteProfile::default(),
+                [1, 1, 1],
+                &[BoundView {
+                    table_slot: 0,
+                    table_entry: 0,
+                    is_uav: false,
+                    is_placed: placed,
+                    depth_id: id,
+                    desc,
+                }],
+                false,
+                false,
+            )
+        };
+        let srv = |mip, slice| Some([41, 5, 0, mip, 1, slice, 1, 0, 0, 0]);
+        assert_eq!(decide(8, None, false), DispatchDecision::KeepPending);
+        assert_eq!(decide(7, srv(0, 0), false), DispatchDecision::KeepPending);
+        assert_eq!(decide(7, srv(1, 1), false), DispatchDecision::KeepPending);
+        assert_eq!(decide(7, srv(1, 0), false), DispatchDecision::FlushNow);
+        assert_eq!(decide(7, None, false), DispatchDecision::FlushNow);
+        assert_eq!(decide(0, None, true), DispatchDecision::FlushNow);
     }
 
     #[test]

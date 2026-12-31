@@ -304,7 +304,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
 
 /// Append the borrowed parts and read the setup flag from that same recording.
 /// As for host_lists_of, the caller finishes before the title may reset it.
-pub(crate) fn append_host_lists<'a>(this: This, hosts: &mut Vec<&'a crate::host::HostList>) -> bool {
+pub(crate) fn append_host_lists(this: This, hosts: &mut Vec<&crate::host::HostList>) -> bool {
     if this.is_null() {
         return false;
     }
@@ -422,7 +422,12 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: parking_lot::Mutex<Vec<Box<crate::draw::State>>> = parking_lot::Mutex::new(Vec::new());
+#[expect(
+    clippy::vec_box,
+    reason = "reuse the recording's boxed state allocation across lists"
+)]
+static SPARE_STATES: parking_lot::Mutex<Vec<Box<crate::draw::State>>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one, and whether it
 /// came cleared from the pool (a new one is cleared at its first reset).
@@ -1190,8 +1195,12 @@ pub(crate) struct Barrier {
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// (`crate::barriers::list_transition`).
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    plain_transitions: bool,
+) -> Option<Barrier> {
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -1199,9 +1208,17 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if let Some((_, twin)) = crate::resource::host_side(b.first) {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+                const UAV: u32 = 0x8;
+                let after = b.last as u32;
+                let transition =
+                    if plain_transitions && twin.is_some() && (before == UAV || after == UAV) {
+                        crate::barriers::list_transition
+                    } else {
+                        crate::barriers::title_transition
+                    };
+                transition(list, b.first as usize, subresource, before, after);
             }
             None
         }
@@ -1301,14 +1318,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        // The legacy translator collects alias/UAV waits separately and
+        // consumes split transitions at END_ONLY. Never resume a twin across
+        // one of these boundaries, even within the same call.
+        let plain_transitions = barriers.iter().all(|b| b.kind == 0 && b.flags == 0);
+        if !plain_transitions {
+            list.flush_pending_twin_outs();
+        }
         let mut host: smallvec::SmallVec<[Barrier; 8]> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .filter_map(|b| host_barrier(list, b, plain_transitions))
             .collect();
         // Aliasing: another resource's memory may be the depth texture's.
         // Placed after `host_barrier` so any in-batch `kind == 0` transitions
-        // (`title_transition` -> `twin_out`) flush first, matching host order.
-        if barriers.iter().any(|b| b.kind == 1) {
+        // (`list_transition` -> `twin_out`) flush first, matching host order.
+        if !plain_transitions && barriers.iter().any(|b| b.kind == 1) {
             list.twin_aliasing_barrier();
         }
         // Buffers have host copies, not resources the barrier can name:
@@ -1861,7 +1885,12 @@ fn read_back(
             crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
             return Err("into memory the GPU owns, with rows or an offset the host cannot copy to");
         };
-        copy.refresh(list, data as u64, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes as u64));
+        copy.refresh(
+            list,
+            data as u64,
+            bytes,
+            crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes),
+        );
         copy.gpu_writes(list, data as u64, bytes);
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
@@ -2164,6 +2193,86 @@ fn dsv_clear_flags(flags: u32) -> Option<i32> {
     (clear != 0).then_some(clear)
 }
 
+/// A DSV names one mip. Its plane field is always zero, even when both
+/// planes are cleared. Check the flags separately from mip/slice coverage.
+fn dsv_covers_twin(shape: [u32; 3], view: [u32; 6], sub: [u32; 6]) -> bool {
+    let [mips, slices, _] = shape;
+    let [mip, 1, first, count, 0, 1] = view else {
+        return false;
+    };
+    if mip >= mips || first >= slices || count == 0 || count > slices - first {
+        return false;
+    }
+    if sub == crate::barriers::WHOLE {
+        return mips == 1 && count == slices;
+    }
+    if sub[1] == 0 {
+        return crate::barriers::subresource_in_range(shape, view, sub[0]);
+    }
+    sub[0] == mip
+        && sub[1] == 1
+        && sub[2] >= first
+        && sub[3] != 0
+        && sub[2]
+            .checked_add(sub[3])
+            .is_some_and(|end| end <= first + count)
+        && sub[4..] == [0, 1]
+}
+
+fn dsv_full_rect(
+    rects: &[windows::Win32::Foundation::RECT],
+    width: u64,
+    height: u32,
+    mip: u32,
+) -> bool {
+    let width = width.checked_shr(mip).unwrap_or(0).max(1);
+    let height = height.checked_shr(mip).unwrap_or(0).max(1);
+    rects.iter().any(|r| {
+        r.left <= 0
+            && r.top <= 0
+            && u64::from(r.right.max(0) as u32) >= width
+            && r.bottom.max(0) as u32 >= height
+    })
+}
+
+/// Immediately before uses_sub's barrier flush. Keep all other writebacks
+/// and record the complete exit batch before the clear, including barriers
+/// for unrelated resources. A partial plane clear must preserve its sibling.
+fn discard_cleared_twins(
+    list: &crate::host::HostList,
+    depth: &crate::resource::HostTexture,
+    view: [u32; 6],
+    clear_flags: i32,
+    all_planes_cleared: bool,
+) {
+    use crate::barriers::{TwinExit, WHOLE};
+    use crate::twin_overwrite::DispatchDecision;
+    let covered = |id, sub| id == depth.id() && dsv_covers_twin(depth.shape(), view, sub);
+    list.resolve_pending_twin_outs(|p| {
+        if covered(p.depth.id(), p.sub) && p.overwritten_by_clear(clear_flags) {
+            TwinExit::Discard
+        } else {
+            TwinExit::Flush
+        }
+    });
+    if all_planes_cleared && list.has_pending_twin_ins() {
+        if dsv_covers_twin(depth.shape(), view, WHOLE) {
+            list.cancel_pending_twin_in_for_discard(depth.id(), WHOLE);
+        } else {
+            // The discard helper only matches WHOLE or identical encodings.
+            // A slice interval can also cover smaller or flattened ranges.
+            // mark_work below flushes every survivor before the clear.
+            list.resolve_pending_twin_ins(|p| {
+                if covered(p.depth.id(), p.sub) {
+                    DispatchDecision::Elide
+                } else {
+                    DispatchDecision::KeepPending
+                }
+            });
+        }
+    }
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -2184,12 +2293,13 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some((copy, twin)), Some(host)) = (
+        crate::resource::host_side(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
+    let texture = &copy.texture;
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
@@ -2208,11 +2318,38 @@ extern "system" fn clear_dsv(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
-    uses_sub(list, record.resource, DEPTH_WRITE, record.dsv_subresource_range());
+    let sub = record.dsv_subresource_range();
+    let desc = record.depth_desc();
+    if let Some(twin) = twin
+        && desc.as_ref().is_none_or(|d| d.Flags.0 & clear_flags == 0)
+    {
+        let all_planes_cleared =
+            clear_flags & 1 != 0 && (clear_flags == 3 || (!twin.has_plane() && copy.shape()[2] == 1));
+        // WHOLE is also the descriptor decoder's unknown/empty fallback.
+        // Trust only a default view of a single mip and slice in that case.
+        let view = if sub == crate::barriers::WHOLE
+            && matches!(copy.shape(), [1, 1, _])
+            && desc.as_ref().is_none_or(|d| d.ViewDimension.0 == 3)
+        {
+            [0, 1, 0, 1, 0, 1]
+        } else {
+            sub
+        };
+        if view != crate::barriers::WHOLE
+            && rects.is_none_or(|rs| {
+                // SAFETY: the host copy holds the resource for this query.
+                let d = unsafe { texture.GetDesc() };
+                dsv_full_rect(rs, d.Width, d.Height, view[0])
+            })
+        {
+            discard_cleared_twins(list, &copy, view, clear_flags, all_planes_cleared);
+        }
+    }
+    list.uses_sub(record.resource, &copy, DEPTH_WRITE, sub);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let dsv = host.dsv(texture, desc.as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     list.mark_work();
     unsafe {
@@ -2695,7 +2832,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -3719,7 +3856,7 @@ mod pix_table_tests {
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
-    fn test_list(host: crate::host::HostList) -> Box<List> {
+    pub(super) fn test_list(host: crate::host::HostList) -> Box<List> {
         let recorded = Recorded {
             host: Some(HostLease::new(Box::new(host))),
             ..Recorded::default()
@@ -3979,6 +4116,162 @@ mod spec_guard_tests {
         dsv_clear_flags, indirect_buffer_address, indirect_record_bytes, resolve_range_fits,
         same_subresource_copy_conflicts,
     };
+
+    #[test]
+    fn dsv_twin_clear_requires_complete_mip_and_slice_coverage() {
+        use super::dsv_covers_twin;
+        use crate::barriers::WHOLE;
+        let view = [1, 1, 2, 2, 0, 1];
+        let covers = |sub| dsv_covers_twin([3, 5, 1], view, sub);
+        assert!(covers(view));
+        assert!(covers([1, 1, 3, 1, 0, 1]));
+        assert!(covers([7, 0, 0, 0, 0, 0]));
+        assert!(!covers([8, 0, 0, 0, 0, 0]));
+        assert!(!covers([1, 2, 2, 2, 0, 1]));
+        assert!(!covers([1, 1, 3, 2, 0, 1]));
+        assert!(!covers([1, 1, 3, u32::MAX, 0, 1]));
+        assert!(!covers(WHOLE));
+        let all = [0, 1, 0, 2, 0, 1];
+        assert!(dsv_covers_twin([1, 2, 2], all, WHOLE));
+        assert!(!dsv_covers_twin([2, 2, 2], all, WHOLE));
+        assert!(!dsv_covers_twin([1, 3, 2], all, WHOLE));
+        assert!(!dsv_covers_twin([1, 2, 2], WHOLE, WHOLE));
+    }
+
+    #[test]
+    fn dsv_twin_rect_must_cover_the_selected_mip_on_its_own() {
+        use super::dsv_full_rect;
+        use windows::Win32::Foundation::RECT;
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 4,
+        };
+        let partial = RECT { left: 1, ..full };
+        assert!(!dsv_full_rect(&[partial], 16, 8, 1));
+        assert!(!dsv_full_rect(&[full], 16, 8, 0));
+        assert!(dsv_full_rect(&[partial, full], 17, 9, 1));
+        assert!(!dsv_full_rect(&[RECT { bottom: 0, ..full }], 16, 1, 4));
+    }
+
+    #[test]
+    #[ignore = "requires the runtime D3D12 host and enhanced barriers, run serially"]
+    fn hardware_twin_dsv_clear_discards_only_complete_exits() {
+        use super::*;
+        use crate::resource::{TRIM_LINE, TRIM_OUT_DISCARDED, TRIM_PLANE_PASSES};
+        use std::sync::atomic::Ordering::Relaxed;
+        let host = crate::host::host().expect("D3D12 host");
+        let enabled = crate::resource::twin_defer_out();
+        for (format, flags, width) in [(40, 1, 0), (40, 1, 8), (45, 3, 16), (45, 1, 0)] {
+            crate::resource::with_test_depth_twin(format, |resource| {
+                let mut title = pix_table_tests::test_list(host.new_list().unwrap());
+                let this = std::ptr::from_mut(&mut *title).cast();
+                let mut slot = [0u64; 16];
+                let handle = slot.as_mut_ptr() as u64;
+                let desc = [format, 3, 0, 0, 0, 0];
+                crate::descriptor::create_dsv(std::ptr::null_mut(), resource, &desc, handle);
+                let (depth, twin) = crate::resource::host_side(resource).unwrap();
+                let planar = format == 45;
+                if planar {
+                    crate::resource::twin_plane_resource(resource).unwrap();
+                }
+                let transition = |from: u32, to: u32| {
+                    let b = Barrier {
+                        kind: 0,
+                        flags: 0,
+                        first: resource,
+                        second: (u64::from(from) << 32) | u64::from(u32::MAX),
+                        last: u64::from(to),
+                    };
+                    barrier(this, 1, &b);
+                };
+                if crate::resource::twin_overwrite_skip() {
+                    let list = recording_host(this).unwrap();
+                    list.twin_in(&depth, &twin.unwrap(), crate::barriers::WHOLE);
+                    assert!(list.has_pending_twin_ins());
+                    discard_cleared_twins(
+                        list,
+                        &depth,
+                        [0, 1, 0, 1, 0, 1],
+                        if planar { 3 } else { 1 },
+                        true,
+                    );
+                    assert!(!list.has_pending_twin_ins());
+                }
+                transition(0, 0x10);
+                clear_dsv(
+                    this,
+                    handle,
+                    if planar { 3 } else { 1 },
+                    0.25,
+                    53,
+                    0,
+                    std::ptr::null(),
+                );
+                transition(0x10, 8);
+                // Force the input and end repeat tracking so this is a real exit.
+                recording_host(this).unwrap().mark_work();
+                let discarded = TRIM_LINE[TRIM_OUT_DISCARDED].load(Relaxed);
+                let passes = TRIM_LINE[TRIM_PLANE_PASSES].load(Relaxed);
+                transition(8, 0x10);
+                let rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: 16,
+                };
+                clear_dsv(this, handle, flags, 0.75, 167, u32::from(width != 0), &rect);
+                transition(0x10, 0);
+                let list = recording_host(this).unwrap();
+                list.close();
+                assert_eq!(host.log_messages(), None);
+                host.execute(&[list]);
+                assert_eq!(host.log_messages(), None);
+                let skip = enabled && width != 8 && (!planar || flags == 3);
+                assert_eq!(
+                    TRIM_LINE[TRIM_OUT_DISCARDED].load(Relaxed) - discarded,
+                    u64::from(skip)
+                );
+                assert_eq!(
+                    TRIM_LINE[TRIM_PLANE_PASSES].load(Relaxed) - passes,
+                    u64::from(planar && !skip)
+                );
+                // In COMMON, read back every D32 pixel or the D24S8 stencil
+                // plane (which must survive a depth-only clear).
+                let plane = u32::from(planar);
+                let mut footprint = Default::default();
+                let mut bytes = 0;
+                // SAFETY: query one existing plane of the live test texture.
+                unsafe {
+                    host.device.GetCopyableFootprints(
+                        &depth.texture.GetDesc(),
+                        plane,
+                        1,
+                        0,
+                        Some(&mut footprint),
+                        None,
+                        None,
+                        Some(&mut bytes),
+                    );
+                }
+                let data = host
+                    .read_now(&depth.texture, &[(plane, footprint)], bytes)
+                    .unwrap();
+                for row in data.chunks(footprint.Footprint.RowPitch as usize) {
+                    if planar {
+                        assert_eq!(row[..16], [if flags == 3 { 167 } else { 53 }; 16]);
+                    } else {
+                        for (x, pixel) in row[..64].chunks_exact(4).enumerate() {
+                            let expected: f32 = if width == 8 && x >= 8 { 0.25 } else { 0.75 };
+                            assert_eq!(pixel, expected.to_le_bytes());
+                        }
+                    }
+                }
+                assert_eq!(host.log_messages(), None);
+            });
+        }
+    }
 
     #[test]
     fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {

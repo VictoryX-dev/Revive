@@ -7,7 +7,7 @@
 
 </div>
 
-The runtime (`revive-runtime.exe`) is configured through environment variables prefixed `REVIVE_` (with automatic fallback from legacy `VICTORYX_*` environment variables when the matching `REVIVE_*` variable is unset). The pre-r4 core's `VICTORY_*` switches are gone; none of them is read.
+The runtime (`revive-runtime.exe`) is configured through environment variables prefixed `REVIVE_` (with automatic fallback from legacy `VICTORYX_*` and `VICTORY_*` environment variables, in `REVIVE_*` → `VICTORYX_*` → `VICTORY_*` precedence order, when the matching `REVIVE_*` variable is unset).
 
 **The complete reference is [runtime/docs/environment-variables.md](../runtime/docs/environment-variables.md)** (with the CLI subcommands). Controls and input are in [runtime/docs/controls-and-input.md](../runtime/docs/controls-and-input.md), the benchmark harness in [runtime/docs/benchmark-harness.md](../runtime/docs/benchmark-harness.md). This page lists only what the launcher sets and a few variables that are often useful.
 

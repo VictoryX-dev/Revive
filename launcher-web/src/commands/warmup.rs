@@ -553,11 +553,20 @@ pub(crate) fn rebuild_cache(c: &mut Core) -> Value {
     let cache = c.effective_cache_dir();
     match crate::gamedata::clear_compiled(&cache) {
         Ok(_) => {
-            let _ = std::fs::remove_file(cache.join(crate::preparation::SHADER_PACK_FILE));
-            c.say(
-                "Cache cleared. Play to record new pipelines or import an earlier cache.",
-                "ok",
-            );
+            // Only the explicit cache reset discards the pack. Normal builds update it in place.
+            if let Err(e) = std::fs::remove_file(cache.join(crate::preparation::SHADER_PACK_FILE))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                c.say(
+                    format!("Pipelines cleared, but the shader pack could not be deleted: {e}"),
+                    "err",
+                );
+            } else {
+                c.say(
+                    "Cache cleared. Play to record new pipelines or import an earlier cache.",
+                    "ok",
+                );
+            }
         }
         Err(e) => c.say(format!("Pipelines not deleted: {e}"), "err"),
     }
@@ -1485,6 +1494,10 @@ mod tests {
         assert!(custom_cache.join("shader-pack.bin").is_file());
 
         let mut core = crate::core::Core::for_test(hw, user, &dir.join("appdata"));
+        let before = super::shader_pack_view(&core);
+        assert_eq!(before["cache_dir"], custom_cache.display().to_string());
+        assert_eq!(before["entries"], 12);
+        assert_eq!(std::fs::read(custom_cache.join("shader-pack.bin")).unwrap(), pack_bytes);
         let rebuilt = super::rebuild_cache(&mut core);
         assert_eq!(rebuilt["shader_pack"]["present"], false);
         assert!(!custom_cache.join("shader-pack.bin").exists());

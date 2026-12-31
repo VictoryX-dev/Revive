@@ -83,7 +83,7 @@ fn lower_with_osg(
         return Err("AOT requires strict float lowering".into());
     }
     let run = || super::lower::without_native_f16(&run);
-    let lists = super::with_list_bindings(&run).map_err(|e| e.to_string())?;
+    let lists = super::with_list_bindings(run).map_err(|e| e.to_string())?;
     if native.stage == HwStage::Ms && orig_osg > 0 {
         let lc = Container::parse(&lists.dxil).map_err(|e| e.to_string())?;
         let list_osg = lc.part(FourCC::OSG1).map_or(Ok(0), |p| word(p.data, 0))?;
@@ -1372,15 +1372,16 @@ impl Emitter<'_> {
             29 => {
                 let mut yes = val(0)?;
                 let no = val(1)?;
-                let slot = super::heap_view_slot() as u64;
+                let slot = u64::from(super::heap_view_slot());
+                // Even a small slot must not survive as a literal in the wide build.
+                if m.constant(a[1]).ok() == Some(slot) {
+                    return Err("unrecognized heap view slot select".into());
+                }
                 if m.constant(a[0]).ok() == Some(slot) {
-                    if self.heap_select(a[1], a[2]) {
-                        yes = "HEAP_VIEW_SLOT".into();
-                    } else if slot >= 1024 {
+                    if !self.heap_select(a[1], a[2]) {
                         return Err("unrecognized heap view slot select".into());
                     }
-                } else if slot >= 1024 && m.constant(a[1]).ok() == Some(slot) {
-                    return Err("unrecognized heap view slot select".into());
+                    yes = "HEAP_VIEW_SLOT".into();
                 }
                 format!("{} ? {yes} : {no}", val(2)?)
             }
@@ -1466,7 +1467,7 @@ impl Emitter<'_> {
     // The heap view literal can also be an ordinary constant (in particular
     // 1 with no process heap configured). Match the tagged table selection
     // by its data dependency, never by global string/constant substitution.
-    fn heap_select(&self, entry: usize, cond: usize) -> bool {
+    fn heap_select(&self, fallback: usize, cond: usize) -> bool {
         let def = |id| {
             self.m
                 .blocks
@@ -1479,14 +1480,30 @@ impl Emitter<'_> {
             return false;
         }
         let x = test.args[0];
-        (test.code == 40 && x == entry)
-            || (test.code == 33
-                && def(x).is_some_and(|s| {
-                    s.op == 2
-                        && s.code == 8
-                        && s.args[0] == entry
-                        && self.m.constant(s.args[1]).ok() == Some(31)
-                }))
+        let entry = match test.code {
+            40 => x, // entry < 0 (signed)
+            33 => {
+                let Some(shift) = def(x) else { return false };
+                if shift.op != 2
+                    || shift.code != 8
+                    || self.m.constant(shift.args[1]).ok() != Some(31)
+                {
+                    return false;
+                }
+                shift.args[0] // (entry >> 31) != 0
+            }
+            _ => return false,
+        };
+        // Lower::in_heap strips the packed shift bits from the non-heap arm
+        // only. Keep the emitted AND and require the very same tagged word.
+        fallback == entry
+            || def(fallback).is_some_and(|clean| {
+                clean.op == 2
+                    && clean.code == 10
+                    && clean.args[0] == entry
+                    && self.m.constant(clean.args[1]).ok()
+                        == Some(u64::from(super::shader::TABLE_SLOT_MASK))
+            })
     }
 
     fn call(&mut self, id: usize, op: usize, a: &[usize], out: &mut String) -> Result<()> {
@@ -1919,9 +1936,20 @@ impl Emitter<'_> {
                 .ok_or("atomic op")?;
                 let start = if op == 79 { 1 } else { 2 };
                 let wide = matches!(m.ty(id), Type::U64);
-                let signed = matches!(code, 4 | 5);
+                // Lower::buffer_atomic uses both signed and unsigned scalar views.
+                // Add, bitwise and exchange have the same i32 opcode for either
+                // sign. Match the view's overload and preserve the operand bits.
+                let signed_buffer = kind == 10
+                    && uav
+                    && r.props == 0x104
+                    && matches!(m.ty(id), Type::U32)
+                    && matches!(code, 0..=3 | 8 | 9);
+                let signed = matches!(code, 4 | 5) || signed_buffer;
                 let arg = |i| -> Result<String> {
                     let s = v(i)?;
+                    if signed_buffer {
+                        return Ok(format!("asint({s})"));
+                    }
                     Ok(if signed { format!("int({s})") } else { s })
                 };
                 let rhs = if op == 79 {
@@ -3187,6 +3215,114 @@ mod tests {
         super::super::translate_built(&c, &n, &p).unwrap()
     }
 
+    fn heap_lookup(mask: Option<u32>, reversed: bool, unrelated: bool) -> Result<AotHlslProgram> {
+        let mut h = host();
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 1, 1]);
+        let b = s.entry;
+        let z = s.m.i32(0);
+        let y = s.m.i32(1);
+        let entry = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[z]);
+        let other = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[y]);
+        let top = s.m.i32(31);
+        let flag = s.m.bin(b, Bin::LShr, entry, top);
+        let tagged = s.m.cmp(b, pred::NE, flag, z);
+        let slot = s.m.i32(super::super::heap_view_slot());
+        let mut fallback = if unrelated { other } else { entry };
+        if let Some(mask) = mask {
+            let mask = s.m.i32(mask);
+            fallback = s.m.bin(b, Bin::And, fallback, mask);
+        }
+        let (yes, no) = if reversed {
+            (fallback, slot)
+        } else {
+            (slot, fallback)
+        };
+        let index = s.m.select(b, tagged, yes, no);
+        let u = s.root_uav_handle(1);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(15);
+        let align = s.m.i32(4);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[u, z, undef, index, entry, other, z, mask, align],
+        );
+        s.m.terminate(b, Term::Ret);
+        h.root_uavs.push(1);
+        h.dxil = s.finish();
+        emit(&h, &h, &native())
+    }
+
+    #[test]
+    fn only_tagged_heap_selects_can_carry_the_slot_literal() {
+        let mask = super::super::shader::TABLE_SLOT_MASK;
+        for packed in [None, Some(mask)] {
+            let src = heap_lookup(packed, false, false).unwrap().hlsl;
+            assert!(src.contains(" ? HEAP_VIEW_SLOT : "));
+            assert_eq!(src.contains(&format!(" & {mask}u")), packed.is_some());
+            for (reversed, unrelated) in [(true, false), (false, true)] {
+                assert_eq!(
+                    heap_lookup(packed, reversed, unrelated).unwrap_err(),
+                    "unrecognized heap view slot select"
+                );
+            }
+        }
+        assert!(heap_lookup(Some(mask >> 1), false, false).is_err());
+    }
+
+    fn signed_buffer_atomics(codes: &[u32]) -> Result<AotHlslProgram> {
+        let mut h = host();
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 1, 1]);
+        let b = s.entry;
+        let z = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let at = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[z]);
+        let u = s.heap_handle(b, z, false, false, (0x100a, 0x104));
+        let mut value = s.m.i32(0x80000001);
+        for &code in codes {
+            let op = s.m.i32(code);
+            value = s.op(
+                b,
+                "atomicBinOp.i32",
+                Attr::NoUnwind,
+                s.t.i32,
+                78,
+                &[u, op, at, undef, undef, value],
+            );
+        }
+        s.op(
+            b,
+            "atomicCompareExchange.i32",
+            Attr::NoUnwind,
+            s.t.i32,
+            79,
+            &[u, at, undef, undef, value, at],
+        );
+        s.m.terminate(b, Term::Ret);
+        h.dxil = s.finish();
+        emit(&h, &h, &native())
+    }
+
+    #[test]
+    fn signed_buffer_preserves_i32_atomics_and_refuses_unsigned_extrema() {
+        let src = signed_buffer_atomics(&[0, 1, 2, 3, 8]).unwrap().hlsl;
+        assert!(src.contains("RWBuffer<int>"));
+        assert!(src.contains("asint(2147483649u)"));
+        assert_eq!(src.matches(" = asuint(old").count(), 6);
+        assert!(src.contains("InterlockedCompareExchange("));
+        for code in [6, 7] {
+            assert_eq!(
+                signed_buffer_atomics(&[code]).unwrap_err(),
+                "unsupported typed atomic"
+            );
+        }
+    }
+
     fn arithmetic() -> AotHlslProgram {
         let mut h = host();
         let mut s = Shader::new(false);
@@ -3513,6 +3649,16 @@ void main(uint3 tid : SV_DispatchThreadID) {{
         .replace("visit3();", "sink.Store(4u * tid.x, steps);");
         for (profile, source) in [
             (p.profile, p.hlsl),
+            (
+                "cs_6_6",
+                signed_buffer_atomics(&[0, 1, 2, 3, 8]).unwrap().hlsl,
+            ),
+            (
+                "cs_6_6",
+                heap_lookup(Some(super::super::shader::TABLE_SLOT_MASK), false, false)
+                    .unwrap()
+                    .hlsl,
+            ),
             (ps.profile, ps.hlsl),
             ("cs_6_6", fallback),
         ] {
@@ -3845,8 +3991,9 @@ void main(uint3 tid : SV_DispatchThreadID) {{
                         signature(&Container::parse(reference).unwrap(), kind).unwrap();
                     let mut actual =
                         signature(&Container::parse(&aligned).unwrap(), kind).unwrap();
-                    expected.sort_by(|a, b| (a.name.clone(), a.index).cmp(&(b.name.clone(), b.index)));
-                    actual.sort_by(|a, b| (a.name.clone(), a.index).cmp(&(b.name.clone(), b.index)));
+                    for rows in [&mut expected, &mut actual] {
+                        rows.sort_by(|a, b| (&a.name, a.index).cmp(&(&b.name, b.index)));
+                    }
                     if kind == SigKind::Prim {
                         // Windows SDK DXC 1.6 emits PSV0 interp=0 (UNDEFINED) on unallocated
                         // SV_CullPrimitive, whereas DXC 1.8 and our translator emit interp=1 (CONSTANT).

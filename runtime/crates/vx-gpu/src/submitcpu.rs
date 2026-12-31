@@ -29,23 +29,31 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Whether `value` turns a switch that is off by default on: `1`, `on`,
 /// `true` or `yes`, trimmed, any case.
 fn on_word(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+    value.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    })
 }
 
 /// Whether `value` turns a switch that is on by default off: `0`, `off`,
 /// `false` or `no`, trimmed, any case.
 fn off_word(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+    value.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    })
 }
 
 fn read_once(cell: &OnceLock<bool>, var: &str, default: bool) -> bool {
     *cell.get_or_init(|| {
         let value = std::env::var(var).ok();
-        let on = if default { !off_word(value.as_deref()) } else { on_word(value.as_deref()) };
+        let on = if default {
+            !off_word(value.as_deref())
+        } else {
+            on_word(value.as_deref())
+        };
         if on != default {
             tracing::info!(on, "submission CPU: {var} set");
         }
@@ -206,6 +214,14 @@ pub(crate) fn fold_preludes() -> bool {
     read_once(&ON, "REVIVE_FOLD_PRELUDES", true)
 }
 
+/// Let state-only parts drop out of the execution array and record a final
+/// barrier run at the front of an existing copy-back list. The original
+/// prelude, queue-wait and group-mark switches remain independent.
+pub(crate) fn coalesce_submission() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| vx_core::switch::on_unless_off("REVIVE_COALESCE_SUBMISSION"))
+}
+
 /// `REVIVE_GROUP_MARK_REUSE`: a fence group end of a submission with no
 /// list sent since the last one takes that one's fence value instead of a
 /// signal of its own (the card reaches both at the same point). On by
@@ -310,10 +326,20 @@ pub(crate) fn cut_in_flight() {
 /// `REVIVE_FOLD_PRELUDES` and `REVIVE_GROUP_MARK_REUSE`: title lists
 /// folded, lists of ours that took the work of more than one run, fence
 /// group ends that took the last one's value.
-static FOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static FOLD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const FOLDED: usize = 0;
 const SHARED: usize = 1;
 const MARKS_REUSED: usize = 2;
+const STATE_PARTS: usize = 3;
+const COPY_TAILS: usize = 4;
+
+pub(crate) fn state_part_elided() {
+    FOLD[STATE_PARTS].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn copy_tail_shared() {
+    FOLD[COPY_TAILS].fetch_add(1, Relaxed);
+}
 
 /// A title submission sent with the fold: `folded` title lists not sent
 /// (their barriers in a list of ours), `shared` lists of ours with the work
@@ -412,7 +438,10 @@ pub(crate) fn line(frames: f64) {
     let fold = FOLD.each_ref().map(|c| c.swap(0, Relaxed));
     let wait_elide = WAIT_ELIDE.each_ref().map(|c| c.swap(0, Relaxed));
     let prefix = PREFIX.each_ref().map(|c| c.swap(0, Relaxed));
-    if lists.iter().all(|&n| n == 0) && thin.iter().all(|&n| n == 0) && zeroed.iter().all(|&n| n == 0) {
+    if lists.iter().all(|&n| n == 0)
+        && thin.iter().all(|&n| n == 0)
+        && zeroed.iter().all(|&n| n == 0)
+    {
         return;
     }
     let per = |n: u64| n as f64 / frames.max(1.0);
@@ -421,7 +450,8 @@ pub(crate) fn line(frames: f64) {
          {:.1} prelude lists and {:.2} copy-back lists; deferred recordings with only state commands {:.1} (of them {:.1} \
          elided), submissions waiting on translations at or behind a cut at a memory wait with lists ahead of it \
          {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB; barrier-only title lists folded {:.1}, \
-         prelude lists shared by runs {:.1}, fence values reused {:.2}, writes-only lists elided {:.2}; queue waits \
+         prelude lists shared by runs {:.1}, state parts elided {:.2}, copy-back tails shared {:.2}, \
+         fence values reused {:.2}, writes-only lists elided {:.2}; queue waits \
          elided {:.2} watermark / {:.2} completed / {:.2} coalesced, held runs coalesced {:.2}; prefixes sent {:.2}, \
          refused for a table rewrite {:.2}, a busy queue {:.2}, held work {:.2}, a pipeline being made {:.2}; rewrites \
          waiting for a prefix's submission {:.2} ({:.3} ms, the longest {:.3} ms); submission path \
@@ -438,6 +468,8 @@ pub(crate) fn line(frames: f64) {
         per(zeroed[1]) / 1e6,
         per(fold[FOLDED]),
         per(fold[SHARED]),
+        per(fold[STATE_PARTS]),
+        per(fold[COPY_TAILS]),
         per(fold[MARKS_REUSED]),
         per(wait_elide[WRITES_ONLY_ELIDED]),
         per(wait_elide[WAIT_WATERMARK]),
@@ -456,7 +488,11 @@ pub(crate) fn line(frames: f64) {
         per(lists[EXECUTED_LISTS]),
     );
     // At info while a switch whose A/B reads it is on.
-    if fold_preludes() || group_mark_reuse() || elide_redundant_queue_waits() || crate::list::thin_prefix_send() {
+    if fold_preludes()
+        || group_mark_reuse()
+        || elide_redundant_queue_waits()
+        || crate::list::thin_prefix_send()
+    {
         tracing::info!("{text}");
     } else {
         tracing::debug!("{text}");
@@ -466,6 +502,10 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn execution_counts() -> [u64; 3] {
+        [EXECUTIONS, EXECUTED_LISTS, BEHIND].map(|i| LISTS[i].load(Relaxed))
+    }
 
     thread_local! {
         /// A test's own value of [`budget_zero_at_close`] on its thread.
@@ -531,7 +571,14 @@ pub(crate) mod tests {
         for v in ["1", "on", " TRUE ", "Yes"] {
             assert!(on_word(Some(v)), "{v}");
         }
-        for v in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("auto")] {
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("2"),
+            Some("auto"),
+        ] {
             assert!(!on_word(v), "{v:?}");
         }
     }
@@ -563,7 +610,12 @@ pub(crate) mod tests {
     fn the_card_clock_runs_in_auto_only_while_something_reads_it() {
         use ClockMode::*;
         let none = ClockReaders::default();
-        let all = ClockReaders { diagnostics: true, hud: true, times: true, recorder: true };
+        let all = ClockReaders {
+            diagnostics: true,
+            hud: true,
+            times: true,
+            recorder: true,
+        };
         // Always and never ignore what reads the clock.
         for r in [none, all] {
             assert!(clock_wanted(Always, r));
@@ -571,11 +623,29 @@ pub(crate) mod tests {
         }
         // Auto: off with nothing reading it, on with any reader.
         assert!(!clock_wanted(Auto, none));
-        assert!(clock_wanted(Auto, ClockReaders { diagnostics: true, ..none }));
+        assert!(clock_wanted(
+            Auto,
+            ClockReaders {
+                diagnostics: true,
+                ..none
+            }
+        ));
         assert!(clock_wanted(Auto, ClockReaders { hud: true, ..none }));
-        assert!(clock_wanted(Auto, ClockReaders { times: true, ..none }));
+        assert!(clock_wanted(
+            Auto,
+            ClockReaders {
+                times: true,
+                ..none
+            }
+        ));
         // The bench recorder's card_idle_ms column is the clock's.
-        assert!(clock_wanted(Auto, ClockReaders { recorder: true, ..none }));
+        assert!(clock_wanted(
+            Auto,
+            ClockReaders {
+                recorder: true,
+                ..none
+            }
+        ));
     }
 
     #[test]
@@ -597,10 +667,20 @@ pub(crate) mod tests {
 
     #[test]
     fn elide_redundant_queue_waits_is_on_by_default_and_honors_override() {
-        if !off_word(std::env::var("REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS").ok().as_deref()) {
+        if !off_word(
+            std::env::var("REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS")
+                .ok()
+                .as_deref(),
+        ) {
             assert!(elide_redundant_queue_waits());
         }
-        assert!(!with_elide_redundant_queue_waits(false, elide_redundant_queue_waits));
-        assert!(with_elide_redundant_queue_waits(true, elide_redundant_queue_waits));
+        assert!(!with_elide_redundant_queue_waits(
+            false,
+            elide_redundant_queue_waits
+        ));
+        assert!(with_elide_redundant_queue_waits(
+            true,
+            elide_redundant_queue_waits
+        ));
     }
 }

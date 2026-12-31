@@ -525,6 +525,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "REVIVE_RR_BYPASS_DENOISER",
     "REVIVE_RR_PRESET",
     "REVIVE_TEST_FSR_RR_ENV",
+    // Wave 8 command-stream coalescing & native benchmark protocol switches:
+    // none alters shader translation or D3D12 PSO descriptions.
+    "REVIVE_COALESCE_SUBMISSION",
+    "REVIVE_LOAD_DLLS",
+    "REVIVE_STREAM_BUDGET",
+    "REVIVE_GIT_HASH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

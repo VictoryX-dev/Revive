@@ -7,8 +7,9 @@
 //! which is the layer's only copy of it (`crate::shadow`, the fed heap).
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
-//! the bytes are taken from title memory into upload memory at once, on the
-//! caller's thread, and a copy of them into the card buffer is queued.
+//! direct feed writes the mapped card buffer on the caller's thread under
+//! range locks. Otherwise the bytes are taken into upload memory and a
+//! copy of them into the card buffer is queued.
 //! Ahead of every host submission the copies queued so far go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
 //! waits for them (`Host::behind_copies`). Nothing comes back from the card
@@ -58,7 +59,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Piece, Staging, Want, store_fence};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +144,11 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
         return false;
     }
     if !crate::titleviews::shown(start as usize, len as usize) {
-        refused(start, len, "the runtime's views do not show all of its memory");
+        refused(
+            start,
+            len,
+            "the runtime's views do not show all of its memory",
+        );
         return false;
     }
     true
@@ -153,7 +158,9 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
 /// a host copy of its own, as other title memory (said once).
 pub(crate) fn refused(start: u64, len: u64, why: &str) {
     if !NOT_FED.swap(true, Ordering::AcqRel) {
-        tracing::warn!("the title's graphics heap {start:#x}+{len:#x} is not fed, its buffers have host copies of their own: {why}");
+        tracing::warn!(
+            "the title's graphics heap {start:#x}+{len:#x} is not fed, its buffers have host copies of their own: {why}"
+        );
     }
 }
 
@@ -186,14 +193,14 @@ pub struct Region {
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
-pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+pub(crate) struct Queued<B = ID3D12Resource> {
+    pub(crate) buffer: B,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
-    /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`Staging::taken_many`] can discharge all of them together.
     pieces: u32,
 }
 
@@ -369,7 +376,12 @@ struct PendingBatch {
 
 impl PendingBatch {
     const fn new() -> Self {
-        Self { bytes: Vec::new(), spans: Vec::new(), next_seq: 0, retain: [const { Retain::new() }; 2] }
+        Self {
+            bytes: Vec::new(),
+            spans: Vec::new(),
+            next_seq: 0,
+            retain: [const { Retain::new() }; 2],
+        }
     }
 
     #[inline]
@@ -388,7 +400,9 @@ impl PendingBatch {
     #[inline]
     fn overlaps(&self, at: u64, len: u64) -> bool {
         let end = at.saturating_add(len);
-        self.spans.iter().any(|s| s.at < end && s.at + u64::from(s.len) > at)
+        self.spans
+            .iter()
+            .any(|s| s.at < end && s.at + u64::from(s.len) > at)
     }
 
     /// Reserves `len` bytes for destination offset `at` and returns the
@@ -446,19 +460,22 @@ impl PendingBatch {
 struct FlushingBatch {
     bytes: Vec<u8>,
     runs: Vec<(u64, usize, usize)>,
-    idx: usize,
     /// For `bytes`, then `runs`.
     retain: [Retain; 2],
 }
 
 impl FlushingBatch {
     const fn new() -> Self {
-        Self { bytes: Vec::new(), runs: Vec::new(), idx: 0, retain: [const { Retain::new() }; 2] }
+        Self {
+            bytes: Vec::new(),
+            runs: Vec::new(),
+            retain: [const { Retain::new() }; 2],
+        }
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.idx >= self.runs.len()
+        self.runs.is_empty()
     }
 
     fn clear(&mut self) {
@@ -466,7 +483,6 @@ impl FlushingBatch {
         let runs = self.retain[1].cleared(self.runs.len(), self.runs.capacity(), 2048);
         self.bytes.clear();
         self.runs.clear();
-        self.idx = 0;
         if let Some(keep) = bytes {
             self.bytes.shrink_to(keep);
         }
@@ -602,7 +618,10 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         Err(_) => return,
     };
     if !released.is_empty() {
-        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        tracing::debug!(
+            arenas = released.len(),
+            "fed graphics heap: released idle upload arenas"
+        );
     }
 }
 
@@ -658,27 +677,22 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
-/// staging arena buffer can be coalesced into the previous entry `(prev_arena,
-/// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
+/// staging arena buffer can be coalesced into `prev` without any gap.
 #[inline]
-fn can_coalesce_span(
-    prev_arena: Option<usize>,
-    prev_offset: u64,
-    prev_at: u64,
-    prev_len: u64,
-    prev_pieces: u32,
+fn can_coalesce_span<B>(
+    prev: &Queued<B>,
     arena: Option<usize>,
     offset: u64,
     at: u64,
     len: u64,
 ) -> Option<u64> {
     if arena.is_some()
-        && prev_arena == arena
-        && prev_offset.checked_add(prev_len) == Some(offset)
-        && prev_at.checked_add(prev_len) == Some(at)
-        && prev_pieces < u32::MAX
+        && prev.arena == arena
+        && prev.offset.checked_add(prev.len) == Some(offset)
+        && prev.at.checked_add(prev.len) == Some(at)
+        && prev.pieces < u32::MAX
     {
-        prev_len.checked_add(len)
+        prev.len.checked_add(len)
     } else {
         None
     }
@@ -688,18 +702,31 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(
+        &mut self,
+        buffer: ID3D12Resource,
+        offset: u64,
+        arena: Option<usize>,
+        at: u64,
+        len: u64,
+    ) {
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
-            && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            && let Some(merged_len) = can_coalesce_span(prev, arena, offset, at, len)
         {
             prev.len = merged_len;
             prev.pieces += 1;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued {
+            buffer,
+            offset,
+            arena,
+            at,
+            len,
+            pieces: 1,
+        });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -710,22 +737,34 @@ impl Feed {
     /// losing any progress if upload staging needs a new arena.
     fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
         loop {
-            while self.flushing.idx < self.flushing.runs.len() {
-                let (at, off, len) = self.flushing.runs[self.flushing.idx];
-                let Piece { buffer, offset, data, arena } = self.staging.cut_from(len as u64, made)?;
-                // SAFETY: `data` is mapped upload memory of `len` bytes;
-                // `off..off + len` lies in `self.flushing.bytes`.
-                unsafe { std::ptr::copy_nonoverlapping(self.flushing.bytes.as_ptr().add(off), data, len) };
-                self.push_queued(buffer, offset, arena, at, len as u64);
-                self.flushing.idx += 1;
-            }
-            if !self.flushing.runs.is_empty() {
+            if !self.flushing.is_empty() {
+                // flatten_pending packs the disjoint destinations back-to-back
+                // in cached RAM. One cut and one sequential WC write for the
+                // batch, with no alignment gaps between CopyBufferRegion sources.
+                let bytes = &self.flushing.bytes;
+                debug_assert!(bytes.len() <= PENDING_MAX_BYTES);
+                let Piece {
+                    buffer,
+                    offset,
+                    data,
+                    arena,
+                } = self.staging.cut_from(bytes.len() as u64, made)?;
+                // SAFETY: the cut covers the entire batch and is disjoint from it.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                store_fence();
+                let last = self.flushing.runs.len() - 1;
+                for i in 0..last {
+                    let (at, off, len) = self.flushing.runs[i];
+                    self.staging.shared(arena);
+                    self.push_queued(buffer.clone(), offset + off as u64, arena, at, len as u64);
+                }
+                let (at, off, len) = self.flushing.runs[last];
+                self.push_queued(buffer, offset + off as u64, arena, at, len as u64);
                 self.flushing.clear();
             }
             if self.pending.is_empty() {
                 return Ok(());
             }
-            self.flushing.idx = 0;
             flatten_pending(
                 &mut self.pending.spans,
                 &self.pending.bytes,
@@ -743,7 +782,13 @@ impl Feed {
     /// not used stays there for the caller to drop with the lock let go.
     /// `Err`: the range needs upload memory not yet made, and nothing was
     /// taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+    ) -> Result<(), Want> {
         let len_usize = to - from;
         let at = (from - start) as u64;
         let defer_large = DEFERRED.with(|d| d.borrow().is_some());
@@ -753,7 +798,8 @@ impl Feed {
             self.pending.can_fit(len_usize)
         };
         if buffer_small {
-            let was_empty = self.queued.is_empty() && self.flushing.is_empty() && self.pending.is_empty();
+            let was_empty =
+                self.queued.is_empty() && self.flushing.is_empty() && self.pending.is_empty();
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 let beside = &mut model[from - start..to - start];
@@ -784,7 +830,12 @@ impl Feed {
         {
             self.flush_pending(made)?;
         }
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece {
+            buffer,
+            offset,
+            data,
+            arena,
+        } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -794,6 +845,7 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `len_usize` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, len_usize) };
+            store_fence();
             self.push_queued(buffer, offset, arena, at, len);
             return Ok(());
         }
@@ -806,6 +858,7 @@ impl Feed {
         });
         if !deferred {
             take(from, data, len_usize);
+            store_fence();
         }
         self.push_queued(buffer, offset, arena, at, len);
         Ok(())
@@ -816,7 +869,9 @@ impl Feed {
 /// up (said once).
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
+    SAID.call_once(|| {
+        tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)")
+    });
 }
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
@@ -870,7 +925,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap {
+            start,
+            end,
+            shadow: shadow.clone(),
+        });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -938,7 +997,11 @@ struct OutsidePieces {
 impl OutsidePieces {
     #[inline]
     fn new() -> Self {
-        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+        Self {
+            inline: [(0, 0); OUTSIDE_INLINE],
+            inline_len: 0,
+            spilled: Vec::new(),
+        }
     }
 
     #[inline]
@@ -953,7 +1016,9 @@ impl OutsidePieces {
 
     #[cfg(any(feature = "diagnostics", test))]
     fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
-        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.spilled.iter())
     }
 }
 
@@ -1046,7 +1111,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, stop) = (
+        RANGE[0].load(Ordering::Acquire) as usize,
+        RANGE[1].load(Ordering::Acquire) as usize,
+    );
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
@@ -1101,7 +1169,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                         count(2 * event as usize + 1, (b - a) as u64);
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        if let Feed {
+                            follow,
+                            model: Some(model),
+                            ..
+                        } = &mut *feed
+                        {
                             follow.stated(a, b, event, model, start);
                         }
                     }
@@ -1121,7 +1194,9 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
-        let deferred = DEFERRED.with(|d| d.borrow_mut().take()).filter(|list| !list.is_empty());
+        let deferred = DEFERRED
+            .with(|d| d.borrow_mut().take())
+            .filter(|list| !list.is_empty());
         if deferred.is_some() {
             TAKING.fetch_add(1, Ordering::AcqRel);
         }
@@ -1131,6 +1206,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             for (src, dst, copy_len) in list {
                 take(src, dst as *mut u8, copy_len);
             }
+            store_fence();
             TAKING.fetch_sub(1, Ordering::AcqRel);
         }
         // Made for a range that came out otherwise: dropped unlocked.
@@ -1154,7 +1230,10 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, end) = (
+        RANGE[0].load(Ordering::Acquire) as usize,
+        RANGE[1].load(Ordering::Acquire) as usize,
+    );
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -1173,7 +1252,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()).clone_from(&joined);
+    CARDS_OWN
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone_from(&joined);
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     feed().cards_own = joined;
 }
@@ -1198,8 +1280,12 @@ pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
 
 /// [`touches_cards_own`] against the joined, sorted ranges `own`.
 fn touches_ranges(at: u64, len: u64, own: &[(usize, usize)]) -> bool {
-    let Some(to) = at.checked_add(len) else { return true };
-    let (Ok(from), Ok(to)) = (usize::try_from(at), usize::try_from(to)) else { return true };
+    let Some(to) = at.checked_add(len) else {
+        return true;
+    };
+    let (Ok(from), Ok(to)) = (usize::try_from(at), usize::try_from(to)) else {
+        return true;
+    };
     let i = own.partition_point(|&(_, b)| b <= from);
     own.get(i).is_some_and(|&(a, _)| a < to)
 }
@@ -1211,7 +1297,13 @@ pub fn regions(named: &[Region]) {
     #[cfg(feature = "diagnostics")]
     if check_on() {
         let mut feed = feed();
-        if feed.regions.len() != named.len() || feed.regions.iter().zip(named).any(|(a, b)| (a.from, a.to) != (b.from, b.to)) {
+        if feed.regions.len() != named.len()
+            || feed
+                .regions
+                .iter()
+                .zip(named)
+                .any(|(a, b)| (a.from, a.to) != (b.from, b.to))
+        {
             feed.regions = named.to_vec();
         }
     }
@@ -1252,8 +1344,13 @@ static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn check() {
     const CHUNK: usize = 1 << 20;
     let feed = feed();
-    let (Some(heap), Some(model)) = (&feed.heap, &feed.model) else { return };
-    let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
+    let (Some(heap), Some(model)) = (&feed.heap, &feed.model) else {
+        return;
+    };
+    let transient = (
+        TRANSIENT[0].load(Ordering::Relaxed) as usize,
+        TRANSIENT[1].load(Ordering::Relaxed) as usize,
+    );
     // Not before the transient pool is known: its pages would be compared.
     if transient.0 >= transient.1 {
         return;
@@ -1277,14 +1374,18 @@ fn check() {
         while at < b {
             let n = (b - at).min(CHUNK);
             let now = &mut now[..n];
-            if !crate::safecopy::copy_known(at as *const u8, now.as_mut_ptr(), n) && !crate::host::read_title(at as *const u8, now) {
+            if !crate::safecopy::copy_known(at as *const u8, now.as_mut_ptr(), n)
+                && !crate::host::read_title(at as *const u8, now)
+            {
                 unread += n as u64;
                 at += n;
                 continue;
             }
             let was = &model[at - heap.start..at - heap.start + n];
             if now != was {
-                for (i, (&is, &went)) in now.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y) {
+                for (i, (&is, &went)) in
+                    now.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y)
+                {
                     let address = at + i;
                     bytes += 1;
                     if address >> 12 != last_page {
@@ -1292,7 +1393,10 @@ fn check() {
                         pages += 1;
                     }
                     in_own += u64::from(own(address));
-                    let part = feed.regions.iter().position(|r| (r.from..r.to).contains(&address));
+                    let part = feed
+                        .regions
+                        .iter()
+                        .position(|r| (r.from..r.to).contains(&address));
                     by_part[part.unwrap_or(feed.regions.len())] += 1;
                     if first.len() < 16 {
                         first.push((address, went, is));
@@ -1306,14 +1410,24 @@ fn check() {
         .iter()
         .enumerate()
         .filter(|(_, n)| **n > 0)
-        .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
+        .map(|(i, n)| {
+            format!(
+                "{} {n}",
+                feed.regions
+                    .get(i)
+                    .map_or("elsewhere in the heap", |r| r.name)
+            )
+        })
         .collect();
     drop(feed);
     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
         c.fetch_add(v, Ordering::Relaxed);
     }
     if bytes > 0 || unread > 0 {
-        let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
+        let first: Vec<String> = first
+            .iter()
+            .map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}"))
+            .collect();
         tracing::debug!(
             "the fed graphics heap at the flip: {bytes} bytes of title memory differ from what went up, in {pages} pages \
              of 4 KiB, {in_own} of them in the card's own ranges; by part: {}; the first (address, the byte that went \
@@ -1374,7 +1488,10 @@ impl Binding {
         if !check_on() {
             return Binding(None);
         }
-        let hash = hash.get(..16).and_then(|h| u64::from_str_radix(h, 16).ok()).unwrap_or(0);
+        let hash = hash
+            .get(..16)
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .unwrap_or(0);
         Binding(Some(PROGRAM.replace(Some(Program { stage, hash }))))
     }
 }
@@ -1562,7 +1679,10 @@ impl Reads {
     /// binds ([`Binding`]).
     pub(crate) fn note(&mut self, address: u64, len: u64, ask: crate::askwhy::Ask) {
         use crate::askwhy::Who;
-        if matches!(ask.who(), Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole) {
+        if matches!(
+            ask.who(),
+            Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole
+        ) {
             READS[reads::KIND].fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1579,7 +1699,8 @@ impl Reads {
             if self.ranges.is_empty() {
                 self.recorded = FLIPS.load(Ordering::Relaxed);
             }
-            self.ranges.push((address, len, (ask.who_words(), PROGRAM.get())));
+            self.ranges
+                .push((address, len, (ask.who_words(), PROGRAM.get())));
         }
     }
 
@@ -1589,7 +1710,15 @@ impl Reads {
     pub(crate) fn check(&mut self) {
         if !self.ranges.is_empty() {
             let (queue, held) = SUBMITTING.get();
-            compare(&self.ranges, Sent { queue, held, number: crate::host::started(), recorded: self.recorded });
+            compare(
+                &self.ranges,
+                Sent {
+                    queue,
+                    held,
+                    number: crate::host::started(),
+                    recorded: self.recorded,
+                },
+            );
         }
         self.ranges.clear();
         self.seen.clear();
@@ -1687,7 +1816,11 @@ impl Followed {
                     Some(s) => format!(
                         "{place}: {} {} {} flips after the submission, {} bytes",
                         s.event.words(),
-                        if s.landed { "after its flight landed," } else { "before its flight landed," },
+                        if s.landed {
+                            "after its flight landed,"
+                        } else {
+                            "before its flight landed,"
+                        },
                         s.flips,
                         if s.same { "the same" } else { "other" },
                     ),
@@ -1759,7 +1892,12 @@ struct Follow {
 #[cfg(feature = "diagnostics")]
 impl Follow {
     const fn new() -> Follow {
-        Follow { ranges: Vec::new(), index: Vec::new(), sorted: true, next: 0 }
+        Follow {
+            ranges: Vec::new(),
+            index: Vec::new(),
+            sorted: true,
+            next: 0,
+        }
     }
 
     /// A differing range `[at, at + now.len())` of a list's reads at its
@@ -1794,7 +1932,13 @@ impl Follow {
                 let mut sample = [0; SAMPLE];
                 sample[..n].copy_from_slice(&now[from..from + n]);
                 index.push((at + from, place, k as u8));
-                Run { from: at + from, to: at + to, now: sample, n: n as u8, stated: None }
+                Run {
+                    from: at + from,
+                    to: at + to,
+                    now: sample,
+                    n: n as u8,
+                    stated: None,
+                }
             })
             .collect();
         self.sorted = false;
@@ -1896,13 +2040,28 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
     let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
-    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
-    let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
+    let Feed {
+        heap,
+        model,
+        follow,
+        cards_own,
+        regions,
+        ..
+    } = &mut *feed;
+    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else {
+        return;
+    };
+    let transient = (
+        TRANSIENT[0].load(Ordering::Relaxed) as usize,
+        TRANSIENT[1].load(Ordering::Relaxed) as usize,
+    );
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
     for &(address, len, asker) in ranges {
-        let (from, to) = ((address as usize).max(heap.start), (address.saturating_add(len) as usize).min(heap.end));
+        let (from, to) = (
+            (address as usize).max(heap.start),
+            (address.saturating_add(len) as usize).min(heap.end),
+        );
         if from >= to {
             continue;
         }
@@ -1912,7 +2071,9 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         }
         for (a, b) in pieces {
             now.resize(b - a, 0);
-            if !crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a) && !crate::host::read_title(a as *const u8, &mut now) {
+            if !crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a)
+                && !crate::host::read_title(a as *const u8, &mut now)
+            {
                 add(reads::UNREAD, 1);
                 continue;
             }
@@ -1926,7 +2087,12 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             // first [`RUNS`] kept, the others counted.
             let mut runs: Vec<(usize, usize)> = Vec::new();
             let (mut differing, mut more, mut end, mut kept) = (0u64, 0u32, None::<usize>, false);
-            for (i, _) in now.iter().zip(went).enumerate().filter(|(_, (x, y))| x != y) {
+            for (i, _) in now
+                .iter()
+                .zip(went)
+                .enumerate()
+                .filter(|(_, (x, y))| x != y)
+            {
                 differing += 1;
                 if end.is_some_and(|e| i < e + RUN_GAP) {
                     if kept && let Some(run) = runs.last_mut() {
@@ -1947,7 +2113,10 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             let part = if in_transient {
                 "the transient pool"
             } else {
-                regions.iter().find(|r| (r.from..r.to).contains(&a)).map_or("elsewhere in the heap", |r| r.name)
+                regions
+                    .iter()
+                    .find(|r| (r.from..r.to).contains(&a))
+                    .map_or("elsewhere in the heap", |r| r.name)
             };
             add(reads::DIFFER, 1);
             add(reads::DIFFER_BYTES, differing);
@@ -1966,8 +2135,16 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             let said = say(a, b, part);
             let id = follow.add(a, &now, part, asker, sent, &runs, more, said);
             if said {
-                let hex = |bytes: &[u8]| bytes[first..bytes.len().min(first + 16)].iter().map(|b| format!("{b:02x}")).collect::<String>();
-                let places: Vec<String> = runs.iter().map(|&(x, y)| format!("+{x:#x} ({} bytes)", y - x)).collect();
+                let hex = |bytes: &[u8]| {
+                    bytes[first..bytes.len().min(first + 16)]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                };
+                let places: Vec<String> = runs
+                    .iter()
+                    .map(|&(x, y)| format!("+{x:#x} ({} bytes)", y - x))
+                    .collect();
                 tracing::warn!(
                     "the fed graphics heap at a list's submission (frame {}, submission {} to the {} queue{}, {late} flips after \
                      its binds were recorded): the {:#x} bytes at {a:#x} in {part} that a {} of {} reads differ from what \
@@ -1976,7 +2153,11 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
                     crate::frame::current(),
                     sent.number,
                     queue_words(sent.queue),
-                    if sent.held { ", a part held behind a wait and released" } else { "" },
+                    if sent.held {
+                        ", a part held behind a wait and released"
+                    } else {
+                        ""
+                    },
                     b - a,
                     asker.0,
                     program_words(asker.1),
@@ -1997,7 +2178,11 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
 /// A host queue's name for the check's lines.
 #[cfg(feature = "diagnostics")]
 fn queue_words(queue: usize) -> &'static str {
-    if queue == usize::MAX { "unknown" } else { crate::queues::name(queue) }
+    if queue == usize::MAX {
+        "unknown"
+    } else {
+        crate::queues::name(queue)
+    }
 }
 
 /// The diagnostics report's lines of the check ([`CHECKED`], [`READS`],
@@ -2007,26 +2192,36 @@ pub(crate) fn report(frames: f64) {
     if !check_on() {
         return;
     }
-    let [flips, bytes, pages, own] = CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let [flips, bytes, pages, own] = CHECKED
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::debug!(
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
     );
-    let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let r = READS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
     let (named, rest) = by.split_at(by.len().min(reads::READERS_SAID));
     let mut readers: Vec<String> = named
         .iter()
-        .map(|&(((who, program), part, queue, held, late), (ranges, bytes))| {
-            format!(
-                "a {who} of {} in {part}, {} queue{}{}: {ranges} ({bytes} bytes)",
-                program_words(program),
-                queue_words(queue),
-                if held { ", released parts" } else { "" },
-                if late { ", submitted after a flip since their recording" } else { "" },
-            )
-        })
+        .map(
+            |&(((who, program), part, queue, held, late), (ranges, bytes))| {
+                format!(
+                    "a {who} of {} in {part}, {} queue{}{}: {ranges} ({bytes} bytes)",
+                    program_words(program),
+                    queue_words(queue),
+                    if held { ", released parts" } else { "" },
+                    if late {
+                        ", submitted after a flip since their recording"
+                    } else {
+                        ""
+                    },
+                )
+            },
+        )
         .collect();
     if !rest.is_empty() {
         readers.push(format!(
@@ -2057,7 +2252,11 @@ pub(crate) fn report(frames: f64) {
         READS_SAID.lock().unwrap_or_else(|e| e.into_inner()).0.len(),
         reads::SAID_MOST,
     );
-    READS_SAID.lock().unwrap_or_else(|e| e.into_inner()).1.clear();
+    READS_SAID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .1
+        .clear();
     let settled = std::mem::take(&mut *SETTLED.lock().unwrap_or_else(|e| e.into_inner()));
     let settled: Vec<String> = settled
         .iter()
@@ -2198,8 +2397,12 @@ fn lie(queued: &[Queued]) {
                     counts[3] += 1;
                     counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
                 }
-                Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
-                Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
+                Some(gap) if gap <= LIE_NEAR => {
+                    (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap)
+                }
+                Some(gap) if gap <= LIE_CLOSE => {
+                    (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap)
+                }
                 Some(_) => counts[9] += 1,
             }
             if q.at + q.len <= end {
@@ -2215,7 +2418,9 @@ fn lie(queued: &[Queued]) {
 
 /// Behind [`line`], where sends were counted ([`lie`]).
 fn lie_line(frames: f64) {
-    let c = LIE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let c = LIE
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if c[0] == 0.0 {
         return;
     }
@@ -2240,19 +2445,42 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
-fn take_queued_pieces<T>(
-    queued: &[T],
-    mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
-) {
+/// Finish accounting *before* pruning. Deferred writes are done and every
+/// arena cut, including obsolete ones, stays protected by this submission.
+/// A superseded standalone source can now be dropped outside FEED.
+fn finish_queue(
+    mut feed: std::sync::MutexGuard<'_, Feed>,
+    number: u64,
+) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut queued = std::mem::take(&mut feed.queued);
+    take_queued_pieces(&queued, |arena, cuts| {
+        feed.staging.taken_many(arena, number, cuts)
+    });
+    let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+    drop(feed);
+    prune_overwritten(&mut queued);
+    Some((queued, buffer))
+}
+
+fn take_queued_pieces<B>(queued: &[Queued<B>], mut taken: impl FnMut(Option<usize>, u32)) {
     for q in queued {
-        let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
-        }
+        taken(q.arena, q.pieces);
     }
+}
+
+/// Consecutive large announcements (including prefixes of the same
+/// transient page) can bypass the CPU batch. No GPU work observes the
+/// earlier copy in this drain if the next one covers its entire range.
+/// Keep partial overlaps in their original order.
+fn prune_overwritten<B>(queued: &mut Vec<Queued<B>>) {
+    queued.dedup_by(|later, earlier| {
+        if later.at <= earlier.at && later.at + later.len >= earlier.at + earlier.len {
+            std::mem::swap(earlier, later);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Flushes any CPU-buffered small announcements into staging (allocating upload
@@ -2287,10 +2515,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     if guard.queued.is_empty() {
                         return None;
                     }
-                    let queued = std::mem::take(&mut guard.queued);
-                    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-                    let heap = guard.heap.as_ref()?;
-                    return Some((queued, heap.shadow.buffer.clone()));
+                    return finish_queue(guard, number);
                 }
             }
         }
@@ -2301,12 +2526,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             drop(made);
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let buffer = feed.heap.as_ref().map(|h| h.shadow.buffer.clone());
-        drop(feed);
-        drop(made);
-        return buffer.map(|b| (queued, b));
+        return finish_queue(feed, number);
     }
 }
 
@@ -2355,6 +2575,10 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::items_after_test_module,
+    reason = "direct feed implementation follows its tests"
+)]
 mod tests {
     use super::*;
 
@@ -2403,11 +2627,24 @@ mod tests {
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
         let pieces = outside(0x2000, 0x5000, &skip);
         assert_eq!(pieces.spilled.capacity(), 0);
-        assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
+        assert_eq!(
+            pieces.into_iter().collect::<Vec<_>>(),
+            vec![(0x2000, 0x5000)]
+        );
 
         // Empty range or fully skipped range.
-        assert!(outside(0x1200, 0x1800, &skip).into_iter().collect::<Vec<_>>().is_empty());
-        assert!(outside(0x3000, 0x3000, &skip).into_iter().collect::<Vec<_>>().is_empty());
+        assert!(
+            outside(0x1200, 0x1800, &skip)
+                .into_iter()
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
+        assert!(
+            outside(0x3000, 0x3000, &skip)
+                .into_iter()
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
 
         // Spill past OUTSIDE_INLINE (7 disjoint pieces).
         let many_skip: Vec<(usize, usize)> = (0..6).map(|i| (100 + i * 20, 110 + i * 20)).collect();
@@ -2446,70 +2683,87 @@ mod tests {
 
     #[test]
     fn coalesce_span_merges_only_contiguous_arena_copies_and_tracks_pieces() {
+        let prev = |arena, len, pieces| Queued {
+            buffer: (),
+            arena,
+            offset: 0,
+            at: 1024,
+            len,
+            pieces,
+        };
+        let full = prev(Some(0), 256, 1);
         // Touching arena cuts merge cleanly.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280, 512), Some(768));
+        assert_eq!(can_coalesce_span(&full, Some(0), 256, 1280, 512), Some(768));
         // Non-16-aligned previous length -> next staging cut padded, offset does not touch -> no merge.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 20, 1, Some(0), 32, 1044, 16), None);
+        assert_eq!(
+            can_coalesce_span(&prev(Some(0), 20, 1), Some(0), 32, 1044, 16),
+            None
+        );
         // Destination gap -> no merge (never overwrites gap bytes).
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280 + 64, 256), None);
+        assert_eq!(can_coalesce_span(&full, Some(0), 256, 1280 + 64, 256), None);
         // Overlapping / out-of-order destination -> no merge.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1024, 256), None);
+        assert_eq!(can_coalesce_span(&full, Some(0), 256, 1024, 256), None);
         // Different staging arena -> no merge.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(1), 256, 1280, 256), None);
+        assert_eq!(can_coalesce_span(&full, Some(1), 256, 1280, 256), None);
         // Standalone upload buffer (`arena: None`) -> never merged (each must retire separately).
-        assert_eq!(can_coalesce_span(None, 0, 1024, 256, 1, None, 256, 1280, 256), None);
+        assert_eq!(
+            can_coalesce_span(&prev(None, 256, 1), None, 256, 1280, 256),
+            None
+        );
         // Piece count saturation guard.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, u32::MAX, Some(0), 256, 1280, 256), None);
+        assert_eq!(
+            can_coalesce_span(&prev(Some(0), 256, u32::MAX), Some(0), 256, 1280, 256),
+            None
+        );
 
         // Simulate a stream of cuts and verify total `pieces` equals total cuts (preserving Staging::waiting).
-        struct FakeQueued {
-            arena: Option<usize>,
-            offset: u64,
-            at: u64,
-            len: u64,
-            pieces: u32,
-        }
-        let mut q: Vec<FakeQueued> = Vec::new();
+        let mut q: Vec<Queued<()>> = Vec::new();
         let mut staging_offset = 0u64;
         let mut total_cuts = 0u32;
         for i in 0..200u64 {
             let len: u64 = if i % 11 == 0 { 20 } else { 256 };
-            let at = if i % 25 == 0 { i * 1024 } else { q.last().map_or(0, |p| p.at + p.len) };
+            let at = if i % 25 == 0 {
+                i * 1024
+            } else {
+                q.last().map_or(0, |p| p.at + p.len)
+            };
             let offset = staging_offset;
             staging_offset += len.next_multiple_of(16);
             total_cuts += 1;
             if let Some(prev) = q.last_mut()
-                && let Some(merged_len) =
-                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, Some(0), offset, at, len)
+                && let Some(merged_len) = can_coalesce_span(prev, Some(0), offset, at, len)
             {
                 prev.len = merged_len;
                 prev.pieces += 1;
             } else {
-                q.push(FakeQueued { arena: Some(0), offset, at, len, pieces: 1 });
+                q.push(Queued {
+                    buffer: (),
+                    arena: Some(0),
+                    offset,
+                    at,
+                    len,
+                    pieces: 1,
+                });
             }
         }
-        assert!(q.len() < 40, "expected substantial coalescing, got {} entries from 200 cuts", q.len());
+        assert!(
+            q.len() < 40,
+            "expected substantial coalescing, got {} entries from 200 cuts",
+            q.len()
+        );
         assert_eq!(q.iter().map(|e| e.pieces).sum::<u32>(), total_cuts);
     }
 
     #[test]
     fn staging_taken_decremented_once_per_coalesced_cut() {
         // Mirrors `Staging::cut_current` (+1 waiting per cut) and `Staging::taken`
-        // (-1 waiting per call) across 2 arenas plus standalone (`arena: None`) cuts,
+        // (one batched decrement per copy) across 2 arenas plus standalone cuts,
         // exercising the exact `take_queued_pieces` drain helper used by `take_for_send` and `send`.
-        struct Entry {
-            arena: Option<usize>,
-            offset: u64,
-            at: u64,
-            len: u64,
-            pieces: u32,
-        }
-
         let mut waiting = [0u32; 2];
         let mut cuts_per_arena = [0u32; 2];
         let mut standalone_cuts = 0u32;
         let mut arena_off = [0u64; 2];
-        let mut queued: Vec<Entry> = Vec::new();
+        let mut queued: Vec<Queued<()>> = Vec::new();
 
         let mut push_cut = |arena: Option<usize>, at: u64, len: u64| {
             let offset = match arena {
@@ -2526,13 +2780,19 @@ mod tests {
                 }
             };
             if let Some(prev) = queued.last_mut()
-                && let Some(merged_len) =
-                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+                && let Some(merged_len) = can_coalesce_span(prev, arena, offset, at, len)
             {
                 prev.len = merged_len;
                 prev.pieces += 1;
             } else {
-                queued.push(Entry { arena, offset, at, len, pieces: 1 });
+                queued.push(Queued {
+                    buffer: (),
+                    arena,
+                    offset,
+                    at,
+                    len,
+                    pieces: 1,
+                });
             }
         };
 
@@ -2560,21 +2820,42 @@ mod tests {
 
         let mut taken_per_arena = [0u32; 2];
         let mut taken_none = 0u32;
-        take_queued_pieces(
-            &queued,
-            |e| (e.arena, e.pieces),
-            |arena| match arena {
-                Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
-                }
-                None => taken_none += 1,
-            },
-        );
+        take_queued_pieces(&queued, |arena, cuts| match arena {
+            Some(i) => {
+                assert!(waiting[i] >= cuts, "Staging::taken underflow on arena {i}");
+                waiting[i] -= cuts;
+                taken_per_arena[i] += cuts;
+            }
+            None => taken_none += cuts,
+        });
         assert_eq!(waiting, [0, 0]);
         assert_eq!(taken_per_arena, cuts_per_arena);
         assert_eq!(taken_none, standalone_cuts);
+    }
+
+    #[test]
+    fn overwritten_copies_keep_latest_source_and_partial_overlaps() {
+        let entry = |id, at, len| Queued {
+            buffer: id,
+            arena: Some(id),
+            pieces: 2,
+            offset: 16,
+            at,
+            len,
+        };
+        let mut q = vec![
+            entry(1, 120, 10),
+            entry(2, 120, 25),
+            entry(3, 100, 50),
+            entry(4, 140, 50),
+            entry(5, 140, 50),
+            entry(6, 190, 10),
+        ];
+        let mut cuts = 0;
+        take_queued_pieces(&q, |_, n| cuts += n);
+        prune_overwritten(&mut q);
+        assert_eq!(cuts, 12);
+        assert_eq!(q.iter().map(|q| q.buffer).collect::<Vec<_>>(), [3, 5, 6]);
     }
 
     #[test]
@@ -2591,7 +2872,10 @@ mod tests {
             queue: Mutex<Vec<(u64, u64, u32)>>, // (at, len, pieces)
         }
 
-        let feed = Arc::new(MockFeed { flag: AtomicBool::new(false), queue: Mutex::new(Vec::new()) });
+        let feed = Arc::new(MockFeed {
+            flag: AtomicBool::new(false),
+            queue: Mutex::new(Vec::new()),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let drained_pieces = Arc::new(AtomicUsize::new(0));
 
@@ -2672,7 +2956,10 @@ mod tests {
             "non-empty queue was hidden behind QUEUED == false"
         );
         assert!(!feed.flag.load(Ordering::Acquire));
-        assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+        assert_eq!(
+            drained_pieces.load(Ordering::Relaxed),
+            PRODUCERS * ITEMS_PER_PRODUCER
+        );
     }
 
     #[test]
@@ -2722,7 +3009,12 @@ mod tests {
 
         let mut out_bytes = Vec::new();
         let mut out_runs = Vec::new();
-        flatten_pending(&mut batch.spans, &batch.bytes, &mut out_bytes, &mut out_runs);
+        flatten_pending(
+            &mut batch.spans,
+            &batch.bytes,
+            &mut out_bytes,
+            &mut out_runs,
+        );
 
         assert_eq!(out_runs.len(), 2);
         assert_eq!(out_runs[0].0, 100);
@@ -2769,7 +3061,12 @@ mod tests {
 
         let mut out_bytes = Vec::new();
         let mut out_runs = Vec::new();
-        flatten_pending(&mut batch.spans, &batch.bytes, &mut out_bytes, &mut out_runs);
+        flatten_pending(
+            &mut batch.spans,
+            &batch.bytes,
+            &mut out_bytes,
+            &mut out_runs,
+        );
 
         // Verify strictly sorted, strictly non-touching runs.
         for pair in out_runs.windows(2) {
@@ -2846,7 +3143,12 @@ mod tests {
                 unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
             }
             total_in += batch.spans.len();
-            flatten_pending(&mut batch.spans, &batch.bytes, &mut out_bytes, &mut out_runs);
+            flatten_pending(
+                &mut batch.spans,
+                &batch.bytes,
+                &mut out_bytes,
+                &mut out_runs,
+            );
             total_out += out_runs.len();
             black_box((out_runs.len(), out_bytes.len()));
         }
@@ -2872,8 +3174,18 @@ mod tests {
 
         // 1. outside() on 4 cards_own ranges x 2,000,000 announcements.
         const ANNOUNCE: usize = 2_000_000;
-        let skip = [(0x10_0000, 0x20_0000), (0x40_0000, 0x50_0000), (0x80_0000, 0x90_0000), (0xC0_0000, 0xD0_0000)];
-        let ranges = [(0x25_0000, 0x25_1000), (0x35_0000, 0x45_0000), (0x01_0000, 0x02_0000), (0xE0_0000, 0xE1_0000)];
+        let skip = [
+            (0x10_0000, 0x20_0000),
+            (0x40_0000, 0x50_0000),
+            (0x80_0000, 0x90_0000),
+            (0xC0_0000, 0xD0_0000),
+        ];
+        let ranges = [
+            (0x25_0000, 0x25_1000),
+            (0x35_0000, 0x45_0000),
+            (0x01_0000, 0x02_0000),
+            (0xE0_0000, 0xE1_0000),
+        ];
 
         let t0 = Instant::now();
         let mut old_bytes = 0usize;
@@ -2922,21 +3234,43 @@ mod tests {
     #[test]
     fn direct_stripes_cover_range_in_ascending_order_without_duplicates() {
         let s = stripes(0, 1);
-        let order: Vec<usize> = stripe_order(s).collect();
+        let order: Vec<usize> = s.collect();
         assert_eq!(order, vec![0]);
 
         let s = stripes(0x0001_FFF0, 0x0003_0010);
-        let order: Vec<usize> = stripe_order(s).collect();
+        let order: Vec<usize> = s.collect();
         assert_eq!(order, vec![1, 2, 3]);
 
-        // Wrapping across the 256-stripe boundary stays strictly ascending.
-        let s = stripes(255 << STRIPE_SHIFT, 258 << STRIPE_SHIFT);
-        let order: Vec<usize> = stripe_order(s).collect();
-        assert_eq!(order, vec![0, 1, 255]);
+        // The old 16 MiB period no longer serializes disjoint pages.
+        assert_eq!(stripes(16 << 20, (16 << 20) + 1).next(), Some(256));
+        let n = STRIPE_COUNT;
+        let s = stripes((n - 1) << STRIPE_SHIFT, (n + 2) << STRIPE_SHIFT);
+        assert_eq!(s.collect::<Vec<_>>(), [0, 1, n - 1]);
 
-        // Full-heap write saturates to all 256 stripes.
-        let s = stripes(0, STRIPE_COUNT << STRIPE_SHIFT);
-        assert_eq!(stripe_order(s).count(), STRIPE_COUNT);
+        // A span longer than the period takes every lock exactly once.
+        assert!(stripes(123456, (n * 2) << STRIPE_SHIFT).eq(0..n));
+    }
+
+    #[test]
+    fn direct_write_holds_every_intersecting_lock_through_the_callback() {
+        for (a, b) in [
+            (7, 8),
+            (65535, 65537),
+            (1, 12 << STRIPE_SHIFT),
+            (
+                (STRIPE_COUNT << STRIPE_SHIFT) - 1,
+                (STRIPE_COUNT << STRIPE_SHIFT) + 1,
+            ),
+        ] {
+            direct_write(0, a, b, |_| {
+                for i in stripes(a, b) {
+                    assert!(matches!(
+                        STRIPES[i].try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                }
+            });
+        }
     }
 
     #[test]
@@ -2946,20 +3280,89 @@ mod tests {
         let mut buf = [0u8; 64];
 
         let u1 = unmapped.clone();
-        let m = Mapped::new(buf.as_mut_ptr(), buf.len(), Box::new(move || {
-            u1.fetch_add(1, Ordering::SeqCst);
-        }))
+        let m = Mapped::new(
+            buf.as_mut_ptr(),
+            buf.len(),
+            Box::new(move || {
+                u1.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
         .expect("non-null");
         drop(m);
         assert_eq!(unmapped.load(Ordering::SeqCst), 1);
 
         let u2 = unmapped.clone();
-        let m = Mapped::new(buf.as_mut_ptr(), buf.len(), Box::new(move || {
-            u2.fetch_add(1, Ordering::SeqCst);
-        }))
+        let m = Mapped::new(
+            buf.as_mut_ptr(),
+            buf.len(),
+            Box::new(move || {
+                u2.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
         .expect("non-null");
         assert_eq!(m.keep(), buf.as_mut_ptr() as usize);
         assert_eq!(unmapped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and an unused feed"]
+    fn hardware_packed_staging_preserves_odd_offsets_across_retry() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("host device");
+        let back = host
+            .read_back_buffer(crate::hostmem::Pool::ReadBack, 64)
+            .unwrap();
+        let mut f = feed();
+        assert!(f.heap.is_none() && !queued());
+        for (at, data) in [(32, &[9u8, 8, 7, 6, 5][..]), (4, &[1, 2, 3]), (33, &[4])] {
+            let dst = f.pending.alloc(at, data.len());
+            // SAFETY: alloc returned this many bytes in cached memory.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        }
+        let mut made = None;
+        if let Err(want) = f.flush_pending(&mut made) {
+            drop(f);
+            made = Some(want.make().expect("upload arena"));
+            f = feed();
+            assert!(f.flush_pending(&mut made).is_ok());
+        }
+        let uploads = std::mem::take(&mut f.queued);
+        QUEUED.store(false, Ordering::Release);
+        drop(f);
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].buffer, uploads[1].buffer);
+        assert_eq!(uploads[1].offset, uploads[0].offset + 3);
+        // SAFETY: keep all resources alive through completion. Read only
+        // the GPU's READBACK result, never the mapped upload source.
+        unsafe {
+            let alloc: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap();
+            for q in &uploads {
+                list.CopyBufferRegion(&back, q.at, &q.buffer, q.offset, q.len);
+            }
+            list.Close().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.run_own(&list, &fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            let bytes = ptr.cast::<u8>();
+            assert_eq!(std::slice::from_raw_parts(bytes.add(4), 3), &[1, 2, 3]);
+            assert_eq!(
+                std::slice::from_raw_parts(bytes.add(32), 5),
+                &[9, 4, 7, 6, 5]
+            );
+            back.Unmap(0, None);
+        }
+        let mut f = feed();
+        take_queued_pieces(&uploads, |arena, cuts| f.staging.taken_many(arena, 0, cuts));
     }
 
     #[test]
@@ -2974,7 +3377,12 @@ mod tests {
         const LEAD: u64 = 3 * (64 << 10);
         const SIZE: u64 = 4 * (64 << 10);
         let (buffer, heap) = host
-            .uav_buffer_in_heap_of(crate::hostmem::Pool::FedHeap, SIZE, LEAD, D3D12_HEAP_TYPE_GPU_UPLOAD)
+            .uav_buffer_in_heap_of(
+                crate::hostmem::Pool::FedHeap,
+                SIZE,
+                LEAD,
+                D3D12_HEAP_TYPE_GPU_UPLOAD,
+            )
             .expect("GPU_UPLOAD heap + placed UAV buffer at LEAD");
         // Verify Shadow::on_element alias placement at offset 0 of the same GPU_UPLOAD heap succeeds.
         let alias = host
@@ -2990,9 +3398,14 @@ mod tests {
         }
         assert!(!at.is_null());
         let pattern = [0xA5u8; 4096];
-        direct_write(at as usize, 64 << 10, (64 << 10) + pattern.len(), |dst| unsafe {
-            std::ptr::copy_nonoverlapping(pattern.as_ptr(), dst, pattern.len());
-        });
+        direct_write(
+            at as usize,
+            64 << 10,
+            (64 << 10) + pattern.len(),
+            |dst| unsafe {
+                std::ptr::copy_nonoverlapping(pattern.as_ptr(), dst, pattern.len());
+            },
+        );
         unsafe { buffer.Unmap(0, None) };
     }
 }
@@ -3011,7 +3424,8 @@ fn direct_switch(value: Option<&str>, gpu_upload_supported: bool) -> bool {
 /// Explicit `REVIVE_FEED_DIRECT` value from the environment, read once.
 fn direct_env() -> Option<&'static str> {
     static RAW: OnceLock<Option<String>> = OnceLock::new();
-    RAW.get_or_init(|| std::env::var("REVIVE_FEED_DIRECT").ok()).as_deref()
+    RAW.get_or_init(|| std::env::var("REVIVE_FEED_DIRECT").ok())
+        .as_deref()
 }
 
 /// Whether the fed heap should be placed in a `GPU_UPLOAD` heap and mapped
@@ -3055,7 +3469,11 @@ impl Mapped {
             unmap();
             return None;
         }
-        Some(Mapped { at: at as usize, len, unmap: Some(unmap) })
+        Some(Mapped {
+            at: at as usize,
+            len,
+            unmap: Some(unmap),
+        })
     }
 
     fn keep(mut self) -> usize {
@@ -3091,57 +3509,38 @@ static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// ([`cards_own`]): until then [`touches_cards_own`] answers yes.
 static CARDS_OWN_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Striped locks over 64 KiB heap segments, acquired in ascending order so
-/// concurrent overlapping announcements never interleave.
-const STRIPE_COUNT: usize = 256;
+/// One lock per 64 KiB segment through 256 MiB. The old 16 MiB period
+/// serialized unrelated transient pages in different parts of the heap.
+/// Larger heaps wrap, always acquiring distinct locks in ascending order.
+const STRIPE_COUNT: usize = 4096;
 const STRIPE_SHIFT: u32 = 16;
 static STRIPES: [Mutex<()>; STRIPE_COUNT] = [const { Mutex::new(()) }; STRIPE_COUNT];
 
-fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
-    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
-    if last - first + 1 >= STRIPE_COUNT {
-        return [!0; STRIPE_COUNT / 64];
-    }
-    let mut set = [0u64; STRIPE_COUNT / 64];
-    for g in first..=last {
-        let i = g % STRIPE_COUNT;
-        set[i / 64] |= 1 << (i % 64);
-    }
-    set
-}
-
-fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
-    set.into_iter().enumerate().flat_map(|(w, mut bits)| {
-        std::iter::from_fn(move || {
-            (bits != 0).then(|| {
-                let i = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                w * 64 + i
-            })
-        })
-    })
-}
-
-/// Flushes write-combined CPU stores before releasing stripe locks so later
-/// writers and subsequent GPU submissions see complete bytes in order.
-#[inline]
-fn store_fence() {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is guaranteed on x86-64.
-    unsafe {
-        std::arch::x86_64::_mm_sfence();
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    std::sync::atomic::fence(Ordering::SeqCst);
+/// A contiguous interval wraps at most once after capping its length.
+/// Visit the wrapped (low) part first, without building a bitset.
+fn stripes(a: usize, b: usize) -> impl Iterator<Item = usize> {
+    debug_assert!(a < b);
+    let first = a >> STRIPE_SHIFT;
+    let count = (((b - 1) >> STRIPE_SHIFT) - first + 1).min(STRIPE_COUNT);
+    let lo = first % STRIPE_COUNT;
+    let hi = lo + count;
+    (0..hi.saturating_sub(STRIPE_COUNT)).chain(lo..hi.min(STRIPE_COUNT))
 }
 
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
-    let set = stripes(a, b);
-    let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
-    for i in stripe_order(set) {
-        guards.push(STRIPES[i].lock().unwrap_or_else(|e| e.into_inner()));
+    let lock = |i: usize| STRIPES[i].lock().unwrap_or_else(|e| e.into_inner());
+    let first = a >> STRIPE_SHIFT;
+    if first == (b - 1) >> STRIPE_SHIFT {
+        let _guard = lock(first % STRIPE_COUNT);
+        write((base + a) as *mut u8);
+        store_fence();
+        return;
     }
+    let indices = stripes(a, b);
+    let mut guards = smallvec::SmallVec::<[_; 8]>::with_capacity(indices.size_hint().0);
+    guards.extend(indices.map(lock));
     write((base + a) as *mut u8);
+    // Flush on this worker while all intersecting segments remain locked.
     store_fence();
     drop(guards);
 }
@@ -3168,7 +3567,11 @@ fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -
         take(start, dst, end - start);
     }
     store_fence();
-    feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+    feed.heap = Some(Heap {
+        start,
+        end,
+        shadow: shadow.clone(),
+    });
     let _ = FED.set(shadow.clone());
     RANGE[0].store(start as u64, Ordering::Release);
     RANGE[1].store(end as u64, Ordering::Release);
@@ -3185,7 +3588,10 @@ fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -
 }
 
 fn written_direct(address: usize, end: usize, event: Event, base: usize) {
-    let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (hs, he) = (
+        RANGE[0].load(Ordering::Acquire) as usize,
+        RANGE[1].load(Ordering::Acquire) as usize,
+    );
     let (from, to) = (address.max(hs), end.min(he));
     if from >= to {
         return;
@@ -3196,7 +3602,12 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
     let mut kept = 0;
     for (a, b) in outside(from, to, &own) {
         #[cfg(feature = "diagnostics")]
-        if let Some(Feed { model: Some(model), follow, .. }) = checked.as_deref_mut() {
+        if let Some(Feed {
+            model: Some(model),
+            follow,
+            ..
+        }) = checked.as_deref_mut()
+        {
             let beside = &mut model[a - hs..b - hs];
             take(a, beside.as_mut_ptr(), b - a);
             // SAFETY: `[a, b)` lies inside `[hs, he)` and is disjoint from `model`.

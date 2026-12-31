@@ -36,7 +36,10 @@
 //! and the order of the sends are those of any other split.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed},
+};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
@@ -59,7 +62,13 @@ fn default_min_weight_for(frame_threads: usize) -> u64 {
 /// `0` turns the gate off).
 fn split_max_inflight() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
-    *MAX.get_or_init(|| parse_max_inflight(std::env::var("REVIVE_SEND_AS_PREPARED_MAX_INFLIGHT").ok().as_deref()))
+    *MAX.get_or_init(|| {
+        parse_max_inflight(
+            std::env::var("REVIVE_SEND_AS_PREPARED_MAX_INFLIGHT")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// The gate's value from the switch's text: a whole number (`off` is 0),
@@ -95,7 +104,13 @@ const REFILL_FRAMES: u64 = 8;
 /// dry; 0 with the switch off.
 fn refill_lists() -> u64 {
     static LISTS: OnceLock<u64> = OnceLock::new();
-    *LISTS.get_or_init(|| parse_refill(std::env::var("REVIVE_SEND_AS_PREPARED_REFILL").ok().as_deref()))
+    *LISTS.get_or_init(|| {
+        parse_refill(
+            std::env::var("REVIVE_SEND_AS_PREPARED_REFILL")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// Unset, `0`, `off` and anything unknown are off.
@@ -118,7 +133,10 @@ struct Backlog {
 
 impl Backlog {
     const fn new() -> Self {
-        Self { sent: AtomicU64::new(0), marks: [const { AtomicU64::new(0) }; MARKS] }
+        Self {
+            sent: AtomicU64::new(0),
+            marks: [const { AtomicU64::new(0) }; MARKS],
+        }
     }
 
     fn queued(&self, lists: usize) {
@@ -151,22 +169,26 @@ fn ran_dry(queue: usize) {
 }
 
 /// Whether a call the depth gate would send whole refills its queue instead.
-fn refills(limit: u64, dry: u64, frame: u64, lists: Option<u64>) -> bool {
+fn refills(limit: u64, dry: u64, frame: u64, lists: impl FnOnce() -> Option<u64>) -> bool {
     limit != 0
         && dry != 0
         && (frame + 1).saturating_sub(dry) <= REFILL_FRAMES
-        && lists.is_some_and(|lists| lists <= limit)
+        && lists().is_some_and(|lists| lists <= limit)
 }
 
 /// `Host::send_groups`: `lists` went to the queue, under the submission lock.
 pub(super) fn queued(queue: usize, lists: usize) {
-    BACKLOG[queue].queued(lists);
+    if refill_lists() != 0 {
+        BACKLOG[queue].queued(lists);
+    }
 }
 
 /// `Host::signal`: `value` is signalled behind everything queued so far.
 /// Called before the value is published.
 pub(super) fn marked(queue: usize, value: u64) {
-    BACKLOG[queue].marked(value);
+    if refill_lists() != 0 {
+        BACKLOG[queue].marked(value);
+    }
 }
 
 /// The submission lock, the wait for it counted if another thread has it.
@@ -257,7 +279,11 @@ struct Parts {
 
 impl Parts {
     fn for_depth(&self, depth: u64) -> usize {
-        if self.adaptive && depth != 0 { 2 } else { self.limit }
+        if self.adaptive && depth != 0 {
+            2
+        } else {
+            self.limit
+        }
     }
 }
 
@@ -267,8 +293,13 @@ fn parts() -> &'static Parts {
         let configured = std::env::var("REVIVE_SEND_AS_PREPARED_PARTS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
-        let limit = configured.unwrap_or_else(|| default_parts_for(super::effective_frame_threads())).clamp(2, 3);
-        Parts { limit, adaptive: configured.is_none() && limit > 2 }
+        let limit = configured
+            .unwrap_or_else(|| default_parts_for(super::effective_frame_threads()))
+            .clamp(2, 3);
+        Parts {
+            limit,
+            adaptive: configured.is_none() && limit > 2,
+        }
     })
 }
 
@@ -330,9 +361,13 @@ fn said(counter: &str, what: std::fmt::Arguments) {
 fn reason_name(r: usize) -> &'static str {
     match r {
         CUT_TWICE => "a list named twice",
-        CUT_RUN => "a later list may write unknown title memory or order the submission across queues",
+        CUT_RUN => {
+            "a later list may write unknown title memory or order the submission across queues"
+        }
         CUT_TITLE_WRITE => "a later preparation writes what an earlier list reads",
-        CUT_READ_REFRESH => "a later refresh of another copy over what an earlier list's shaders write",
+        CUT_READ_REFRESH => {
+            "a later refresh of another copy over what an earlier list's shaders write"
+        }
         CUT_READ_FILL => "a later fill reads what an earlier list writes",
         CUT_READ_HOST => "a later read on the CPU of what an earlier list writes",
         CUT_READ_COPY => "a later title buffer copy touches what an earlier list writes",
@@ -403,22 +438,36 @@ fn summary(
                         // This may update a GPU-visible copy during
                         // preparation, ahead of every list in the group.
                         s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                        for &(o, a, b) in by
+                            .iter()
+                            .filter(|&&(o, a, b)| o != mine && a < to && from < b)
+                        {
                             s.writes.push((o, a.max(from), b.min(to)));
                         }
                     }
                 }
                 Step::GpuWrite(copy, address, len) => {
-                    s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
+                    s.writes.push((
+                        std::sync::Arc::as_ptr(copy) as usize,
+                        *address,
+                        *address + *len,
+                    ));
                 }
                 Step::Run(_) => s.run = true,
                 Step::Host(_) => {}
             }
         }
-        s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
+        s.writes.extend(
+            d.writes
+                .iter()
+                .map(|&(at, _, len)| (0, at, at.saturating_add(len))),
+        );
         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
             if row > 0 && rows > 0 {
-                let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                let span = rows
+                    .saturating_sub(1)
+                    .saturating_mul(pitch)
+                    .saturating_add(row);
                 s.writes.push((0, at, at.saturating_add(span)));
             }
         }
@@ -441,7 +490,9 @@ impl Prefix {
         super::join_copy_ranges(&mut self.by_copy, writes());
         super::join_ranges(
             &mut self.read,
-            summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
+            summaries
+                .iter()
+                .flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
         );
     }
 }
@@ -495,7 +546,10 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
-/// Lock-free, zero-allocation exact preparation weight estimate for `lists` so
+/// Allocation-free threshold check. Each visited title recording is locked
+/// once to read its parts' atomic weights. Without a batch aggregate a light
+/// multi-list call must visit every part (the last alone can tip it over).
+/// This runs after the constant-time count and depth gates so
 /// small submissions (~85%+ of calls, or ~100% under `FEED_DIRECT=1`) skip
 /// `FastSet`, `line()` locking/cloning, per-list `Vec` allocations, and
 /// `deferred()` mutex locks completely.
@@ -522,9 +576,18 @@ fn plan(lists: &[This]) -> Plan {
 fn plan_with(lists: &[This], threshold: u64, group_limit: usize) -> Plan {
     let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
-    if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
+    if lists
+        .iter()
+        .copied()
+        .filter(|list| !list.is_null())
+        .any(|list| !seen.insert(list))
+    {
         add(CUT_TWICE, 1);
-        return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
+        return Plan {
+            bounds: vec![0, n],
+            hosts: Vec::new(),
+            summaries: Vec::new(),
+        };
     }
     // Pin exactly the same recordings as host_lists_of in one flat buffer.
     // Release every recording lock before inspecting deferred work.
@@ -551,7 +614,11 @@ fn plan_with(lists: &[This], threshold: u64, group_limit: usize) -> Plan {
         rest = tail;
     }
     let bounds = cut_bounds_with(&sums, group_limit, threshold);
-    Plan { bounds, hosts: counts, summaries: sums }
+    Plan {
+        bounds,
+        hosts: counts,
+        summaries: sums,
+    }
 }
 
 #[cfg(test)]
@@ -661,12 +728,14 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         completed = unsafe { host.fences[queue].GetCompletedValue() };
         completed
     });
+    // No recording locks, weight walk or backlog reads on the usual busy path.
     let refill = gate.is_none()
+        && refill_lists() != 0
         && refills(
             refill_lists(),
             DRY[queue].load(Relaxed),
             crate::frame::current(),
-            BACKLOG[queue].outstanding(sent, completed),
+            || BACKLOG[queue].outstanding(sent, completed),
         );
     let depth = match gate {
         Some(depth) => {
@@ -712,7 +781,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         let mut run_ends = Vec::with_capacity(groups);
         let mut at = 0;
         for g in 0..groups {
-            at += plan.hosts[plan.bounds[g]..plan.bounds[g + 1]].iter().sum::<usize>();
+            at += plan.hosts[plan.bounds[g]..plan.bounds[g + 1]]
+                .iter()
+                .sum::<usize>();
             run_ends.push(at);
         }
         if at == order.len() && order.iter().enumerate().all(|(i, &o)| i == o) {
@@ -759,7 +830,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     drop(submitted);
     let sends = CALL
-        .with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends)))
+        .with(|c| {
+            c.borrow_mut()
+                .as_mut()
+                .map(|call| std::mem::take(&mut call.sends))
+        })
         .unwrap_or_default();
     add(GROUPS, sends.len() as u64);
     if sends.len() > 1 {
@@ -825,7 +900,9 @@ pub(super) fn blocked() {
 /// it is a call the depth gate sent whole and the queue has meanwhile finished
 /// all it held, the card stood still for the rest of the preparing.
 pub(super) fn sending(host: &super::Host, queue: usize) {
-    let Some((on, sent)) = WHOLE.take() else { return };
+    let Some((on, sent)) = WHOLE.take() else {
+        return;
+    };
     // SAFETY: a plain query of the live host queue's fence.
     if on == queue && unsafe { host.fences[queue].GetCompletedValue() } >= sent {
         add(DRAINED, 1);
@@ -838,7 +915,14 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     if mode() == OFF {
         return;
     }
-    let super::Sent { queue, fence, back, backs, closed, .. } = sent;
+    let super::Sent {
+        queue,
+        fence,
+        back,
+        backs,
+        closed,
+        ..
+    } = sent;
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
@@ -922,7 +1006,11 @@ fn line_due() {
     static SHOWN: Mutex<([u64; N], u64, u64)> = Mutex::new(([0; N], 0, 0));
     let now = super::now_ms();
     let last = LINE_MS.load(Relaxed);
-    if now < last + 5_000 || LINE_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+    if now < last + 5_000
+        || LINE_MS
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_err()
+    {
         return;
     }
     let total: [u64; N] = std::array::from_fn(|i| TOTAL[i].load(Relaxed));
@@ -930,8 +1018,17 @@ fn line_due() {
     let (d, frames, secs) = {
         let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
         let d: [u64; N] = std::array::from_fn(|i| total[i].saturating_sub(shown.0[i]));
-        let since = if shown.2 == 0 { FIRST_FRAME.load(Relaxed) } else { shown.1 };
-        let secs = (if shown.2 == 0 { 0 } else { now.saturating_sub(shown.2) }) as f64 / 1e3;
+        let since = if shown.2 == 0 {
+            FIRST_FRAME.load(Relaxed)
+        } else {
+            shown.1
+        };
+        let secs = (if shown.2 == 0 {
+            0
+        } else {
+            now.saturating_sub(shown.2)
+        }) as f64
+            / 1e3;
         *shown = (total, frame, now.max(1));
         (d, frame.saturating_sub(since).max(1) as f64, secs)
     };
@@ -996,7 +1093,10 @@ mod tests {
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
-        let mut lists = [63, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
+        let mut lists = [63, 64, 128].map(|weight| Summary {
+            weight,
+            ..Summary::default()
+        });
         assert_eq!(cut_bounds(&lists, 3), [0, 3]);
         lists[0].weight += 1;
         assert_eq!(cut_bounds(&lists, 3), [0, 1, 2, 3]);
@@ -1019,10 +1119,19 @@ mod tests {
             ..Summary::default()
         }]);
         assert_eq!(
-            rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]),
+            rest_reason(
+                &prefix,
+                &[Summary {
+                    run: true,
+                    ..Summary::default()
+                }]
+            ),
             Some(CUT_RUN)
         );
-        let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
+        let write = Summary {
+            title_writes: vec![(19, 22)],
+            ..Summary::default()
+        };
         assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));
         for (kind, reason) in [
             (K_REFRESH, CUT_READ_REFRESH),
@@ -1030,7 +1139,10 @@ mod tests {
             (K_HOST, CUT_READ_HOST),
             (K_COPY, CUT_READ_COPY),
         ] {
-            let read = Summary { reads: vec![(2, 35, 45, kind)], ..Summary::default() };
+            let read = Summary {
+                reads: vec![(2, 35, 45, kind)],
+                ..Summary::default()
+            };
             assert_eq!(rest_reason(&prefix, &[read]), Some(reason));
         }
         let read = Summary {
@@ -1069,9 +1181,18 @@ mod tests {
 
     #[test]
     fn queued_work_batches_the_tail_without_crossing_setup_or_overriding_explicit_parts() {
-        let auto = Parts { limit: 3, adaptive: true };
-        let fixed = Parts { limit: 3, adaptive: false };
-        let lists = [128, 128, 256].map(|weight| Summary { weight, ..Summary::default() });
+        let auto = Parts {
+            limit: 3,
+            adaptive: true,
+        };
+        let fixed = Parts {
+            limit: 3,
+            adaptive: false,
+        };
+        let lists = [128, 128, 256].map(|weight| Summary {
+            weight,
+            ..Summary::default()
+        });
         let plan = |parts: &Parts, done| {
             let depth = split_depth(12, 2, || done)?;
             Some(cut_bounds_with(&lists, parts.for_depth(depth), 512))
@@ -1097,7 +1218,14 @@ mod tests {
 
     #[test]
     fn refill_switch_parses() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some("many"), Some("-1")] {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("many"),
+            Some("-1"),
+        ] {
             assert_eq!(parse_refill(off), 0);
         }
         assert_eq!(parse_refill(Some("1")), REFILL_LISTS);
@@ -1128,17 +1256,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_or_stale_refill_skips_backlog_inspection() {
+        let unread = || panic!("busy gate consulted the list backlog");
+        assert!(!refills(0, 101, 100, unread));
+        assert!(!refills(24, 0, 100, unread));
+        assert!(!refills(24, 101, 101 + REFILL_FRAMES, unread));
+    }
+
+    #[test]
     fn refills_only_a_shallow_queue_that_lately_ran_dry() {
         // Dry on frame 100 (stored one above).
-        assert!(refills(24, 101, 100, Some(24)));
-        assert!(refills(24, 101, 100 + REFILL_FRAMES, Some(1)));
-        assert!(!refills(24, 101, 101 + REFILL_FRAMES, Some(1)));
-        assert!(!refills(24, 101, 100, Some(25)));
-        assert!(!refills(24, 101, 100, None));
-        assert!(!refills(24, 0, 0, Some(0)));
-        assert!(!refills(0, 101, 100, Some(0)));
+        assert!(refills(24, 101, 100, || Some(24)));
+        assert!(refills(24, 101, 100 + REFILL_FRAMES, || Some(1)));
+        assert!(!refills(24, 101, 101 + REFILL_FRAMES, || Some(1)));
+        assert!(!refills(24, 101, 100, || Some(25)));
+        assert!(!refills(24, 101, 100, || None));
+        assert!(!refills(24, 0, 0, || Some(0)));
+        assert!(!refills(0, 101, 100, || Some(0)));
         // Another thread noted a later frame than this one read.
-        assert!(refills(24, 102, 100, Some(0)));
+        assert!(refills(24, 102, 100, || Some(0)));
     }
 
     #[test]
@@ -1195,10 +1331,15 @@ mod tests {
                 title_writes: s.title_writes.clone(),
             })
             .collect::<Vec<_>>();
-        constrained[31].reads.push((999, 0x18_0000, 0x18_1000, K_REFRESH));
+        constrained[31]
+            .reads
+            .push((999, 0x18_0000, 0x18_1000, K_REFRESH));
 
         let small: Vec<Summary> = (0..8)
-            .map(|_| Summary { weight: 12, ..Summary::default() })
+            .map(|_| Summary {
+                weight: 12,
+                ..Summary::default()
+            })
             .collect();
 
         let iters = 20_000u64;
@@ -1238,7 +1379,12 @@ mod tests {
             let h = host.new_list().unwrap();
             // Simulate a few deferred host/copy steps.
             h.defer_host(|| {});
-            h.defer_copy(std::ptr::null_mut(), std::ptr::null(), 128 << 10, crate::host::StepFrom::CopyRegion);
+            h.defer_copy(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                128 << 10,
+                crate::host::StepFrom::CopyRegion,
+            );
             // Verify lock-free `prep_weight` matches `summary().weight` exactly.
             let expected = summary(&[&h], None).weight;
             assert_eq!(h.prep_weight(), expected);
@@ -1254,7 +1400,9 @@ mod tests {
                 let d = h.deferred();
                 total += 1 + d.copies.len() as u64;
                 for step in &d.copies {
-                    if let &crate::host::Step::Copy(_, _, len, _) | &crate::host::Step::Fill(_, _, len, _) = step {
+                    if let &crate::host::Step::Copy(_, _, len, _)
+                    | &crate::host::Step::Fill(_, _, len, _) = step
+                    {
                         total += (len >> 16) as u64;
                     }
                 }

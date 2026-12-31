@@ -5,7 +5,8 @@
 //!   an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) before the D3D12 device or
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
-//! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<vx-root>\mods`, `<exe-dir>\mods`,
+//! - Built-in `mods\` loader: loads `REVIVE_LOAD_DLLS` first (a path list), then
+//!   every `.dll` / `.asi` in `<vx-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\ReVIve\mods` (plus `%LOCALAPPDATA%\VictoryX\mods` only when
 //!   `REVIVE_LEGACY_MODS=1`, deduplicated by filename). Set `REVIVE_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `revive-runtime.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -27,12 +28,18 @@ fn load_library(path: &Path) -> Result<(), u32> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     // SAFETY: NUL-terminated UTF-16 path.
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
+        // SAFETY: this loader retains its module references until process exit.
+        unsafe { crate::virage::module_loaded(handle) };
         Ok(())
     }
 }
@@ -52,7 +59,8 @@ pub fn mfg_loaded() -> bool {
 /// environment's, or the settings menu's start option) or
 /// `REVIVE_MFG_UNLOCKER_DLL`.
 fn mfg_asked() -> bool {
-    std::env::var_os("REVIVE_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || vx_hle::mfg::enabled()
+    std::env::var_os("REVIVE_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty())
+        || vx_hle::mfg::enabled()
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
@@ -67,14 +75,14 @@ fn mfg_candidates() -> Vec<PathBuf> {
     }
     let mut dirs = Vec::new();
     let mut bin_winmm = None;
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            dirs.push(bin_dir.join("mfg"));
-            if let Some(root) = bin_dir.parent() {
-                dirs.push(root.join("mfg"));
-            }
-            bin_winmm = Some(bin_dir.join("winmm.dll"));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        dirs.push(bin_dir.join("mfg"));
+        if let Some(root) = bin_dir.parent() {
+            dirs.push(root.join("mfg"));
         }
+        bin_winmm = Some(bin_dir.join("winmm.dll"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("ReVIve").join("mfg"));
@@ -124,7 +132,10 @@ struct FgChoice {
 /// backend the user named stands; without the unlocker nothing is done.
 /// Whatever is missing is warned of once and the backend left as it was.
 fn fg_choice(unlocker: bool, backend_named: bool, streamline: bool, proxy: bool) -> FgChoice {
-    let leave = |warn| FgChoice { streamline: false, warn };
+    let leave = |warn| FgChoice {
+        streamline: false,
+        warn,
+    };
     if !unlocker {
         return leave(None);
     }
@@ -133,7 +144,10 @@ fn fg_choice(unlocker: bool, backend_named: bool, streamline: bool, proxy: bool)
         return leave((!proxy).then_some(Missing::Proxy));
     }
     match (streamline, proxy) {
-        (true, true) => FgChoice { streamline: true, warn: None },
+        (true, true) => FgChoice {
+            streamline: true,
+            warn: None,
+        },
         (false, true) => leave(Some(Missing::Streamline)),
         (true, false) => leave(Some(Missing::Proxy)),
         (false, false) => leave(Some(Missing::Both)),
@@ -142,14 +156,22 @@ fn fg_choice(unlocker: bool, backend_named: bool, streamline: bool, proxy: bool)
 
 fn folders(paths: &[PathBuf]) -> String {
     let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-    if shown.is_empty() { "no folder".to_owned() } else { shown.join(", ") }
+    if shown.is_empty() {
+        "no folder".to_owned()
+    } else {
+        shown.join(", ")
+    }
 }
 
 /// The one warning of [`fg_choice`]: each file missing, where it was looked
 /// for and what follows, then what to do on a line of its own. `streamline` is what
 /// `vx_hle::slfg::find_runtime` missed, `proxy` every path tried for the
 /// unlocker's `winmm.dll`.
-fn fg_warning(missing: Missing, streamline: Option<&vx_hle::slfg::MissingFile>, proxy: &[PathBuf]) -> String {
+fn fg_warning(
+    missing: Missing,
+    streamline: Option<&vx_hle::slfg::MissingFile>,
+    proxy: &[PathBuf],
+) -> String {
     let mut lines = Vec::new();
     if matches!(missing, Missing::Proxy | Missing::Both) {
         lines.push(format!(
@@ -160,7 +182,9 @@ fn fg_warning(missing: Missing, streamline: Option<&vx_hle::slfg::MissingFile>, 
     }
     if matches!(missing, Missing::Streamline | Missing::Both) {
         let nowhere: &[PathBuf] = &[];
-        let (file, searched) = streamline.map_or(("sl.interposer.dll", nowhere), |m| (m.file, m.searched.as_slice()));
+        let (file, searched) = streamline.map_or(("sl.interposer.dll", nowhere), |m| {
+            (m.file, m.searched.as_slice())
+        });
         lines.push(format!(
             "MFG Unlocker: Streamline's {file} was not found (looked in: {}), so frame generation stays on the ngx \
              backend, where the unlocker refuses DLSS frame generation",
@@ -189,7 +213,9 @@ pub fn load_mfg() {
     let explicit_dll = std::env::var_os("REVIVE_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
     let searched = mfg_candidates();
     let dll = searched.iter().find(|p| p.is_file()).cloned();
-    let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
+    let beside_proxy = (!explicit_dll)
+        .then(|| WINMM_PROXY.get().cloned())
+        .flatten();
     let arch = vx_hle::mfg::arch();
     if should_use_builtin_unlocker(dll.is_some() || beside_proxy.is_some(), explicit_dll, arch) {
         tracing::info!(
@@ -198,12 +224,16 @@ pub fn load_mfg() {
         );
         return;
     }
-    let backend_named = std::env::var_os("REVIVE_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let backend_named = std::env::var_os("REVIVE_FG_BACKEND")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let streamline = vx_hle::slfg::find_runtime();
     let has_proxy = dll.is_some() || beside_proxy.is_some();
     let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
     if let Some(missing) = choice.warn {
-        tracing::warn!("{}", fg_warning(missing, streamline.as_ref().err(), &searched));
+        tracing::warn!(
+            "{}",
+            fg_warning(missing, streamline.as_ref().err(), &searched)
+        );
     }
     let already_loaded_beside = beside_proxy.as_ref().is_some_and(|proxy| {
         dll.as_ref().is_none_or(|d| {
@@ -211,9 +241,7 @@ pub fn load_mfg() {
                 .eq_ignore_ascii_case(&proxy.to_string_lossy())
         })
     });
-    if already_loaded_beside
-        && let Some(proxy) = beside_proxy
-    {
+    if already_loaded_beside && let Some(proxy) = beside_proxy {
         vx_hle::mfg::set_external_loaded(true);
         if choice.streamline
             && let Ok(dir) = &streamline
@@ -228,7 +256,10 @@ pub fn load_mfg() {
             path = %proxy.display(),
             "MFG Unlocker active via winmm.dll proxy already loaded beside revive-runtime.exe (Backspace opens its menu)"
         );
-        eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+        eprintln!(
+            "MFG Unlocker active ({}). Backspace opens its menu.",
+            proxy.display()
+        );
         warn_ampere_external_unlocker_dlss();
         return;
     }
@@ -253,7 +284,10 @@ pub fn load_mfg() {
                 );
             }
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            eprintln!(
+                "MFG Unlocker loaded ({}). Backspace opens its menu.",
+                dll.display()
+            );
             warn_ampere_external_unlocker_dlss();
         }
         Err(code) => {
@@ -302,11 +336,49 @@ fn mod_dirs(
     dirs
 }
 
-/// Loads `.dll` and `.asi` mods from `<vx-root>\mods`, `<exe-dir>\mods`, and
+/// Explicit files take precedence over names in the search folders.
+fn mod_files(explicit: Option<&std::ffi::OsStr>, dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut names = HashSet::new();
+    let mut files = HashSet::new();
+    let mut dlls = Vec::new();
+    let mut add = |path: PathBuf| {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi"))
+            || !path.is_file()
+        {
+            return;
+        }
+        let name = path.file_name().unwrap().to_ascii_lowercase();
+        let Ok(full) = path.canonicalize() else {
+            return;
+        };
+        if names.insert(name) && files.insert(full.as_os_str().to_ascii_lowercase()) {
+            dlls.push(full);
+        }
+    };
+    if let Some(paths) = explicit {
+        for path in std::env::split_paths(paths) {
+            add(path);
+        }
+    }
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut found: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            found.sort();
+            for path in found {
+                add(path);
+            }
+        }
+    }
+    dlls
+}
+
+/// Loads explicit mods and `.dll` and `.asi` mods from `<vx-root>\mods`, `<exe-dir>\mods`, and
 /// `%LOCALAPPDATA%\ReVIve\mods` (plus `%LOCALAPPDATA%\VictoryX\mods` when
 /// `REVIVE_LEGACY_MODS=1`).
 pub fn load_mods() {
-    if std::env::var("REVIVE_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+    if vx_core::env::var("REVIVE_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
     let exe = std::env::current_exe().ok();
@@ -314,34 +386,8 @@ pub fn load_mods() {
     let include_legacy = vx_core::switch::on("REVIVE_LEGACY_MODS");
     let dirs = mod_dirs(exe.as_deref(), local.as_deref(), include_legacy);
 
-    let mut seen_names: HashSet<String> = HashSet::new();
-    let mut dlls: Vec<PathBuf> = Vec::new();
-
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
-                    })
-            })
-            .collect();
-        found.sort();
-        for path in found {
-            if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
-                if seen_names.insert(file_name) {
-                    dlls.push(path);
-                }
-            }
-        }
-    }
-
-    for dll in dlls {
+    let explicit = vx_core::env::var_os("REVIVE_LOAD_DLLS");
+    for dll in mod_files(explicit.as_deref(), dirs) {
         let name = dll
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
@@ -376,7 +422,9 @@ pub fn load_all(host: crate::host_name::Guard) {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleW, LoadLibraryW,
+    };
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if vx_hle::mfg::external_loaded() {
@@ -390,7 +438,9 @@ fn load_winmm(host_name: Option<&str>) {
             let path = String::from_utf16_lossy(&path[..n as usize]);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
-            println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
+            println!(
+                "mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded"
+            );
         } else {
             tracing::debug!("mods: skipping load_winmm (external MFG Unlocker already active)");
         }
@@ -409,7 +459,9 @@ fn load_winmm(host_name: Option<&str>) {
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
+        let target = beside
+            .as_ref()
+            .map_or(name.clone(), |p| wide(p.as_os_str()));
         // SAFETY: NUL-terminated path or name.
         module = unsafe { LoadLibraryW(target.as_ptr()) };
     }
@@ -418,6 +470,8 @@ fn load_winmm(host_name: Option<&str>) {
         eprintln!("mods: winmm.dll did not load.");
         return;
     }
+    // SAFETY: the proxy stays resident throughout the run.
+    unsafe { crate::virage::module_loaded(module) };
     let mut path = [0u16; 520];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
@@ -430,8 +484,16 @@ fn load_winmm(host_name: Option<&str>) {
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
-    let kind = if is_system { "Windows' own" } else { "proxy beside ReVIve" };
-    let when = if already { "already loaded at startup" } else { "loaded now" };
+    let kind = if is_system {
+        "Windows' own"
+    } else {
+        "proxy beside ReVIve"
+    };
+    let when = if already {
+        "already loaded at startup"
+    } else {
+        "loaded now"
+    };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
@@ -441,8 +503,12 @@ fn load_winmm(host_name: Option<&str>) {
         );
     }
     if is_system && beside.is_some() {
-        tracing::warn!("a winmm.dll beside revive-runtime.exe exists, but Windows' own is the one loaded");
-        println!("mods           winmm.dll beside revive-runtime.exe NOT in use: Windows' own was loaded first");
+        tracing::warn!(
+            "a winmm.dll beside revive-runtime.exe exists, but Windows' own is the one loaded"
+        );
+        println!(
+            "mods           winmm.dll beside revive-runtime.exe NOT in use: Windows' own was loaded first"
+        );
     }
 }
 
@@ -453,7 +519,29 @@ fn load_winmm(_host_name: Option<&str>) {}
 mod fg_choice_tests {
     use super::*;
 
-    const LEFT: FgChoice = FgChoice { streamline: false, warn: None };
+    const LEFT: FgChoice = FgChoice {
+        streamline: false,
+        warn: None,
+    };
+
+    #[test]
+    fn explicit_mods_win_once_and_other_extensions_are_ignored() {
+        let dir = std::env::temp_dir().join(format!("revive-mods-{}", std::process::id()));
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let dll = dir.join("a test.DLL");
+        let asi = mods.join("second.asi");
+        let other = dir.join("ignored.txt");
+        for file in [&dll, &asi, &other, &mods.join("a test.dll")] {
+            std::fs::write(file, []).unwrap();
+        }
+        let list = std::env::join_paths([&dll, &dll, &other, &asi]).unwrap();
+        assert_eq!(
+            mod_files(Some(&list), vec![mods]),
+            [dll.canonicalize().unwrap(), asi.canonicalize().unwrap()]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn without_the_unlocker_nothing_is_picked_or_warned_of() {
@@ -473,10 +561,17 @@ mod fg_choice_tests {
     #[test]
     fn a_backend_the_user_named_is_never_replaced() {
         for streamline in [false, true] {
-            assert_eq!(fg_choice(true, true, streamline, true), LEFT, "Streamline {streamline}");
+            assert_eq!(
+                fg_choice(true, true, streamline, true),
+                LEFT,
+                "Streamline {streamline}"
+            );
             assert_eq!(
                 fg_choice(true, true, streamline, false),
-                FgChoice { streamline: false, warn: Some(Missing::Proxy) },
+                FgChoice {
+                    streamline: false,
+                    warn: Some(Missing::Proxy)
+                },
                 "Streamline {streamline}"
             );
         }
@@ -484,14 +579,38 @@ mod fg_choice_tests {
 
     #[test]
     fn streamline_is_picked_with_the_unlocker_when_both_are_found() {
-        assert_eq!(fg_choice(true, false, true, true), FgChoice { streamline: true, warn: None });
+        assert_eq!(
+            fg_choice(true, false, true, true),
+            FgChoice {
+                streamline: true,
+                warn: None
+            }
+        );
     }
 
     #[test]
     fn what_is_missing_is_warned_of_and_the_backend_left() {
-        assert_eq!(fg_choice(true, false, false, true), FgChoice { streamline: false, warn: Some(Missing::Streamline) });
-        assert_eq!(fg_choice(true, false, true, false), FgChoice { streamline: false, warn: Some(Missing::Proxy) });
-        assert_eq!(fg_choice(true, false, false, false), FgChoice { streamline: false, warn: Some(Missing::Both) });
+        assert_eq!(
+            fg_choice(true, false, false, true),
+            FgChoice {
+                streamline: false,
+                warn: Some(Missing::Streamline)
+            }
+        );
+        assert_eq!(
+            fg_choice(true, false, true, false),
+            FgChoice {
+                streamline: false,
+                warn: Some(Missing::Proxy)
+            }
+        );
+        assert_eq!(
+            fg_choice(true, false, false, false),
+            FgChoice {
+                streamline: false,
+                warn: Some(Missing::Both)
+            }
+        );
     }
 
     #[test]
@@ -508,15 +627,27 @@ mod fg_choice_tests {
     }
 
     fn missed(file: &'static str, searched: &[&str]) -> vx_hle::slfg::MissingFile {
-        vx_hle::slfg::MissingFile { file, searched: searched.iter().map(PathBuf::from).collect() }
+        vx_hle::slfg::MissingFile {
+            file,
+            searched: searched.iter().map(PathBuf::from).collect(),
+        }
     }
 
     #[test]
     fn the_warning_names_the_missing_streamline_file_and_its_folders() {
-        let streamline = missed("sl.interposer.dll", &[r"C:\ReVIve\bin\streamline", r"C:\ReVIve\bin\dlss"]);
+        let streamline = missed(
+            "sl.interposer.dll",
+            &[r"C:\ReVIve\bin\streamline", r"C:\ReVIve\bin\dlss"],
+        );
         let text = fg_warning(Missing::Streamline, Some(&streamline), &[]);
-        assert!(text.contains("Streamline's sl.interposer.dll was not found"), "{text}");
-        assert!(text.contains(r"C:\ReVIve\bin\streamline, C:\ReVIve\bin\dlss"), "{text}");
+        assert!(
+            text.contains("Streamline's sl.interposer.dll was not found"),
+            "{text}"
+        );
+        assert!(
+            text.contains(r"C:\ReVIve\bin\streamline, C:\ReVIve\bin\dlss"),
+            "{text}"
+        );
         assert!(text.contains("REVIVE_STREAMLINE_DIR"), "{text}");
         assert!(!text.contains("winmm.dll"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
@@ -526,14 +657,23 @@ mod fg_choice_tests {
     fn the_warning_names_a_missing_plugin_in_the_folder_found() {
         let streamline = missed("sl.dlss_g.dll", &[r"D:\sl"]);
         let text = fg_warning(Missing::Streamline, Some(&streamline), &[]);
-        assert!(text.contains(r"Streamline's sl.dlss_g.dll was not found (looked in: D:\sl)"), "{text}");
+        assert!(
+            text.contains(r"Streamline's sl.dlss_g.dll was not found (looked in: D:\sl)"),
+            "{text}"
+        );
     }
 
     #[test]
     fn the_warning_names_the_missing_proxy_and_where_it_was_looked_for() {
-        let proxy = [PathBuf::from(r"C:\ReVIve\bin\mfg\winmm.dll"), PathBuf::from(r"C:\ReVIve\mfg\winmm.dll")];
+        let proxy = [
+            PathBuf::from(r"C:\ReVIve\bin\mfg\winmm.dll"),
+            PathBuf::from(r"C:\ReVIve\mfg\winmm.dll"),
+        ];
         let text = fg_warning(Missing::Proxy, None, &proxy);
-        assert!(text.contains(r"looked for: C:\ReVIve\bin\mfg\winmm.dll, C:\ReVIve\mfg\winmm.dll"), "{text}");
+        assert!(
+            text.contains(r"looked for: C:\ReVIve\bin\mfg\winmm.dll, C:\ReVIve\mfg\winmm.dll"),
+            "{text}"
+        );
         assert!(text.contains("REVIVE_MFG_UNLOCKER_DLL"), "{text}");
         assert!(!text.contains("Streamline"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
@@ -546,8 +686,14 @@ mod fg_choice_tests {
         let text = fg_warning(Missing::Both, Some(&streamline), &proxy);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 4, "{text}");
-        assert!(lines[0].contains("winmm.dll") && lines[2].contains("Streamline's sl.interposer.dll"), "{text}");
-        assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
+        assert!(
+            lines[0].contains("winmm.dll") && lines[2].contains("Streamline's sl.interposer.dll"),
+            "{text}"
+        );
+        assert!(
+            !lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")),
+            "{text}"
+        );
     }
 
     #[test]
@@ -555,7 +701,11 @@ mod fg_choice_tests {
         use vx_hle::mfg::Arch;
         assert!(should_use_builtin_unlocker(false, false, Arch::Ada));
         assert!(should_use_builtin_unlocker(false, false, Arch::Blackwell));
-        assert!(!should_use_builtin_unlocker(false, false, Arch::AmpereTuring));
+        assert!(!should_use_builtin_unlocker(
+            false,
+            false,
+            Arch::AmpereTuring
+        ));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
@@ -619,7 +769,10 @@ mod fg_choice_tests {
             ]
         );
 
-        assert_eq!(mod_dirs(None, Some(local), false), vec![local.join("ReVIve").join("mods")]);
+        assert_eq!(
+            mod_dirs(None, Some(local), false),
+            vec![local.join("ReVIve").join("mods")]
+        );
         assert!(mod_dirs(None, None, true).is_empty());
     }
 }
