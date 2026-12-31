@@ -3772,10 +3772,9 @@ fn take_single(
     if let Some(index) = singles.1.pop() {
         return Some(index);
     }
-    let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
-        Some(first) => (first, SINGLES_AT_ONCE),
-        None => (host.dynamic(1)?, 1),
-    };
+    // Let the heap shrink speculative batches under pressure and retry
+    // one slot under the same lock when a full batch would not fit.
+    let (first, n) = host.dynamic_batch(1, SINGLES_AT_ONCE)?;
     dynamic.push((heap_key, first, n));
     #[cfg(feature = "diagnostics")]
     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));

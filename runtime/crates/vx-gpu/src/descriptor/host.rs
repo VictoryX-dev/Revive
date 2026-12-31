@@ -162,15 +162,19 @@ impl DynamicBitmap {
         count
     }
 
-    /// Searches `[start, len)` then `[0, start)` for `n` consecutive free slots
-    /// without wrapping a run across `len` -> `0` (matching the prior ring scan).
+    /// Try starting slots in cursor order. A released range can straddle the
+    /// cursor, but a contiguous descriptor table cannot span the heap end.
     fn find_free_run(&self, start: u32, n: u32) -> Option<u32> {
         if n == 0 || n > self.len {
             return None;
         }
         let start = if start < self.len { start } else { 0 };
-        self.find_free_run_in(start, self.len, n)
-            .or_else(|| self.find_free_run_in(0, start, n))
+        self.find_free_run_in(start, self.len, n).or_else(|| {
+            // Include the last possible start before the cursor. Otherwise
+            // a false miss can also poison the heap's too_long cache.
+            let end = start.saturating_add(n - 1).min(self.len);
+            self.find_free_run_in(0, end, n)
+        })
     }
 
     fn find_free_run_in(&self, lo: u32, hi: u32, n: u32) -> Option<u32> {
@@ -1515,7 +1519,9 @@ impl HostHeap {
             try_take(preferred).or_else(|| (preferred != n).then(|| try_take(n)).flatten())
         else {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            ONCE.call_once(|| {
+                tracing::warn!(n, free, capacity = self.dynamic, "dynamic descriptor slots: no free run")
+            });
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1526,10 +1532,11 @@ impl HostHeap {
         };
         taken.set_range(first, got);
         *next = (first + got) % self.dynamic;
+        // Publish the count under the same lock as the bitmap, as release does.
+        self.free.fetch_sub(got, std::sync::atomic::Ordering::Relaxed);
         drop(guard);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(got, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
         Some((self.dynamic_base + first, got))
@@ -7176,14 +7183,34 @@ mod tests {
         assert!(listed(kept));
     }
 
-    /// Verifies `DynamicBitmap::find_free_run` matches a reference `Vec<bool>` scan
-    /// across word boundaries, unaligned lengths, wraparound, and multi-slot runs.
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {
         let result = ViewShadow::for_heap(false, 32, || Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()));
         assert!(matches!(result, Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY));
         let sampler = ViewShadow::for_heap(true, 16, || panic!("sampler requested a view shadow"));
         assert!(matches!(sampler, Ok(None)));
+    }
+
+    #[test]
+    fn bundle_can_cross_the_cursor_but_cannot_wrap_the_heap() {
+        let mut map = DynamicBitmap::new(128, 43);
+        map.set_range(85, 43);
+        // The only free interval is 43..85, crossing a bitmap word.
+        for cursor in 0..128 {
+            assert_eq!(map.find_free_run(cursor, 42), Some(43));
+            assert_eq!(map.find_free_run(cursor, 43), None);
+        }
+        let mut split = DynamicBitmap::new(128, 0);
+        split.set_range(21, 86);
+        assert_eq!(split.find_free_run(64, 42), None);
+    }
+
+    #[test]
+    fn single_slot_batches_shrink_before_the_heap_is_exhausted() {
+        assert_eq!(batch_size(1, 16, 65, 128), 16);
+        assert_eq!(batch_size(1, 16, 64, 128), 8);
+        assert_eq!(batch_size(1, 16, 32, 128), 1);
+        assert_eq!(batch_size(42, 64, 48, 128), 42);
     }
 
     #[test]
@@ -7194,20 +7221,11 @@ mod tests {
                 return None;
             }
             let start = (start as usize) % len;
-            let starts = (start..len).chain(0..start);
-            let mut run = 0usize;
-            let mut last = usize::MAX;
-            for at in starts {
-                if at != last.wrapping_add(1) {
-                    run = 0;
-                }
-                last = at;
-                run = if taken[at] { 0 } else { run + 1 };
-                if run == n as usize {
-                    return Some((at + 1 - n as usize) as u32);
-                }
-            }
-            None
+            let n = n as usize;
+            (start..len)
+                .chain(0..start)
+                .find(|&at| at <= len - n && !taken[at..at + n].contains(&true))
+                .map(|at| at as u32)
         }
 
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
