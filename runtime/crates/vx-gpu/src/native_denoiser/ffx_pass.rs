@@ -62,7 +62,8 @@ pub(super) fn is_unsupported() -> bool {
 
 pub(super) fn status(requested: bool, env_override: Option<bool>) -> String {
     if is_unsupported() {
-        return "Unavailable (requires RDNA 4 / RX 9000+ and amd_fidelityfx_denoiser_dx12.dll).".to_owned();
+        return "Unavailable (requires RDNA 4 / RX 9000+ and amd_fidelityfx_denoiser_dx12.dll)."
+            .to_owned();
     }
     if !requested {
         if env_override == Some(false) {
@@ -79,7 +80,10 @@ pub(super) fn status(requested: bool, env_override: Option<bool>) -> String {
     let used = DISPATCHED_FRAMES.load(Relaxed);
     let fell = FALLBACK_FRAMES.load(Relaxed);
     if used > 0 {
-        let ver = ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ver = ACTIVE_VERSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if ver.is_empty() {
             format!("Active ({used} frames, {fell} fallbacks).")
         } else {
@@ -117,7 +121,11 @@ impl StashTable {
         if self.entries.len() >= MAX_STASH_ENTRIES {
             self.entries.remove(0);
         }
-        self.entries.push(StashEntry { list_key, presented_frame, stash });
+        self.entries.push(StashEntry {
+            list_key,
+            presented_frame,
+            stash,
+        });
     }
 
     fn take_at(&mut self, list_key: usize, now_presented: u64) -> Option<SpatialStash> {
@@ -131,16 +139,24 @@ impl StashTable {
     }
 }
 
-static STASH: Mutex<StashTable> = Mutex::new(StashTable { entries: Vec::new() });
+static STASH: Mutex<StashTable> = Mutex::new(StashTable {
+    entries: Vec::new(),
+});
 
 pub(super) fn stash_spatial_inputs(list_key: usize, stash: SpatialStash) {
     let frame = crate::queue::presented();
-    STASH.lock().unwrap_or_else(|e| e.into_inner()).put_at(list_key, frame, stash);
+    STASH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put_at(list_key, frame, stash);
 }
 
 fn take_spatial_inputs(list_key: usize) -> Option<SpatialStash> {
     let now = crate::queue::presented();
-    STASH.lock().unwrap_or_else(|e| e.into_inner()).take_at(list_key, now)
+    STASH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_at(list_key, now)
 }
 
 // ---- HLSL Shaders (`DenoisePrepare` and `DenoiseScatterOut`) ----
@@ -232,6 +248,10 @@ uint read_gi_flags(uint2 px) {
     return ((flags & 4u) != 0u) ? v.y : v.x;
 }
 
+bool is_reflective_gi(uint gi) {
+    return (gi != 0u) && ((gi & 4u) == 0u);
+}
+
 [RootSignature(PREPARE_RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -308,12 +328,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     specular_albedo_out[id.xy] = float4(spec_albedo, 1.0);
 
     // 5. Indirect specular signal (`RGBA16F`): `.rgb` = raw unmodulated radiance
-    // (1:1 at full-res, or 2x2 nearest-depth valid texel at half-res; 0 where `(gi_flags & 4) == 0`),
+    // (1:1 at full-res, or 2x2 nearest-depth valid texel at half-res; 0 where `gi == 0 || (gi & 4) != 0`),
     // `.a` = `clamp(hit_dist, 0.0, 65504.0)` (`65504.0` on miss `< 0` or unbound hit).
     uint gi = read_gi_flags(id.xy);
     float3 sig_rgb = float3(0.0, 0.0, 0.0);
     float sig_hit = NO_HIT;
-    if ((gi & 4u) != 0u) {
+    if (is_reflective_gi(gi)) {
         uint2 raw_dim;
         raw_radiance_tex.GetDimensions(raw_dim.x, raw_dim.y);
         uint2 hit_dim = uint2(0u, 0u);
@@ -367,7 +387,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         best_any_diff = diff;
                         best_any_hc = hc;
                     }
-                    if ((read_gi_flags(anchor) & 4u) != 0u) {
+                    if (is_reflective_gi(read_gi_flags(anchor))) {
                         if (!found_valid || diff < best_valid_diff) {
                             found_valid = true;
                             best_valid_diff = diff;
@@ -436,7 +456,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint4 gi_vec = gi_flags_tex[id.xy];
     uint gi = ((flags & 4u) != 0u) ? gi_vec.y : gi_vec.x;
-    if ((gi & 4u) == 0u) {
+    if (gi == 0u || (gi & 4u) != 0u) {
         return;
     }
     float3 rgb = denoised_tex[id.xy].rgb;
@@ -611,7 +631,10 @@ fn acquire_descriptor_slot(
         list.hold(Box::new(token));
         return Ok((heap, slot));
     }
-    let next_slots = guard.0.as_ref().map_or(RING_INITIAL_SLOTS, |r| r.tokens.len() * 2);
+    let next_slots = guard
+        .0
+        .as_ref()
+        .map_or(RING_INITIAL_SLOTS, |r| r.tokens.len() * 2);
     if next_slots <= RING_MAX_SLOTS {
         let heap = create_shader_visible_heap(device, VIEWS_PER_DISPATCH * next_slots as u32)
             .map_err(|_| "failed creating FSR Ray Regeneration descriptor ring")?;
@@ -672,7 +695,10 @@ fn create_guide_texture(
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: format,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     ..Default::default()
                 },
@@ -692,13 +718,55 @@ fn create_guide_texture(
 
 impl GuidePool {
     fn new(device: &ID3D12Device, size: [u32; 2], track_hostmem: bool) -> Result<Self, String> {
-        let d0 = create_guide_texture(device, size, DXGI_FORMAT_R32_FLOAT, "linear_depth[0]", track_hostmem)?;
-        let d1 = create_guide_texture(device, size, DXGI_FORMAT_R32_FLOAT, "linear_depth[1]", track_hostmem)?;
-        let mv = create_guide_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, "motion_vectors_3d", track_hostmem)?;
-        let nr = create_guide_texture(device, size, DXGI_FORMAT_R10G10B10A2_UNORM, "normals_rough", track_hostmem)?;
-        let sa = create_guide_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, "specular_albedo", track_hostmem)?;
-        let si = create_guide_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, "spec_signal_in", track_hostmem)?;
-        let so = create_guide_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, "spec_signal_out", track_hostmem)?;
+        let d0 = create_guide_texture(
+            device,
+            size,
+            DXGI_FORMAT_R32_FLOAT,
+            "linear_depth[0]",
+            track_hostmem,
+        )?;
+        let d1 = create_guide_texture(
+            device,
+            size,
+            DXGI_FORMAT_R32_FLOAT,
+            "linear_depth[1]",
+            track_hostmem,
+        )?;
+        let mv = create_guide_texture(
+            device,
+            size,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            "motion_vectors_3d",
+            track_hostmem,
+        )?;
+        let nr = create_guide_texture(
+            device,
+            size,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            "normals_rough",
+            track_hostmem,
+        )?;
+        let sa = create_guide_texture(
+            device,
+            size,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            "specular_albedo",
+            track_hostmem,
+        )?;
+        let si = create_guide_texture(
+            device,
+            size,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            "spec_signal_in",
+            track_hostmem,
+        )?;
+        let so = create_guide_texture(
+            device,
+            size,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            "spec_signal_out",
+            track_hostmem,
+        )?;
         Ok(Self {
             size,
             linear_depth: [d0, d1],
@@ -754,7 +822,8 @@ impl TemporalTracker {
     fn prepare(&self, render: [u32; 2], reset_epoch: u64, cam_pos: [f32; 3]) -> TemporalStep {
         let epoch_changed = self.last_reset_epoch != Some(reset_epoch);
         let size_changed = self.last_render != Some(render);
-        let is_reset = self.force_reset || epoch_changed || size_changed || self.prev_cam_pos.is_none();
+        let is_reset =
+            self.force_reset || epoch_changed || size_changed || self.prev_cam_pos.is_none();
         let camera_position_delta = if is_reset {
             [0.0, 0.0, 0.0]
         } else if let Some(prev) = self.prev_cam_pos {
@@ -875,7 +944,11 @@ fn should_log_fallback(last: &mut &'static str, why: &'static str) -> bool {
 
 fn note_fallback(why: &'static str) -> &'static str {
     let fallbacks = FALLBACK_FRAMES.fetch_add(1, Relaxed) + 1;
-    RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).temporal.note_gap();
+    RUNTIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .temporal
+        .note_gap();
     let mut last = LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
     if should_log_fallback(&mut last, why) {
         #[cfg(not(test))]
@@ -912,7 +985,9 @@ fn resolve_depth_srv_format(this: This, fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT>
         }
         DXGI_FORMAT_D16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
         DXGI_FORMAT_R16_TYPELESS => {
-            if !this.is_null() && crate::resource::view_format(this) == Some(DXGI_FORMAT_R16_FLOAT.0 as u32) {
+            if !this.is_null()
+                && crate::resource::view_format(this) == Some(DXGI_FORMAT_R16_FLOAT.0 as u32)
+            {
                 Some(DXGI_FORMAT_R16_FLOAT)
             } else {
                 Some(DXGI_FORMAT_R16_UNORM)
@@ -922,7 +997,11 @@ fn resolve_depth_srv_format(this: This, fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT>
     }
 }
 
-fn resolve_float_srv_format(this: This, fmt: DXGI_FORMAT, force_linear_rgba8: bool) -> Option<DXGI_FORMAT> {
+fn resolve_float_srv_format(
+    this: This,
+    fmt: DXGI_FORMAT,
+    force_linear_rgba8: bool,
+) -> Option<DXGI_FORMAT> {
     match fmt {
         DXGI_FORMAT_R32G32B32A32_FLOAT
         | DXGI_FORMAT_R32G32B32_FLOAT
@@ -960,7 +1039,10 @@ fn resolve_float_srv_format(this: This, fmt: DXGI_FORMAT, force_linear_rgba8: bo
         }),
         DXGI_FORMAT_R32G32B32A32_TYPELESS => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
         DXGI_FORMAT_R32G32B32_TYPELESS => Some(DXGI_FORMAT_R32G32B32_FLOAT),
-        DXGI_FORMAT_R16G16B16A16_TYPELESS => match (!this.is_null()).then(|| crate::resource::view_format(this)).flatten() {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => match (!this.is_null())
+            .then(|| crate::resource::view_format(this))
+            .flatten()
+        {
             Some(11) => Some(DXGI_FORMAT_R16G16B16A16_UNORM),
             Some(13) => Some(DXGI_FORMAT_R16G16B16A16_SNORM),
             _ => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
@@ -971,7 +1053,10 @@ fn resolve_float_srv_format(this: This, fmt: DXGI_FORMAT, force_linear_rgba8: bo
             if force_linear_rgba8 {
                 Some(DXGI_FORMAT_R8G8B8A8_UNORM)
             } else {
-                match (!this.is_null()).then(|| crate::resource::view_format(this)).flatten() {
+                match (!this.is_null())
+                    .then(|| crate::resource::view_format(this))
+                    .flatten()
+                {
                     Some(29) => Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
                     Some(31) => Some(DXGI_FORMAT_R8G8B8A8_SNORM),
                     _ => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
@@ -980,13 +1065,19 @@ fn resolve_float_srv_format(this: This, fmt: DXGI_FORMAT, force_linear_rgba8: bo
         }
         DXGI_FORMAT_B8G8R8A8_TYPELESS => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
         DXGI_FORMAT_B8G8R8X8_TYPELESS => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
-        DXGI_FORMAT_R16G16_TYPELESS => match (!this.is_null()).then(|| crate::resource::view_format(this)).flatten() {
+        DXGI_FORMAT_R16G16_TYPELESS => match (!this.is_null())
+            .then(|| crate::resource::view_format(this))
+            .flatten()
+        {
             Some(35) => Some(DXGI_FORMAT_R16G16_UNORM),
             Some(37) => Some(DXGI_FORMAT_R16G16_SNORM),
             _ => Some(DXGI_FORMAT_R16G16_FLOAT),
         },
         DXGI_FORMAT_R32_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT),
-        DXGI_FORMAT_R16_TYPELESS => match (!this.is_null()).then(|| crate::resource::view_format(this)).flatten() {
+        DXGI_FORMAT_R16_TYPELESS => match (!this.is_null())
+            .then(|| crate::resource::view_format(this))
+            .flatten()
+        {
             Some(56) => Some(DXGI_FORMAT_R16_UNORM),
             Some(58) => Some(DXGI_FORMAT_R16_SNORM),
             _ => Some(DXGI_FORMAT_R16_FLOAT),
@@ -1011,7 +1102,9 @@ fn resolve_uint_srv_format(fmt: DXGI_FORMAT) -> Option<(DXGI_FORMAT, u32, bool)>
         | DXGI_FORMAT_R10G10B10A2_UINT
         | DXGI_FORMAT_R16G16B16A16_UINT
         | DXGI_FORMAT_R32G32B32A32_UINT => Some((fmt, 0, false)),
-        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT => Some((fmt, 1, true)),
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT => {
+            Some((fmt, 1, true))
+        }
         DXGI_FORMAT_R8_TYPELESS => Some((DXGI_FORMAT_R8_UINT, 0, false)),
         DXGI_FORMAT_R16_TYPELESS => Some((DXGI_FORMAT_R16_UINT, 0, false)),
         DXGI_FORMAT_R32_TYPELESS => Some((DXGI_FORMAT_R32_UINT, 0, false)),
@@ -1082,7 +1175,11 @@ fn resolve_float_uav_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     }
 }
 
-fn resolve_packed_uav_format(this: This, res_fmt: DXGI_FORMAT, asked_raw: i32) -> Option<PackedUav> {
+fn resolve_packed_uav_format(
+    this: This,
+    res_fmt: DXGI_FORMAT,
+    asked_raw: i32,
+) -> Option<PackedUav> {
     let classify = |fmt: DXGI_FORMAT| -> Option<PackedUav> {
         match fmt {
             DXGI_FORMAT_R32_UINT => Some(PackedUav::Rgb9e5),
@@ -1127,14 +1224,15 @@ fn guide_srv_to_uav_pair(texture: &ID3D12Resource) -> [Texture; 2] {
 }
 
 fn push_unique_barrier_pair(
-    seen: &mut SmallVec<[usize; 10]>,
+    seen: &mut SmallVec<[(usize, u32); 10]>,
     before: &mut SmallVec<[Texture; 10]>,
     after: &mut SmallVec<[Texture; 10]>,
     raw_ptr: usize,
+    sub_key: u32,
     pair: [Texture; 2],
 ) {
-    if raw_ptr != 0 && !seen.contains(&raw_ptr) {
-        seen.push(raw_ptr);
+    if raw_ptr != 0 && !seen.contains(&(raw_ptr, sub_key)) {
+        seen.push((raw_ptr, sub_key));
         before.push(pair[0]);
         after.push(pair[1]);
     }
@@ -1144,7 +1242,7 @@ fn maybe_bracket_title_srv(
     list: &HostList,
     tex: &HostTexture,
     plane: u32,
-    seen: &mut SmallVec<[usize; 10]>,
+    seen: &mut SmallVec<[(usize, u32); 10]>,
     before: &mut SmallVec<[Texture; 10]>,
     after: &mut SmallVec<[Texture; 10]>,
 ) -> Result<(), &'static str> {
@@ -1168,10 +1266,10 @@ fn maybe_bracket_title_srv(
     if list.is_compute() && crate::barriers::sanitize_compute_layout(layout) != layout {
         return Err("title input texture is in a graphics-only layout on a compute list");
     }
-    let sub = if tex.shape()[2] > 1 {
-        [0, mips, 0, slices, plane, 1]
+    let (sub, sub_key) = if tex.shape()[2] > 1 {
+        ([0, mips, 0, slices, plane, 1], plane)
     } else {
-        crate::barriers::WHOLE
+        (crate::barriers::WHOLE, u32::MAX)
     };
     let mut pair = crate::barriers::around(
         &tex.texture,
@@ -1182,14 +1280,21 @@ fn maybe_bracket_title_srv(
     if list.is_compute() {
         crate::barriers::sanitize_compute_textures(&mut pair);
     }
-    push_unique_barrier_pair(seen, before, after, tex.texture.as_raw() as usize, pair);
+    push_unique_barrier_pair(
+        seen,
+        before,
+        after,
+        tex.texture.as_raw() as usize,
+        sub_key,
+        pair,
+    );
     Ok(())
 }
 
 fn maybe_bracket_title_uav(
     list: &HostList,
     tex: &HostTexture,
-    seen: &mut SmallVec<[usize; 10]>,
+    seen: &mut SmallVec<[(usize, u32); 10]>,
     before: &mut SmallVec<[Texture; 10]>,
     after: &mut SmallVec<[Texture; 10]>,
 ) -> Result<(), &'static str> {
@@ -1235,7 +1340,14 @@ fn maybe_bracket_title_uav(
     if list.is_compute() {
         crate::barriers::sanitize_compute_textures(&mut pair);
     }
-    push_unique_barrier_pair(seen, before, after, tex.texture.as_raw() as usize, pair);
+    push_unique_barrier_pair(
+        seen,
+        before,
+        after,
+        tex.texture.as_raw() as usize,
+        u32::MAX,
+        pair,
+    );
     Ok(())
 }
 
@@ -1272,8 +1384,16 @@ impl PrepareParams {
     fn to_root_words(self) -> [u32; 20] {
         let sx = self.proj[0][0];
         let sy = self.proj[1][1];
-        let inv_sx = if sx.is_finite() && sx.abs() > 1e-7 { 1.0 / sx } else { 1.0 };
-        let inv_sy = if sy.is_finite() && sy.abs() > 1e-7 { 1.0 / sy } else { 1.0 };
+        let inv_sx = if sx.is_finite() && sx.abs() > 1e-7 {
+            1.0 / sx
+        } else {
+            1.0
+        };
+        let inv_sy = if sy.is_finite() && sy.abs() > 1e-7 {
+            1.0 / sy
+        } else {
+            1.0
+        };
         let proj_a = self.proj[2][2];
         let proj_b = self.proj[3][2];
         let wtv = self.world_to_view;
@@ -1350,20 +1470,54 @@ fn write_prepare_descriptors(
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     // SAFETY: writing 13 contiguous CBV/SRV/UAV descriptors into an idle slot of `heap`.
     unsafe {
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
         let cpu_base = heap.GetCPUDescriptorHandleForHeapStart().ptr + base_descriptor_index * step;
-        let gpu_base = heap.GetGPUDescriptorHandleForHeapStart().ptr + (base_descriptor_index * step) as u64;
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base + i * step };
+        let gpu_base =
+            heap.GetGPUDescriptorHandleForHeapStart().ptr + (base_descriptor_index * step) as u64;
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu_base + i * step,
+        };
 
-        device.CreateShaderResourceView(res.hw_depth.0, Some(&srv_2d_desc(res.hw_depth.1, 0)), at(0));
-        device.CreateShaderResourceView(res.motion_vectors.0, Some(&srv_2d_desc(res.motion_vectors.1, 0)), at(1));
-        device.CreateShaderResourceView(res.gi_flags.0, Some(&srv_2d_desc(res.gi_flags.1, res.gi_flags.2)), at(2));
-        device.CreateShaderResourceView(res.gbuf_normals.0, Some(&srv_2d_desc(res.gbuf_normals.1, 0)), at(3));
-        device.CreateShaderResourceView(res.gbuf_specular.0, Some(&srv_2d_desc(res.gbuf_specular.1, 0)), at(4));
-        device.CreateShaderResourceView(res.raw_radiance.0, Some(&srv_2d_desc(res.raw_radiance.1, 0)), at(5));
+        device.CreateShaderResourceView(
+            res.hw_depth.0,
+            Some(&srv_2d_desc(res.hw_depth.1, 0)),
+            at(0),
+        );
+        device.CreateShaderResourceView(
+            res.motion_vectors.0,
+            Some(&srv_2d_desc(res.motion_vectors.1, 0)),
+            at(1),
+        );
+        device.CreateShaderResourceView(
+            res.gi_flags.0,
+            Some(&srv_2d_desc(res.gi_flags.1, res.gi_flags.2)),
+            at(2),
+        );
+        device.CreateShaderResourceView(
+            res.gbuf_normals.0,
+            Some(&srv_2d_desc(res.gbuf_normals.1, 0)),
+            at(3),
+        );
+        device.CreateShaderResourceView(
+            res.gbuf_specular.0,
+            Some(&srv_2d_desc(res.gbuf_specular.1, 0)),
+            at(4),
+        );
+        device.CreateShaderResourceView(
+            res.raw_radiance.0,
+            Some(&srv_2d_desc(res.raw_radiance.1, 0)),
+            at(5),
+        );
         match res.raw_hit {
-            Some((tex, fmt)) => device.CreateShaderResourceView(tex, Some(&srv_2d_desc(fmt, 0)), at(6)),
-            None => device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_2d_desc(DXGI_FORMAT_R32_FLOAT, 0)), at(6)),
+            Some((tex, fmt)) => {
+                device.CreateShaderResourceView(tex, Some(&srv_2d_desc(fmt, 0)), at(6))
+            }
+            None => device.CreateShaderResourceView(
+                None::<&ID3D12Resource>,
+                Some(&srv_2d_desc(DXGI_FORMAT_R32_FLOAT, 0)),
+                at(6),
+            ),
         }
         device.CreateShaderResourceView(
             res.prev_linear_depth,
@@ -1414,10 +1568,14 @@ fn write_scatter_descriptors(
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     // SAFETY: writing 6 contiguous CBV/SRV/UAV descriptors into an idle slot of `heap`.
     unsafe {
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
         let cpu_base = heap.GetCPUDescriptorHandleForHeapStart().ptr + base_descriptor_index * step;
-        let gpu_base = heap.GetGPUDescriptorHandleForHeapStart().ptr + (base_descriptor_index * step) as u64;
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base + i * step };
+        let gpu_base =
+            heap.GetGPUDescriptorHandleForHeapStart().ptr + (base_descriptor_index * step) as u64;
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu_base + i * step,
+        };
 
         device.CreateShaderResourceView(
             res.spec_signal_out,
@@ -1442,7 +1600,9 @@ fn write_scatter_descriptors(
             ),
         }
         match res.out_history {
-            Some((tex, fmt)) => device.CreateUnorderedAccessView(tex, None, Some(&uav_2d_desc(fmt)), at(3)),
+            Some((tex, fmt)) => {
+                device.CreateUnorderedAccessView(tex, None, Some(&uav_2d_desc(fmt)), at(3))
+            }
             None => device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None,
@@ -1537,7 +1697,11 @@ fn dispatch_prepare(
         cmd_list.SetPipelineState(&pass.pso);
         cmd_list.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
         cmd_list.SetComputeRootDescriptorTable(1, table);
-        cmd_list.Dispatch(params.render[0].div_ceil(GROUP), params.render[1].div_ceil(GROUP), 1);
+        cmd_list.Dispatch(
+            params.render[0].div_ceil(GROUP),
+            params.render[1].div_ceil(GROUP),
+            1,
+        );
     }
 }
 
@@ -1612,18 +1776,42 @@ fn resolve_title_tex(key: usize) -> Option<ResolvedTitleTex> {
 
 #[inline]
 fn compute_mv_to_uv(mv_scale: [f32; 2], motion_size: [u32; 2], render: [u32; 2]) -> [f32; 2] {
-    let denom_x = if motion_size[0] > 0 { motion_size[0] } else { render[0].max(1) } as f32;
-    let denom_y = if motion_size[1] > 0 { motion_size[1] } else { render[1].max(1) } as f32;
-    let sx = if mv_scale[0].is_finite() && mv_scale[0] != 0.0 { mv_scale[0] } else { 1.0 };
-    let sy = if mv_scale[1].is_finite() && mv_scale[1] != 0.0 { mv_scale[1] } else { 1.0 };
+    let denom_x = if motion_size[0] > 0 {
+        motion_size[0]
+    } else {
+        render[0].max(1)
+    } as f32;
+    let denom_y = if motion_size[1] > 0 {
+        motion_size[1]
+    } else {
+        render[1].max(1)
+    } as f32;
+    let sx = if mv_scale[0].is_finite() && mv_scale[0] != 0.0 {
+        mv_scale[0]
+    } else {
+        1.0
+    };
+    let sy = if mv_scale[1].is_finite() && mv_scale[1] != 0.0 {
+        mv_scale[1]
+    } else {
+        1.0
+    };
     [sx / denom_x, sy / denom_y]
 }
 
 #[inline]
 fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
     [
-        if jitter[0].is_finite() { jitter[0] } else { 0.0 },
-        if jitter[1].is_finite() { jitter[1] } else { 0.0 },
+        if jitter[0].is_finite() {
+            jitter[0]
+        } else {
+            0.0
+        },
+        if jitter[1].is_finite() {
+            jitter[1]
+        } else {
+            0.0
+        },
     ]
 }
 
@@ -1664,7 +1852,10 @@ pub(super) fn record_ffx_reflections(
         .then(|| resolve_title_tex(inputs.out_written))
         .flatten()
         .and_then(|tex| {
-            let valid = tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            let valid = tex
+                .desc
+                .Flags
+                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                 && [tex.desc.Width as u32, tex.desc.Height] == render;
             if !valid {
                 return None;
@@ -1677,7 +1868,10 @@ pub(super) fn record_ffx_reflections(
         .then(|| resolve_title_tex(inputs.out_history))
         .flatten()
         .and_then(|tex| {
-            let valid = tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            let valid = tex
+                .desc
+                .Flags
+                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                 && [tex.desc.Width as u32, tex.desc.Height] == render;
             if !valid {
                 return None;
@@ -1690,12 +1884,16 @@ pub(super) fn record_ffx_reflections(
         .then(|| resolve_title_tex(inputs.out_packed))
         .flatten()
         .and_then(|tex| {
-            let valid = tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            let valid = tex
+                .desc
+                .Flags
+                .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                 && [tex.desc.Width as u32, tex.desc.Height] == render;
             if !valid {
                 return None;
             }
-            let packed = resolve_packed_uav_format(tex.this, tex.desc.Format, inputs.out_packed_uav_fmt)?;
+            let packed =
+                resolve_packed_uav_format(tex.this, tex.desc.Format, inputs.out_packed_uav_fmt)?;
             Some((tex, packed))
         });
 
@@ -1719,7 +1917,9 @@ pub(super) fn record_ffx_reflections(
     let Some(motion_vectors) = resolve_title_tex(inputs.motion_vectors) else {
         return Err(note_fallback("motion_vectors texture missing"));
     };
-    let Some(mv_fmt) = resolve_float_srv_format(motion_vectors.this, motion_vectors.desc.Format, false) else {
+    let Some(mv_fmt) =
+        resolve_float_srv_format(motion_vectors.this, motion_vectors.desc.Format, false)
+    else {
         return Err(note_fallback("motion_vectors format unsupported for SRV"));
     };
 
@@ -1729,7 +1929,8 @@ pub(super) fn record_ffx_reflections(
     if gi_flags.desc.Width < u64::from(render[0]) || gi_flags.desc.Height < render[1] {
         return Err(note_fallback("gi_flags smaller than render size"));
     }
-    let Some((gi_fmt, gi_plane, gi_channel_y)) = resolve_uint_srv_format(gi_flags.desc.Format) else {
+    let Some((gi_fmt, gi_plane, gi_channel_y)) = resolve_uint_srv_format(gi_flags.desc.Format)
+    else {
         return Err(note_fallback("gi_flags format unsupported for UINT SRV"));
     };
 
@@ -1759,7 +1960,9 @@ pub(super) fn record_ffx_reflections(
 
     // Look up G-buffer guides (`rt1`: normals + gloss, `rt2`: specular F0) and camera matrices.
     let Some(gbuf) = crate::rr::gbuffer::latest_for(render) else {
-        return Err(note_fallback("G-buffer guides not yet captured for render size"));
+        return Err(note_fallback(
+            "G-buffer guides not yet captured for render size",
+        ));
     };
     let now_frame = crate::queue::presented() + 1;
     if now_frame.saturating_sub(MAX_FRESH_GBUFFER_FRAMES) > gbuf.frame {
@@ -1773,14 +1976,19 @@ pub(super) fn record_ffx_reflections(
     };
     // SAFETY: live `HostTexture` resources captured by `rr::gbuffer`.
     let (gbuf_n_desc, gbuf_s_desc) = unsafe {
-        (gbuf_normals_tex.texture.GetDesc(), gbuf_specular_tex.texture.GetDesc())
+        (
+            gbuf_normals_tex.texture.GetDesc(),
+            gbuf_specular_tex.texture.GetDesc(),
+        )
     };
     if gbuf_n_desc.Width < u64::from(render[0])
         || gbuf_n_desc.Height < render[1]
         || gbuf_s_desc.Width < u64::from(render[0])
         || gbuf_s_desc.Height < render[1]
     {
-        return Err(note_fallback("G-buffer guide dimensions smaller than render size"));
+        return Err(note_fallback(
+            "G-buffer guide dimensions smaller than render size",
+        ));
     }
     let gbuf_n_this = gbuf.slots.get(1).copied().unwrap_or(0) as This;
     let gbuf_s_this = gbuf.slots.get(2).copied().unwrap_or(0) as This;
@@ -1799,7 +2007,8 @@ pub(super) fn record_ffx_reflections(
         return Err(note_fallback("camera frustum planes or FOV missing"));
     };
     let aspect = crate::dlss::effective_frustum_aspect(cam.aspect, render);
-    let Some(projection) = crate::dlss::view_to_clip(planes, fov, aspect, params.depth_inverted) else {
+    let Some(projection) = crate::dlss::view_to_clip(planes, fov, aspect, params.depth_inverted)
+    else {
         return Err(note_fallback("camera projection parameters invalid"));
     };
 
@@ -1860,7 +2069,9 @@ pub(super) fn record_ffx_reflections(
                     tracing::warn!("FSR Ray Regeneration: GuidePool allocation failed: {why}");
                 }
                 drop(rt);
-                return Err(note_fallback("failed creating FSR Ray Regeneration guide pool"));
+                return Err(note_fallback(
+                    "failed creating FSR Ray Regeneration guide pool",
+                ));
             }
         }
     }
@@ -1896,7 +2107,7 @@ pub(super) fn record_ffx_reflections(
         let _ = crate::texture::alias(list, h.this, source);
     }
 
-    let mut prep_seen = SmallVec::<[usize; 10]>::new();
+    let mut prep_seen = SmallVec::<[(usize, u32); 10]>::new();
     let mut prep_title_before = SmallVec::<[Texture; 10]>::new();
     let mut prep_title_after = SmallVec::<[Texture; 10]>::new();
     for (tex, plane) in [
@@ -1949,7 +2160,7 @@ pub(super) fn record_ffx_reflections(
         return Err(note_fallback("no distinct reflection output UAV bound"));
     }
 
-    let mut scatter_seen = SmallVec::<[usize; 10]>::new();
+    let mut scatter_seen = SmallVec::<[(usize, u32); 10]>::new();
     let mut scatter_title_before = SmallVec::<[Texture; 10]>::new();
     let mut scatter_title_after = SmallVec::<[Texture; 10]>::new();
     if let Err(why) = maybe_bracket_title_srv(
@@ -2000,7 +2211,11 @@ pub(super) fn record_ffx_reflections(
         return Err(note_fallback(why));
     }
 
-    let ctx = rt.context.as_ref().expect("context initialized above").clone();
+    let ctx = rt
+        .context
+        .as_ref()
+        .expect("context initialized above")
+        .clone();
     let step = rt.temporal.prepare(render, params.reset_epoch, cam.cam_pos);
     let curr_idx = step.curr_depth_idx;
     let prev_idx = curr_idx ^ 1;
@@ -2096,7 +2311,13 @@ pub(super) fn record_ffx_reflections(
         has_raw_hit: raw_hit.is_some(),
         gi_channel_y,
     };
-    dispatch_prepare(&list.list, &heap, prepare_table, &pipelines.prepare, prep_params);
+    dispatch_prepare(
+        &list.list,
+        &heap,
+        prepare_table,
+        &pipelines.prepare,
+        prep_params,
+    );
 
     // Restore any bracketed title SRV inputs immediately after `DenoisePrepare`,
     // and transition guides + `spec_signal_in` to `NON_PIXEL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`)
@@ -2154,7 +2375,10 @@ pub(super) fn record_ffx_reflections(
         list.hold(Box::new(ctx));
         static WARNED_DISPATCH: AtomicBool = AtomicBool::new(false);
         if !WARNED_DISPATCH.swap(true, Relaxed) {
-            tracing::warn!(code, "FSR Ray Regeneration: ffxDispatch failed; falling back to title denoiser (said once)");
+            tracing::warn!(
+                code,
+                "FSR Ray Regeneration: ffxDispatch failed; falling back to title denoiser (said once)"
+            );
         }
         return Err(note_fallback("FidelityFX denoiser dispatch failed"));
     }
@@ -2282,7 +2506,11 @@ mod tests {
         let exp = ((bits >> 23) & 0xff) as i32;
         let mant = bits & 0x007f_ffff;
         if exp == 255 {
-            return if mant != 0 { sign | 0x7e00 } else { sign | 0x7c00 };
+            return if mant != 0 {
+                sign | 0x7e00
+            } else {
+                sign | 0x7c00
+            };
         }
         let new_exp = exp - 127 + 15;
         if new_exp >= 31 {
@@ -2360,23 +2588,64 @@ mod tests {
     #[test]
     fn stash_consumes_once_overwrites_same_list_evicts_stale_and_bounds_capacity() {
         let mut table = StashTable::default();
-        table.put_at(0x1000, 5, SpatialStash { raw_radiance: 11, raw_hit: 22 });
-        table.put_at(0x1000, 5, SpatialStash { raw_radiance: 33, raw_hit: 44 });
-        let taken = table.take_at(0x1000, 6).expect("stashed entry within 1 frame");
+        table.put_at(
+            0x1000,
+            5,
+            SpatialStash {
+                raw_radiance: 11,
+                raw_hit: 22,
+            },
+        );
+        table.put_at(
+            0x1000,
+            5,
+            SpatialStash {
+                raw_radiance: 33,
+                raw_hit: 44,
+            },
+        );
+        let taken = table
+            .take_at(0x1000, 6)
+            .expect("stashed entry within 1 frame");
         assert_eq!((taken.raw_radiance, taken.raw_hit), (33, 44));
-        assert!(table.take_at(0x1000, 6).is_none(), "second take must not leak stale stash");
+        assert!(
+            table.take_at(0x1000, 6).is_none(),
+            "second take must not leak stale stash"
+        );
 
         // Orphaned stash >= 2 frames old is discarded and removed on take.
-        table.put_at(0x2000, 10, SpatialStash { raw_radiance: 77, raw_hit: 88 });
-        assert!(table.take_at(0x2000, 12).is_none(), "stale stash across frames must be dropped");
+        table.put_at(
+            0x2000,
+            10,
+            SpatialStash {
+                raw_radiance: 77,
+                raw_hit: 88,
+            },
+        );
+        assert!(
+            table.take_at(0x2000, 12).is_none(),
+            "stale stash across frames must be dropped"
+        );
         assert!(table.entries.is_empty());
 
         for i in 1..=(MAX_STASH_ENTRIES + 6) {
-            table.put_at(i, 20, SpatialStash { raw_radiance: i * 10, raw_hit: i * 20 });
+            table.put_at(
+                i,
+                20,
+                SpatialStash {
+                    raw_radiance: i * 10,
+                    raw_hit: i * 20,
+                },
+            );
         }
         assert_eq!(table.entries.len(), MAX_STASH_ENTRIES);
-        assert!(table.take_at(1, 20).is_none(), "oldest stash evicted at capacity");
-        let newest = table.take_at(MAX_STASH_ENTRIES + 6, 20).expect("newest stash retained");
+        assert!(
+            table.take_at(1, 20).is_none(),
+            "oldest stash evicted at capacity"
+        );
+        let newest = table
+            .take_at(MAX_STASH_ENTRIES + 6, 20)
+            .expect("newest stash retained");
         assert_eq!(newest.raw_radiance, (MAX_STASH_ENTRIES + 6) * 10);
     }
 
@@ -2416,7 +2685,10 @@ mod tests {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_R32G8X24_TYPELESS,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
             ..Default::default()
         };
@@ -2459,22 +2731,40 @@ mod tests {
             tex
         };
 
-        let proj = crate::dlss::view_to_clip([0.1, 100.0], std::f32::consts::FRAC_PI_2, 1.0, false).unwrap();
+        let proj = crate::dlss::view_to_clip([0.1, 100.0], std::f32::consts::FRAC_PI_2, 1.0, false)
+            .unwrap();
         // Standard-Z (`depth_inverted = false`): `hw_d = -proj_a + proj_b / d`.
         let want_d = 5.0f32;
         let std_hw_d = -proj[2][2] + proj[3][2] / want_d;
 
-        // Clear left half stencil = 4 (RT active), right half stencil = 0 (non-RT).
+        // Clear left half stencil = 2 (RT active: `!= 0 && (& 4) == 0`),
+        // top-right stencil = 0 (sky), bottom-right stencil = 4 (bit 2 excluded).
         let dsv_handle = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
         let ds_clone = ds_tex.clone();
         gpu.run(|_, list, _| unsafe {
-            let left_rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 2, bottom: 4 };
-            let right_rect = windows::Win32::Foundation::RECT { left: 2, top: 0, right: 4, bottom: 4 };
+            let left_rect = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 4,
+            };
+            let tr_rect = windows::Win32::Foundation::RECT {
+                left: 2,
+                top: 0,
+                right: 4,
+                bottom: 2,
+            };
+            let br_rect = windows::Win32::Foundation::RECT {
+                left: 2,
+                top: 2,
+                right: 4,
+                bottom: 4,
+            };
             list.ClearDepthStencilView(
                 dsv_handle,
                 D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
                 std_hw_d,
-                4,
+                2,
                 Some(&[left_rect]),
             );
             list.ClearDepthStencilView(
@@ -2482,7 +2772,14 @@ mod tests {
                 D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
                 std_hw_d,
                 0,
-                Some(&[right_rect]),
+                Some(&[tr_rect]),
+            );
+            list.ClearDepthStencilView(
+                dsv_handle,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                std_hw_d,
+                4,
+                Some(&[br_rect]),
             );
             list.ResourceBarrier(&[crate::host::transition(
                 &ds_clone,
@@ -2501,11 +2798,27 @@ mod tests {
             &pack_rgba16f(&vec![[0.0; 4]; count]),
         );
         let oct = encode_oct24_bytes([0.0, 0.0, 1.0]);
-        let rt1_bytes: Vec<u8> = (0..count).flat_map(|_| [200u8, oct[0], oct[1], oct[2]]).collect();
+        let rt1_bytes: Vec<u8> = (0..count)
+            .flat_map(|_| [200u8, oct[0], oct[1], oct[2]])
+            .collect();
         let rt2_bytes: Vec<u8> = (0..count).flat_map(|_| [180u8, 180, 180, 255]).collect();
         // Upload G-buffer as `DXGI_FORMAT_R8G8B8A8_TYPELESS` to test typeless -> UNORM SRV resolution!
-        let gbuf_n = gpu.upload_tex2d(render, DXGI_FORMAT_R8G8B8A8_TYPELESS, 4, false, srv_state, &rt1_bytes);
-        let gbuf_s = gpu.upload_tex2d(render, DXGI_FORMAT_R8G8B8A8_TYPELESS, 4, false, srv_state, &rt2_bytes);
+        let gbuf_n = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            4,
+            false,
+            srv_state,
+            &rt1_bytes,
+        );
+        let gbuf_s = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            4,
+            false,
+            srv_state,
+            &rt2_bytes,
+        );
         let raw_rad = gpu.upload_tex2d(
             render,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -2543,13 +2856,20 @@ mod tests {
             &vec![0u8; count * 4],
         );
 
-        let depth_fmt = resolve_depth_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R32G8X24_TYPELESS).unwrap();
-        let (gi_fmt, gi_plane, gi_channel_y) = resolve_uint_srv_format(DXGI_FORMAT_R32G8X24_TYPELESS).unwrap();
+        let depth_fmt =
+            resolve_depth_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R32G8X24_TYPELESS).unwrap();
+        let (gi_fmt, gi_plane, gi_channel_y) =
+            resolve_uint_srv_format(DXGI_FORMAT_R32G8X24_TYPELESS).unwrap();
         assert_eq!((gi_plane, gi_channel_y), (1, true));
-        let gbuf_n_fmt = resolve_float_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R8G8B8A8_TYPELESS, true).unwrap();
-        let gbuf_s_fmt = resolve_float_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R8G8B8A8_TYPELESS, true).unwrap();
+        let gbuf_n_fmt =
+            resolve_float_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R8G8B8A8_TYPELESS, true)
+                .unwrap();
+        let gbuf_s_fmt =
+            resolve_float_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R8G8B8A8_TYPELESS, true)
+                .unwrap();
 
-        let heap = create_shader_visible_heap(&gpu.device, VIEWS_PER_DISPATCH + SCATTER_VIEWS).expect("heap");
+        let heap = create_shader_visible_heap(&gpu.device, VIEWS_PER_DISPATCH + SCATTER_VIEWS)
+            .expect("heap");
         let prep_table = write_prepare_descriptors(
             &gpu.device,
             &heap,
@@ -2645,22 +2965,55 @@ mod tests {
 
         let depth_out_bytes = gpu.readback_tex2d(&pool.linear_depth[1], srv_state, 4);
         let z0 = f32::from_le_bytes(depth_out_bytes[0..4].try_into().unwrap());
-        assert!((z0 - (-want_d)).abs() < 1e-2, "standard-Z linear depth: got {z0}");
+        assert!(
+            (z0 - (-want_d)).abs() < 1e-2,
+            "standard-Z linear depth: got {z0}"
+        );
 
         let sig_out = unpack_rgba16f(&gpu.readback_tex2d(&pool.spec_signal_in, srv_state, 8));
-        assert_eq!(sig_out[0], [2.0, 4.0, 8.0, 65504.0], "left half stencil=4 active");
-        assert_eq!(sig_out[3], [0.0, 0.0, 0.0, 65504.0], "right half stencil=0 masked");
+        assert_eq!(
+            sig_out[0],
+            [2.0, 4.0, 8.0, 65504.0],
+            "left half stencil=2 active"
+        );
+        assert_eq!(
+            sig_out[3],
+            [0.0, 0.0, 0.0, 65504.0],
+            "top-right stencil=0 masked"
+        );
+        assert_eq!(
+            sig_out[11],
+            [0.0, 0.0, 0.0, 65504.0],
+            "bottom-right stencil=4 masked"
+        );
 
-        let r11_bytes = gpu.readback_tex2d(&out_r11g11b10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+        let r11_bytes =
+            gpu.readback_tex2d(&out_r11g11b10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
         let left_word = u32::from_le_bytes(r11_bytes[0..4].try_into().unwrap());
         let right_word = u32::from_le_bytes(r11_bytes[12..16].try_into().unwrap());
+        let br_word = u32::from_le_bytes(r11_bytes[44..48].try_into().unwrap());
         assert_ne!(left_word, 0, "left RT pixel written to R11G11B10F UAV");
-        assert_eq!(right_word, 0, "right non-RT pixel untouched in R11G11B10F UAV");
+        assert_eq!(
+            right_word, 0,
+            "top-right stencil=0 pixel untouched in R11G11B10F UAV"
+        );
+        assert_eq!(
+            br_word, 0,
+            "bottom-right stencil=4 pixel untouched in R11G11B10F UAV"
+        );
 
         let e5_bytes = gpu.readback_tex2d(&out_rgb9e5, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
         let e5_left = u32::from_le_bytes(e5_bytes[0..4].try_into().unwrap());
         let e5_right = u32::from_le_bytes(e5_bytes[12..16].try_into().unwrap());
-        assert_eq!(e5_right, 0, "right non-RT pixel untouched in packed R32_UINT RGB9E5 UAV");
+        let e5_br = u32::from_le_bytes(e5_bytes[44..48].try_into().unwrap());
+        assert_eq!(
+            e5_right, 0,
+            "top-right stencil=0 pixel untouched in packed R32_UINT RGB9E5 UAV"
+        );
+        assert_eq!(
+            e5_br, 0,
+            "bottom-right stencil=4 pixel untouched in packed R32_UINT RGB9E5 UAV"
+        );
         let e5_exp = ((e5_left >> 27) & 0x1f) as i32;
         let e5_scale = 2.0f32.powi(e5_exp - 15 - 9);
         let e5_rgb = [
@@ -2668,7 +3021,11 @@ mod tests {
             ((e5_left >> 9) & 0x1ff) as f32 * e5_scale,
             ((e5_left >> 18) & 0x1ff) as f32 * e5_scale,
         ];
-        assert_eq!(e5_rgb, [2.0, 4.0, 8.0], "packed-only R32_UINT RGB9E5 output exact");
+        assert_eq!(
+            e5_rgb,
+            [2.0, 4.0, 8.0],
+            "packed-only R32_UINT RGB9E5 output exact"
+        );
     }
 
     #[test]
@@ -2715,18 +3072,39 @@ mod tests {
         assert!(!context_needs_recreate(Some([1920, 1080]), [1920, 1080]));
         assert!(context_needs_recreate(Some([1920, 1080]), [2560, 1080]));
         assert!(context_needs_recreate(Some([1920, 1080]), [1920, 1440]));
-        assert_eq!(next_context_max_size(Some([1920, 1440]), [2560, 1080]), [2560, 1440]);
+        assert_eq!(
+            next_context_max_size(Some([1920, 1440]), [2560, 1080]),
+            [2560, 1440]
+        );
 
         assert!(is_permanent_unsupported_error("NO_PROVIDER"));
-        assert!(is_permanent_unsupported_error("ffxCreateContext failed: no provider (4)"));
-        assert!(is_permanent_unsupported_error("amd_fidelityfx_denoiser_dx12.dll missing"));
-        assert!(!is_permanent_unsupported_error("out of GPU memory (0x8007000e)"));
+        assert!(is_permanent_unsupported_error(
+            "ffxCreateContext failed: no provider (4)"
+        ));
+        assert!(is_permanent_unsupported_error(
+            "amd_fidelityfx_denoiser_dx12.dll missing"
+        ));
+        assert!(!is_permanent_unsupported_error(
+            "out of GPU memory (0x8007000e)"
+        ));
 
         let mut last = "";
-        assert!(should_log_fallback(&mut last, "camera view not yet captured"));
-        assert!(!should_log_fallback(&mut last, "camera view not yet captured"));
-        assert!(should_log_fallback(&mut last, "G-buffer guides not yet captured for render size"));
-        assert!(should_log_fallback(&mut last, "camera view not yet captured"));
+        assert!(should_log_fallback(
+            &mut last,
+            "camera view not yet captured"
+        ));
+        assert!(!should_log_fallback(
+            &mut last,
+            "camera view not yet captured"
+        ));
+        assert!(should_log_fallback(
+            &mut last,
+            "G-buffer guides not yet captured for render size"
+        ));
+        assert!(should_log_fallback(
+            &mut last,
+            "camera view not yet captured"
+        ));
     }
 
     #[test]
@@ -2799,7 +3177,8 @@ mod tests {
         fn new() -> Option<Self> {
             // SAFETY: enumerates hardware DXGI adapter and creates a D3D12 device + direct queue.
             unsafe {
-                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
                 let mut selected: Option<IDXGIAdapter1> = None;
                 let mut i = 0;
                 while let Ok(adapter) = factory.EnumAdapters1(i) {
@@ -2808,7 +3187,10 @@ mod tests {
                         && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
                     {
                         let name = String::from_utf16_lossy(&desc.Description);
-                        eprintln!("[ffx_pass gpu test] adapter: {}", name.trim_end_matches('\0'));
+                        eprintln!(
+                            "[ffx_pass gpu test] adapter: {}",
+                            name.trim_end_matches('\0')
+                        );
                         selected = Some(adapter);
                         break;
                     }
@@ -2824,11 +3206,19 @@ mod tests {
                     })
                     .ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                Some(Self { device, queue, fence, fence_value: 0 })
+                Some(Self {
+                    device,
+                    queue,
+                    fence,
+                    fence_value: 0,
+                })
             }
         }
 
-        fn run(&mut self, record: impl FnOnce(&ID3D12Device, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7)) {
+        fn run(
+            &mut self,
+            record: impl FnOnce(&ID3D12Device, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7),
+        ) {
             // SAFETY: creates transient allocator & command list, executes synchronously, and waits on fence.
             unsafe {
                 let alloc: ID3D12CommandAllocator = self
@@ -2839,19 +3229,27 @@ mod tests {
                     .device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                     .expect("CreateCommandList");
-                let list7: ID3D12GraphicsCommandList7 = list.cast().expect("ID3D12GraphicsCommandList7");
+                let list7: ID3D12GraphicsCommandList7 =
+                    list.cast().expect("ID3D12GraphicsCommandList7");
                 record(&self.device, &list, &list7);
                 list.Close().expect("command list close");
-                self.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                self.queue
+                    .ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 self.fence_value += 1;
                 let target = self.fence_value;
-                self.queue.Signal(&self.fence, target).expect("queue signal");
+                self.queue
+                    .Signal(&self.fence, target)
+                    .expect("queue signal");
                 let event = CreateEventW(None, false, false, None).expect("CreateEventW");
-                self.fence.SetEventOnCompletion(target, event).expect("SetEventOnCompletion");
+                self.fence
+                    .SetEventOnCompletion(target, event)
+                    .expect("SetEventOnCompletion");
                 let waited = WaitForSingleObject(event, 10_000);
                 CloseHandle(event).expect("CloseHandle");
                 assert_eq!(waited, WAIT_OBJECT_0, "GPU fence timed out");
-                self.device.GetDeviceRemovedReason().expect("device healthy");
+                self.device
+                    .GetDeviceRemovedReason()
+                    .expect("device healthy");
             }
         }
 
@@ -2864,7 +3262,10 @@ mod tests {
             final_state: D3D12_RESOURCE_STATES,
             raw_bytes: &[u8],
         ) -> ID3D12Resource {
-            assert_eq!(raw_bytes.len(), (size[0] as usize) * (size[1] as usize) * bpp);
+            assert_eq!(
+                raw_bytes.len(),
+                (size[0] as usize) * (size[1] as usize) * bpp
+            );
             let tex_desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: u64::from(size[0]),
@@ -2872,7 +3273,10 @@ mod tests {
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Flags: if allow_uav {
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
                 } else {
@@ -2917,7 +3321,10 @@ mod tests {
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                     ..Default::default()
                 };
@@ -2953,12 +3360,16 @@ mod tests {
                     let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::ManuallyDrop::new(Some(tex_clone.clone())),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
                     };
                     let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: footprint,
+                        },
                     };
                     list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
                     std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
@@ -3008,7 +3419,10 @@ mod tests {
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                     ..Default::default()
                 };
@@ -3038,12 +3452,16 @@ mod tests {
                     let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::ManuallyDrop::new(Some(rb_clone)),
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: footprint,
+                        },
                     };
                     let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::ManuallyDrop::new(Some(tex_clone.clone())),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
                     };
                     list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
                     std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
@@ -3141,14 +3559,18 @@ mod tests {
 
         let mut prev_depth_vals = vec![-5.0f32; count];
         prev_depth_vals[2] = -25.0; // pixel (2, 0) in previous frame
-        let prev_depth_bytes: Vec<u8> = prev_depth_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let prev_depth_bytes: Vec<u8> = prev_depth_vals
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
 
         let mut mv_pixels = vec![[0.0f32; 4]; count];
         mv_pixels[1] = [1.0, 0.0, 0.0, 0.0]; // +1 pixel in X (mv_scale = [1, 1], motion_size = [4, 4] -> +0.25 UV)
         mv_pixels[3] = [10.0, 0.0, 0.0, 0.0]; // OOB UV (+2.5)
 
-        let mut gi_bytes = vec![4u8; count];
-        gi_bytes[2] = 0; // non-RT pixel at (2, 0)
+        let mut gi_bytes = vec![2u8; count]; // active reflective opaque (`!= 0 && (& 4) == 0`)
+        gi_bytes[2] = 0; // sky pixel at (2, 0)
+        gi_bytes[6] = 6; // bit 2 excluded pixel at (2, 1)
 
         let n0 = [0.0f32, 0.0, 1.0];
         let n1 = [-0.6f32, 0.0, -0.8];
@@ -3181,7 +3603,14 @@ mod tests {
         let hit_bytes: Vec<u8> = hit_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
 
         let srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        let hw_depth = gpu.upload_tex2d(render, DXGI_FORMAT_R32_FLOAT, 4, false, srv_state, &depth_bytes);
+        let hw_depth = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R32_FLOAT,
+            4,
+            false,
+            srv_state,
+            &depth_bytes,
+        );
         let mv_tex = gpu.upload_tex2d(
             render,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -3191,8 +3620,22 @@ mod tests {
             &pack_rgba16f(&mv_pixels),
         );
         let gi_tex = gpu.upload_tex2d(render, DXGI_FORMAT_R8_UINT, 1, false, srv_state, &gi_bytes);
-        let gbuf_n = gpu.upload_tex2d(render, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false, srv_state, &rt1_bytes);
-        let gbuf_s = gpu.upload_tex2d(render, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false, srv_state, &rt2_bytes);
+        let gbuf_n = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            false,
+            srv_state,
+            &rt1_bytes,
+        );
+        let gbuf_s = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            false,
+            srv_state,
+            &rt2_bytes,
+        );
         let raw_rad = gpu.upload_tex2d(
             render,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -3201,7 +3644,14 @@ mod tests {
             srv_state,
             &pack_rgba16f(&rad_pixels),
         );
-        let raw_hit = gpu.upload_tex2d(render, DXGI_FORMAT_R32_FLOAT, 4, false, srv_state, &hit_bytes);
+        let raw_hit = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R32_FLOAT,
+            4,
+            false,
+            srv_state,
+            &hit_bytes,
+        );
 
         let mut pool = GuidePool::new(&gpu.device, render, false).expect("create GuidePool");
         pool.linear_depth[0] = gpu.upload_tex2d(
@@ -3251,7 +3701,8 @@ mod tests {
             &pack_rgba16f(&denoised_pixels),
         );
 
-        let heap = create_shader_visible_heap(&gpu.device, VIEWS_PER_DISPATCH).expect("descriptor heap");
+        let heap =
+            create_shader_visible_heap(&gpu.device, VIEWS_PER_DISPATCH).expect("descriptor heap");
         let prep_table = write_prepare_descriptors(
             &gpu.device,
             &heap,
@@ -3281,7 +3732,10 @@ mod tests {
                 gi_flags: (&gi_tex, DXGI_FORMAT_R8_UINT, 0),
                 out_written: Some((&out_written, DXGI_FORMAT_R16G16B16A16_FLOAT)),
                 out_history: Some((&out_history, DXGI_FORMAT_R16G16B16A16_FLOAT)),
-                out_packed: Some((&out_packed, PackedUav::Float(DXGI_FORMAT_R16G16B16A16_FLOAT))),
+                out_packed: Some((
+                    &out_packed,
+                    PackedUav::Float(DXGI_FORMAT_R16G16B16A16_FLOAT),
+                )),
             },
         );
 
@@ -3331,18 +3785,38 @@ mod tests {
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
         assert!((depth_out[0] - (-4.0)).abs() < 1e-3, "got {}", depth_out[0]);
-        assert!((depth_out[1] - (-10.0)).abs() < 1e-3, "got {}", depth_out[1]);
-        assert!((depth_out[2] - (-20.0)).abs() < 1e-2, "got {}", depth_out[2]);
+        assert!(
+            (depth_out[1] - (-10.0)).abs() < 1e-3,
+            "got {}",
+            depth_out[1]
+        );
+        assert!(
+            (depth_out[2] - (-20.0)).abs() < 1e-2,
+            "got {}",
+            depth_out[2]
+        );
         assert!((depth_out[3] - (-8.0)).abs() < 1e-3, "got {}", depth_out[3]);
 
         // 2. Verify 3D `motion_vectors` (`.rg` = UV delta, `.b` = `prev_z - curr_z`, `.a` = 0).
         let mv_out = unpack_rgba16f(&gpu.readback_tex2d(&pool.motion_vectors_3d, srv_state, 8));
         // Pixel 1: mv = +1 px / 4 = +0.25 UV -> samples prev pixel (2, 0) where prev_z = -25.0; curr_z = -10.0 -> delta = -15.0.
-        assert!((mv_out[1][0] - 0.25).abs() < 1e-3 && mv_out[1][1].abs() < 1e-3, "{:?}", mv_out[1]);
-        assert!((mv_out[1][2] - (-15.0)).abs() < 2e-2, "depth delta {:?}", mv_out[1]);
+        assert!(
+            (mv_out[1][0] - 0.25).abs() < 1e-3 && mv_out[1][1].abs() < 1e-3,
+            "{:?}",
+            mv_out[1]
+        );
+        assert!(
+            (mv_out[1][2] - (-15.0)).abs() < 2e-2,
+            "depth delta {:?}",
+            mv_out[1]
+        );
         assert_eq!(mv_out[1][3], 0.0);
         // Pixel 3: OOB motion vector (+2.5 UV) -> depth delta = 0.0.
-        assert!((mv_out[3][0] - 2.5).abs() < 1e-2 && mv_out[3][2].abs() < 1e-4, "{:?}", mv_out[3]);
+        assert!(
+            (mv_out[3][0] - 2.5).abs() < 1e-2 && mv_out[3][2].abs() < 1e-4,
+            "{:?}",
+            mv_out[3]
+        );
 
         // 3. Verify `EncodeOctahedronUNorm` + linear roughness in `R10G10B10A2_UNORM`.
         let nr_bytes = gpu.readback_tex2d(&pool.normals_rough, srv_state, 4);
@@ -3352,7 +3826,10 @@ mod tests {
             .collect();
         let nr0 = unpack_r10g10b10a2_unorm(nr_words[0]);
         let exp_oct0 = cpu_encode_octahedron_unorm(n0);
-        assert!((nr0[0] - exp_oct0[0]).abs() < 3e-3 && (nr0[1] - exp_oct0[1]).abs() < 3e-3, "{nr0:?}");
+        assert!(
+            (nr0[0] - exp_oct0[0]).abs() < 3e-3 && (nr0[1] - exp_oct0[1]).abs() < 3e-3,
+            "{nr0:?}"
+        );
         assert!((nr0[2] - 0.25).abs() < 5e-3 && nr0[3] == 0.0, "{nr0:?}");
 
         let nr1 = unpack_r10g10b10a2_unorm(nr_words[1]);
@@ -3365,18 +3842,27 @@ mod tests {
 
         // 4. Verify `specular_albedo` (`EnvBRDFApprox` > 1e-3 for glossy F0, clamped to 1e-3 for zero F0).
         let sa_out = unpack_rgba16f(&gpu.readback_tex2d(&pool.specular_albedo, srv_state, 8));
-        assert!(sa_out[0][0] > 0.04 && sa_out[0][3] == 1.0, "{:?}", sa_out[0]);
-        assert!((sa_out[2][0] - 1e-3).abs() < 1e-4, "1e-3 floor: {:?}", sa_out[2]);
+        assert!(
+            sa_out[0][0] > 0.04 && sa_out[0][3] == 1.0,
+            "{:?}",
+            sa_out[0]
+        );
+        assert!(
+            (sa_out[2][0] - 1e-3).abs() < 1e-4,
+            "1e-3 floor: {:?}",
+            sa_out[2]
+        );
 
         // 5. Verify `spec_signal_in` (radiance, `gi_flags & 4 == 0` mask, `65504.0` miss & clamp).
         let sig_out = unpack_rgba16f(&gpu.readback_tex2d(&pool.spec_signal_in, srv_state, 8));
         assert_eq!(sig_out[0], [1.5, 2.5, 3.5, 12.5]);
         assert_eq!(sig_out[1], [4.0, 5.0, 6.0, 65504.0]); // -1 miss -> 65504
         assert_eq!(sig_out[2], [0.0, 0.0, 0.0, 65504.0]); // gi_flags == 0 -> 0 rgb + 65504
+        assert_eq!(sig_out[6], [0.0, 0.0, 0.0, 65504.0]); // (gi_flags & 4) != 0 -> 0 rgb + 65504
         assert_eq!(sig_out[3][3], 65504.0); // 90000 -> clamped 65504
 
         // 6. Verify `DenoiseScatterOut` writes `float4(denoised.rgb, 1.0)` to all 3 UAVs where
-        // `(gi_flags & 4) != 0` and leaves pixel (2, 0) untouched!
+        // `gi != 0 && (gi & 4) == 0` and leaves pixels (2, 0) and (2, 1) untouched!
         for out_tex in [&out_written, &out_history, &out_packed] {
             let scattered = unpack_rgba16f(&gpu.readback_tex2d(
                 out_tex,
@@ -3385,7 +3871,16 @@ mod tests {
             ));
             assert_eq!(scattered[0], [10.0, 20.0, 30.0, 1.0]);
             assert_eq!(scattered[1], [11.0, 21.0, 31.0, 1.0]);
-            assert_eq!(scattered[2], [7.0, 8.0, 9.0, 0.5], "non-RT pixel must stay untouched");
+            assert_eq!(
+                scattered[2],
+                [7.0, 8.0, 9.0, 0.5],
+                "sky pixel must stay untouched"
+            );
+            assert_eq!(
+                scattered[6],
+                [7.0, 8.0, 9.0, 0.5],
+                "bit-2 excluded pixel must stay untouched"
+            );
             assert_eq!(scattered[3], [13.0, 23.0, 33.0, 1.0]);
         }
     }
@@ -3401,7 +3896,8 @@ mod tests {
         let half = [2u32, 2u32];
         let count = 16usize;
 
-        let proj = crate::dlss::view_to_clip([0.1, 100.0], std::f32::consts::FRAC_PI_2, 1.0, true).unwrap();
+        let proj = crate::dlss::view_to_clip([0.1, 100.0], std::f32::consts::FRAC_PI_2, 1.0, true)
+            .unwrap();
         let hw_depth_for = |d: f32| -> f32 { proj[3][2] / d - proj[2][2] };
         let identity = [
             [1.0, 0.0, 0.0, 0.0],
@@ -3432,7 +3928,14 @@ mod tests {
         ];
 
         let srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        let hw_depth = gpu.upload_tex2d(render, DXGI_FORMAT_R32_FLOAT, 4, false, srv_state, &depth_bytes);
+        let hw_depth = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R32_FLOAT,
+            4,
+            false,
+            srv_state,
+            &depth_bytes,
+        );
         let mv_tex = gpu.upload_tex2d(
             render,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -3441,12 +3944,28 @@ mod tests {
             srv_state,
             &pack_rgba16f(&vec![[0.5, -0.5, 0.0, 0.0]; count]),
         );
-        let gi_tex = gpu.upload_tex2d(render, DXGI_FORMAT_R8_UINT, 1, false, srv_state, &[4u8; 16]);
+        let gi_tex = gpu.upload_tex2d(render, DXGI_FORMAT_R8_UINT, 1, false, srv_state, &[1u8; 16]);
         let oct = encode_oct24_bytes([0.0, 0.0, 1.0]);
-        let rt1_bytes: Vec<u8> = (0..count).flat_map(|_| [128u8, oct[0], oct[1], oct[2]]).collect();
+        let rt1_bytes: Vec<u8> = (0..count)
+            .flat_map(|_| [128u8, oct[0], oct[1], oct[2]])
+            .collect();
         let rt2_bytes: Vec<u8> = (0..count).flat_map(|_| [128u8, 128, 128, 255]).collect();
-        let gbuf_n = gpu.upload_tex2d(render, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false, srv_state, &rt1_bytes);
-        let gbuf_s = gpu.upload_tex2d(render, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false, srv_state, &rt2_bytes);
+        let gbuf_n = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            false,
+            srv_state,
+            &rt1_bytes,
+        );
+        let gbuf_s = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            false,
+            srv_state,
+            &rt2_bytes,
+        );
         let raw_rad_half = gpu.upload_tex2d(
             half,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -3513,6 +4032,10 @@ mod tests {
         assert_eq!(sig_out[4 + 1], [0.0, 0.0, 20.0, 65504.0]);
 
         let mv_out = unpack_rgba16f(&gpu.readback_tex2d(&pool.motion_vectors_3d, srv_state, 8));
-        assert_eq!(mv_out[4 + 1][2], 0.0, "reset frame must zero .b depth delta");
+        assert_eq!(
+            mv_out[4 + 1][2],
+            0.0,
+            "reset frame must zero .b depth delta"
+        );
     }
 }
