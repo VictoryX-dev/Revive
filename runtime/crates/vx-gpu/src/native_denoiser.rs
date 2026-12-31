@@ -50,6 +50,7 @@ pub(crate) struct TemporalInputs {
     pub out_written: usize,
     pub out_history: usize,
     pub out_packed: usize,
+    pub out_packed_uav_fmt: i32,
 }
 
 /// Settings override (`settings.ini` / F10 `ray_regeneration`):
@@ -286,6 +287,7 @@ mod tests {
             out_written: 0,
             out_history: 0,
             out_packed: 0,
+            out_packed_uav_fmt: 0,
         };
         assert_eq!(dummy_inputs.list_key, 0xDEAD_BEEF);
         if let Some(host) = crate::host::host()

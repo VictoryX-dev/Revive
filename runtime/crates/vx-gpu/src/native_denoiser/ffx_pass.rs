@@ -28,9 +28,17 @@ const PREPARE_SRVS: u32 = 8;
 const PREPARE_UAVS: u32 = 5;
 const PREPARE_VIEWS: u32 = PREPARE_SRVS + PREPARE_UAVS;
 const SCATTER_SRVS: u32 = 2;
-const SCATTER_UAVS: u32 = 3;
+const SCATTER_UAVS: u32 = 4;
 const SCATTER_VIEWS: u32 = SCATTER_SRVS + SCATTER_UAVS;
 const VIEWS_PER_DISPATCH: u32 = PREPARE_VIEWS + SCATTER_VIEWS;
+
+const SCATTER_FLAG_WRITE_WRITTEN: u32 = 1 << 0;
+const SCATTER_FLAG_WRITE_HISTORY: u32 = 1 << 1;
+const SCATTER_FLAG_GI_CHANNEL_Y: u32 = 1 << 2;
+const SCATTER_FLAG_PACKED_FLOAT: u32 = 1 << 3;
+const SCATTER_FLAG_PACKED_RGB9E5: u32 = 1 << 4;
+const SCATTER_FLAG_PACKED_F16X4_U32X2: u32 = 1 << 5;
+const SCATTER_FLAG_PACKED_F16X4_U16X4: u32 = 1 << 6;
 
 const RING_INITIAL_SLOTS: usize = 8;
 const RING_MAX_SLOTS: usize = 48;
@@ -387,7 +395,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 const SCATTER_HLSL: &str = r#"
-#define SCATTER_RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=3))"
+#define SCATTER_RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=4))"
 cbuffer ScatterConstants : register(b0) {
     uint width;
     uint height;
@@ -398,9 +406,27 @@ cbuffer ScatterConstants : register(b0) {
 Texture2D<float4> denoised_tex : register(t0);
 Texture2D<uint4>  gi_flags_tex : register(t1);
 
-RWTexture2D<float4> out_written_uav : register(u0);
-RWTexture2D<float4> out_history_uav : register(u1);
-RWTexture2D<float4> out_packed_uav  : register(u2);
+RWTexture2D<float4> out_written_uav  : register(u0);
+RWTexture2D<float4> out_history_uav  : register(u1);
+RWTexture2D<float4> out_packed_f_uav : register(u2);
+RWTexture2D<uint4>  out_packed_u_uav : register(u3);
+
+uint pack_rgb9e5(float3 rgb_in) {
+    float3 rgb = clamp(rgb_in, 0.0f, 65408.0f);
+    float max_c = max(rgb.x, max(rgb.y, rgb.z));
+    if (max_c < 2.98023224e-8f) {
+        return 0u;
+    }
+    int exp_shared = max(-16, int(floor(log2(max_c)))) + 1 + 15;
+    float denom = exp2(float(exp_shared - 15 - 9));
+    int max_m = int(floor(max_c / denom + 0.5f));
+    if (max_m == 512) {
+        denom *= 2.0f;
+        exp_shared += 1;
+    }
+    uint3 m = uint3(clamp(floor(rgb / denom + 0.5f), 0.0f, 511.0f));
+    return (uint(exp_shared & 31) << 27u) | (m.z << 18u) | (m.y << 9u) | m.x;
+}
 
 [RootSignature(SCATTER_RS)]
 [numthreads(8, 8, 1)]
@@ -416,12 +442,27 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 rgb = denoised_tex[id.xy].rgb;
     float3 safe_rgb = all(isfinite(rgb)) ? max(rgb, 0.0) : float3(0.0, 0.0, 0.0);
     float4 out_val = float4(safe_rgb, 1.0);
-    out_written_uav[id.xy] = out_val;
     if ((flags & 1u) != 0u) {
-        out_history_uav[id.xy] = out_val;
+        out_written_uav[id.xy] = out_val;
     }
     if ((flags & 2u) != 0u) {
-        out_packed_uav[id.xy] = out_val;
+        out_history_uav[id.xy] = out_val;
+    }
+    if ((flags & 8u) != 0u) {
+        out_packed_f_uav[id.xy] = out_val;
+    } else if ((flags & 16u) != 0u) {
+        out_packed_u_uav[id.xy] = uint4(pack_rgb9e5(safe_rgb), 0u, 0u, 0u);
+    } else if ((flags & 32u) != 0u) {
+        uint lo = f32tof16(out_val.x) | (f32tof16(out_val.y) << 16u);
+        uint hi = f32tof16(out_val.z) | (f32tof16(out_val.w) << 16u);
+        out_packed_u_uav[id.xy] = uint4(lo, hi, 0u, 0u);
+    } else if ((flags & 64u) != 0u) {
+        out_packed_u_uav[id.xy] = uint4(
+            f32tof16(out_val.x),
+            f32tof16(out_val.y),
+            f32tof16(out_val.z),
+            f32tof16(out_val.w)
+        );
     }
 }
 "#;
@@ -991,6 +1032,26 @@ fn resolve_uint_srv_format(fmt: DXGI_FORMAT) -> Option<(DXGI_FORMAT, u32, bool)>
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackedUav {
+    Float(DXGI_FORMAT),
+    Rgb9e5,
+    F16x4U32x2,
+    F16x4U16x4,
+}
+
+impl PackedUav {
+    #[inline]
+    const fn flag_bit(self) -> u32 {
+        match self {
+            Self::Float(_) => SCATTER_FLAG_PACKED_FLOAT,
+            Self::Rgb9e5 => SCATTER_FLAG_PACKED_RGB9E5,
+            Self::F16x4U32x2 => SCATTER_FLAG_PACKED_F16X4_U32X2,
+            Self::F16x4U16x4 => SCATTER_FLAG_PACKED_F16X4_U16X4,
+        }
+    }
+}
+
 fn resolve_float_uav_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match fmt {
         DXGI_FORMAT_R32G32B32A32_FLOAT
@@ -1019,6 +1080,34 @@ fn resolve_float_uav_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         DXGI_FORMAT_R16_TYPELESS => Some(DXGI_FORMAT_R16_FLOAT),
         _ => None,
     }
+}
+
+fn resolve_packed_uav_format(this: This, res_fmt: DXGI_FORMAT, asked_raw: i32) -> Option<PackedUav> {
+    let classify = |fmt: DXGI_FORMAT| -> Option<PackedUav> {
+        match fmt {
+            DXGI_FORMAT_R32_UINT => Some(PackedUav::Rgb9e5),
+            DXGI_FORMAT_R32G32_UINT => Some(PackedUav::F16x4U32x2),
+            DXGI_FORMAT_R16G16B16A16_UINT => Some(PackedUav::F16x4U16x4),
+            other => resolve_float_uav_format(other).map(PackedUav::Float),
+        }
+    };
+    if asked_raw > 0 {
+        let asked = DXGI_FORMAT(asked_raw);
+        let compatible = asked == res_fmt
+            || crate::resource::family(asked.0 as u32) == crate::resource::family(res_fmt.0 as u32)
+            || crate::resource::target_format(asked.0 as u32) == res_fmt.0 as u32;
+        if compatible && let Some(p) = classify(asked) {
+            return Some(p);
+        }
+    }
+    if is_typeless_format(res_fmt)
+        && !this.is_null()
+        && let Some(vf) = crate::resource::view_format(this)
+        && let Some(p) = classify(DXGI_FORMAT(vf as i32))
+    {
+        return Some(p);
+    }
+    classify(res_fmt)
 }
 
 // ---- Enhanced Barrier Helpers ----
@@ -1222,9 +1311,9 @@ impl PrepareParams {
 struct ScatterResources<'a> {
     spec_signal_out: &'a ID3D12Resource,
     gi_flags: (&'a ID3D12Resource, DXGI_FORMAT, u32),
-    out_written: (&'a ID3D12Resource, DXGI_FORMAT),
+    out_written: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
     out_history: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
-    out_packed: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
+    out_packed: Option<(&'a ID3D12Resource, PackedUav)>,
 }
 
 fn srv_2d_desc(format: DXGI_FORMAT, plane_slice: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1323,7 +1412,7 @@ fn write_scatter_descriptors(
     base_descriptor_index: usize,
     res: &ScatterResources<'_>,
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-    // SAFETY: writing 5 contiguous CBV/SRV/UAV descriptors into an idle slot of `heap`.
+    // SAFETY: writing 6 contiguous CBV/SRV/UAV descriptors into an idle slot of `heap`.
     unsafe {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let cpu_base = heap.GetCPUDescriptorHandleForHeapStart().ptr + base_descriptor_index * step;
@@ -1341,12 +1430,17 @@ fn write_scatter_descriptors(
             at(1),
         );
 
-        device.CreateUnorderedAccessView(
-            res.out_written.0,
-            None,
-            Some(&uav_2d_desc(res.out_written.1)),
-            at(2),
-        );
+        match res.out_written {
+            Some((tex, fmt)) => {
+                device.CreateUnorderedAccessView(tex, None, Some(&uav_2d_desc(fmt)), at(2));
+            }
+            None => device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None,
+                Some(&uav_2d_desc(DXGI_FORMAT_R32_FLOAT)),
+                at(2),
+            ),
+        }
         match res.out_history {
             Some((tex, fmt)) => device.CreateUnorderedAccessView(tex, None, Some(&uav_2d_desc(fmt)), at(3)),
             None => device.CreateUnorderedAccessView(
@@ -1357,13 +1451,71 @@ fn write_scatter_descriptors(
             ),
         }
         match res.out_packed {
-            Some((tex, fmt)) => device.CreateUnorderedAccessView(tex, None, Some(&uav_2d_desc(fmt)), at(4)),
-            None => device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None,
-                Some(&uav_2d_desc(DXGI_FORMAT_R32_FLOAT)),
-                at(4),
-            ),
+            Some((tex, PackedUav::Float(fmt))) => {
+                device.CreateUnorderedAccessView(tex, None, Some(&uav_2d_desc(fmt)), at(4));
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32_UINT)),
+                    at(5),
+                );
+            }
+            Some((tex, PackedUav::Rgb9e5)) => {
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32_FLOAT)),
+                    at(4),
+                );
+                device.CreateUnorderedAccessView(
+                    tex,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32_UINT)),
+                    at(5),
+                );
+            }
+            Some((tex, PackedUav::F16x4U32x2)) => {
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32_FLOAT)),
+                    at(4),
+                );
+                device.CreateUnorderedAccessView(
+                    tex,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32G32_UINT)),
+                    at(5),
+                );
+            }
+            Some((tex, PackedUav::F16x4U16x4)) => {
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32_FLOAT)),
+                    at(4),
+                );
+                device.CreateUnorderedAccessView(
+                    tex,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R16G16B16A16_UINT)),
+                    at(5),
+                );
+            }
+            None => {
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32_FLOAT)),
+                    at(4),
+                );
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None,
+                    Some(&uav_2d_desc(DXGI_FORMAT_R32_UINT)),
+                    at(5),
+                );
+            }
         }
 
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base }
@@ -1389,19 +1541,37 @@ fn dispatch_prepare(
     }
 }
 
+#[inline]
+fn build_scatter_flags(
+    write_written: bool,
+    write_history: bool,
+    packed: Option<PackedUav>,
+    gi_channel_y: bool,
+) -> u32 {
+    let mut flags = 0u32;
+    if write_written {
+        flags |= SCATTER_FLAG_WRITE_WRITTEN;
+    }
+    if write_history {
+        flags |= SCATTER_FLAG_WRITE_HISTORY;
+    }
+    if gi_channel_y {
+        flags |= SCATTER_FLAG_GI_CHANNEL_Y;
+    }
+    if let Some(p) = packed {
+        flags |= p.flag_bit();
+    }
+    flags
+}
+
 fn dispatch_scatter(
     cmd_list: &ID3D12GraphicsCommandList,
     heap: &ID3D12DescriptorHeap,
     table: D3D12_GPU_DESCRIPTOR_HANDLE,
     pass: &ComputePass,
     render: [u32; 2],
-    write_history: bool,
-    write_packed: bool,
-    gi_channel_y: bool,
+    flags: u32,
 ) {
-    let flags = u32::from(write_history)
-        | (u32::from(write_packed) << 1)
-        | (u32::from(gi_channel_y) << 2);
     let words = [render[0], render[1], flags, 0];
     // SAFETY: open command list, live shader-visible descriptor heap (rebound after FFX dispatch),
     // root signature, and PSO.
@@ -1485,39 +1655,13 @@ pub(super) fn record_ffx_reflections(
         return Err(note_fallback("host D3D12 device unavailable"));
     };
 
-    // Resolve and validate required outputs BEFORE mutating `list` or any texture.
-    let Some(out_written) = resolve_title_tex(inputs.out_written) else {
-        return Err(note_fallback("out_written texture missing"));
-    };
-    if !out_written.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        || [out_written.desc.Width as u32, out_written.desc.Height] != render
-    {
-        return Err(note_fallback("out_written texture size or UAV flags mismatch"));
-    }
-    let Some(out_written_fmt) = resolve_float_uav_format(out_written.desc.Format) else {
-        return Err(note_fallback("out_written texture format unsupported for UAV"));
-    };
-
-    let out_history = if inputs.out_history != 0 {
-        let Some(tex) = resolve_title_tex(inputs.out_history) else {
-            return Err(note_fallback("out_history texture missing"));
-        };
-        if !tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-            || [tex.desc.Width as u32, tex.desc.Height] != render
-        {
-            return Err(note_fallback("out_history texture size or UAV flags mismatch"));
-        }
-        let Some(fmt) = resolve_float_uav_format(tex.desc.Format) else {
-            return Err(note_fallback("out_history texture format unsupported for UAV"));
-        };
-        Some((tex, fmt))
-    } else {
-        None
-    };
-
-    // `out_packed` is optional: write only when non-zero and resolving to a matching 2D float UAV.
-    let out_packed = (inputs.out_packed != 0)
-        .then(|| resolve_title_tex(inputs.out_packed))
+    // Resolve and validate outputs BEFORE mutating `list` or any texture.
+    // Retail temporal resolves select between unpacked float `out_written` (`cbuffer[42].x == 0`)
+    // and packed `RGB9E5` `R32_UINT` / `F16x4` / float `out_packed` (`cbuffer[42].x != 0`, leaving
+    // `out_written` unbound); meanwhile `out_history` is an internal `R16_UINT` sample-count UAV
+    // when non-float and must never block interception.
+    let out_written = (inputs.out_written != 0)
+        .then(|| resolve_title_tex(inputs.out_written))
         .flatten()
         .and_then(|tex| {
             let valid = tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
@@ -1528,6 +1672,38 @@ pub(super) fn record_ffx_reflections(
             let fmt = resolve_float_uav_format(tex.desc.Format)?;
             Some((tex, fmt))
         });
+
+    let out_history = (inputs.out_history != 0)
+        .then(|| resolve_title_tex(inputs.out_history))
+        .flatten()
+        .and_then(|tex| {
+            let valid = tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                && [tex.desc.Width as u32, tex.desc.Height] == render;
+            if !valid {
+                return None;
+            }
+            let fmt = resolve_float_uav_format(tex.desc.Format)?;
+            Some((tex, fmt))
+        });
+
+    let out_packed = (inputs.out_packed != 0)
+        .then(|| resolve_title_tex(inputs.out_packed))
+        .flatten()
+        .and_then(|tex| {
+            let valid = tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                && [tex.desc.Width as u32, tex.desc.Height] == render;
+            if !valid {
+                return None;
+            }
+            let packed = resolve_packed_uav_format(tex.this, tex.desc.Format, inputs.out_packed_uav_fmt)?;
+            Some((tex, packed))
+        });
+
+    if out_written.is_none() && out_packed.is_none() {
+        return Err(note_fallback(
+            "temporal reflection output UAV missing or unsupported format",
+        ));
+    }
 
     // Resolve required title SRV inputs.
     let Some(hw_depth) = resolve_title_tex(inputs.hw_depth) else {
@@ -1757,7 +1933,9 @@ pub(super) fn record_ffx_reflections(
         return Err(note_fallback(why));
     }
 
-    let written_raw = out_written.host.texture.as_raw() as usize;
+    let written_raw = out_written
+        .as_ref()
+        .map_or(0, |(t, _)| t.host.texture.as_raw() as usize);
     let history_distinct = out_history
         .as_ref()
         .filter(|(t, _)| t.host.texture.as_raw() as usize != written_raw);
@@ -1766,6 +1944,10 @@ pub(super) fn record_ffx_reflections(
         let raw = t.host.texture.as_raw() as usize;
         raw != written_raw && raw != history_raw
     });
+    if out_written.is_none() && packed_distinct.is_none() {
+        drop(rt);
+        return Err(note_fallback("no distinct reflection output UAV bound"));
+    }
 
     let mut scatter_seen = SmallVec::<[usize; 10]>::new();
     let mut scatter_title_before = SmallVec::<[Texture; 10]>::new();
@@ -1781,13 +1963,15 @@ pub(super) fn record_ffx_reflections(
         drop(rt);
         return Err(note_fallback(why));
     }
-    if let Err(why) = maybe_bracket_title_uav(
-        list,
-        &out_written.host,
-        &mut scatter_seen,
-        &mut scatter_title_before,
-        &mut scatter_title_after,
-    ) {
+    if let Some((t, _)) = &out_written
+        && let Err(why) = maybe_bracket_title_uav(
+            list,
+            &t.host,
+            &mut scatter_seen,
+            &mut scatter_title_before,
+            &mut scatter_title_after,
+        )
+    {
         drop(rt);
         return Err(note_fallback(why));
     }
@@ -1846,9 +2030,9 @@ pub(super) fn record_ffx_reflections(
         let scat_res = ScatterResources {
             spec_signal_out: &pool.spec_signal_out,
             gi_flags: (&gi_flags.host.texture, gi_fmt, gi_plane),
-            out_written: (&out_written.host.texture, out_written_fmt),
+            out_written: out_written.as_ref().map(|(t, f)| (&t.host.texture, *f)),
             out_history: history_distinct.map(|(t, f)| (&t.host.texture, *f)),
-            out_packed: packed_distinct.map(|(t, f)| (&t.host.texture, *f)),
+            out_packed: packed_distinct.map(|(t, p)| (&t.host.texture, *p)),
         };
         let s_table = write_scatter_descriptors(
             &host.device,
@@ -1979,7 +2163,9 @@ pub(super) fn record_ffx_reflections(
     drop(rt);
 
     // ---- Step C: `DenoiseScatterOut` ----
-    list.uses(out_written.this, &out_written.host, LEGACY_UAV);
+    if let Some((t, _)) = &out_written {
+        list.uses(t.this, &t.host, LEGACY_UAV);
+    }
     if let Some((t, _)) = history_distinct {
         list.uses(t.this, &t.host, LEGACY_UAV);
     }
@@ -1995,15 +2181,19 @@ pub(super) fn record_ffx_reflections(
     }
     record_textures7(&list.list7, &step_c_before);
 
+    let scatter_flags = build_scatter_flags(
+        out_written.is_some(),
+        history_distinct.is_some(),
+        packed_distinct.map(|(_, p)| *p),
+        gi_channel_y,
+    );
     dispatch_scatter(
         &list.list,
         &heap,
         scatter_table,
         &pipelines.scatter,
         render,
-        history_distinct.is_some(),
-        packed_distinct.is_some(),
-        gi_channel_y,
+        scatter_flags,
     );
 
     if !scatter_title_after.is_empty() {
@@ -2033,7 +2223,9 @@ pub(super) fn record_ffx_reflections(
     }
     held_textures.push(gbuf_normals_tex);
     held_textures.push(gbuf_specular_tex);
-    held_textures.push(out_written.host);
+    if let Some((w, _)) = out_written {
+        held_textures.push(w.host);
+    }
     if let Some((h, _)) = out_history {
         held_textures.push(h.host);
     }
@@ -2342,13 +2534,22 @@ mod tests {
             &vec![0u8; count * 4],
         );
 
+        let out_rgb9e5 = gpu.upload_tex2d(
+            render,
+            DXGI_FORMAT_R32_UINT,
+            4,
+            true,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &vec![0u8; count * 4],
+        );
+
         let depth_fmt = resolve_depth_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R32G8X24_TYPELESS).unwrap();
         let (gi_fmt, gi_plane, gi_channel_y) = resolve_uint_srv_format(DXGI_FORMAT_R32G8X24_TYPELESS).unwrap();
         assert_eq!((gi_plane, gi_channel_y), (1, true));
         let gbuf_n_fmt = resolve_float_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R8G8B8A8_TYPELESS, true).unwrap();
         let gbuf_s_fmt = resolve_float_srv_format(std::ptr::null_mut(), DXGI_FORMAT_R8G8B8A8_TYPELESS, true).unwrap();
 
-        let heap = create_shader_visible_heap(&gpu.device, VIEWS_PER_DISPATCH).expect("heap");
+        let heap = create_shader_visible_heap(&gpu.device, VIEWS_PER_DISPATCH + SCATTER_VIEWS).expect("heap");
         let prep_table = write_prepare_descriptors(
             &gpu.device,
             &heap,
@@ -2376,9 +2577,22 @@ mod tests {
             &ScatterResources {
                 spec_signal_out: &pool.spec_signal_out,
                 gi_flags: (&ds_tex, gi_fmt, gi_plane),
-                out_written: (&out_r11g11b10, DXGI_FORMAT_R11G11B10_FLOAT),
+                out_written: Some((&out_r11g11b10, DXGI_FORMAT_R11G11B10_FLOAT)),
                 out_history: None,
                 out_packed: None,
+            },
+        );
+        // Packed-only (`out_written == None`, `out_packed == Some(Rgb9e5)`) matching `cbuffer[42].x != 0`:
+        let packed_only_table = write_scatter_descriptors(
+            &gpu.device,
+            &heap,
+            VIEWS_PER_DISPATCH as usize,
+            &ScatterResources {
+                spec_signal_out: &pool.spec_signal_out,
+                gi_flags: (&ds_tex, gi_fmt, gi_plane),
+                out_written: None,
+                out_history: None,
+                out_packed: Some((&out_rgb9e5, PackedUav::Rgb9e5)),
             },
         );
 
@@ -2411,7 +2625,22 @@ mod tests {
             record_textures7(list7, &to_uav);
             dispatch_prepare(list, &heap, prep_table, &pipelines.prepare, prep_params);
             record_textures7(list7, &to_srv);
-            dispatch_scatter(list, &heap, scat_table, &pipelines.scatter, render, false, false, gi_channel_y);
+            dispatch_scatter(
+                list,
+                &heap,
+                scat_table,
+                &pipelines.scatter,
+                render,
+                build_scatter_flags(true, false, None, gi_channel_y),
+            );
+            dispatch_scatter(
+                list,
+                &heap,
+                packed_only_table,
+                &pipelines.scatter,
+                render,
+                build_scatter_flags(false, false, Some(PackedUav::Rgb9e5), gi_channel_y),
+            );
         });
 
         let depth_out_bytes = gpu.readback_tex2d(&pool.linear_depth[1], srv_state, 4);
@@ -2427,6 +2656,19 @@ mod tests {
         let right_word = u32::from_le_bytes(r11_bytes[12..16].try_into().unwrap());
         assert_ne!(left_word, 0, "left RT pixel written to R11G11B10F UAV");
         assert_eq!(right_word, 0, "right non-RT pixel untouched in R11G11B10F UAV");
+
+        let e5_bytes = gpu.readback_tex2d(&out_rgb9e5, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+        let e5_left = u32::from_le_bytes(e5_bytes[0..4].try_into().unwrap());
+        let e5_right = u32::from_le_bytes(e5_bytes[12..16].try_into().unwrap());
+        assert_eq!(e5_right, 0, "right non-RT pixel untouched in packed R32_UINT RGB9E5 UAV");
+        let e5_exp = ((e5_left >> 27) & 0x1f) as i32;
+        let e5_scale = 2.0f32.powi(e5_exp - 15 - 9);
+        let e5_rgb = [
+            (e5_left & 0x1ff) as f32 * e5_scale,
+            ((e5_left >> 9) & 0x1ff) as f32 * e5_scale,
+            ((e5_left >> 18) & 0x1ff) as f32 * e5_scale,
+        ];
+        assert_eq!(e5_rgb, [2.0, 4.0, 8.0], "packed-only R32_UINT RGB9E5 output exact");
     }
 
     #[test]
@@ -2518,6 +2760,30 @@ mod tests {
             Some(DXGI_FORMAT_R11G11B10_FLOAT)
         );
         assert_eq!(resolve_float_uav_format(DXGI_FORMAT_R32_UINT), None);
+        assert_eq!(
+            resolve_packed_uav_format(std::ptr::null_mut(), DXGI_FORMAT_R32_UINT, 0),
+            Some(PackedUav::Rgb9e5)
+        );
+        assert_eq!(
+            resolve_packed_uav_format(
+                std::ptr::null_mut(),
+                DXGI_FORMAT_R32_TYPELESS,
+                DXGI_FORMAT_R32_UINT.0,
+            ),
+            Some(PackedUav::Rgb9e5)
+        );
+        assert_eq!(
+            resolve_packed_uav_format(std::ptr::null_mut(), DXGI_FORMAT_R32G32_UINT, 0),
+            Some(PackedUav::F16x4U32x2)
+        );
+        assert_eq!(
+            resolve_packed_uav_format(std::ptr::null_mut(), DXGI_FORMAT_R16G16B16A16_UINT, 0),
+            Some(PackedUav::F16x4U16x4)
+        );
+        assert_eq!(
+            resolve_packed_uav_format(std::ptr::null_mut(), DXGI_FORMAT_R11G11B10_FLOAT, 0),
+            Some(PackedUav::Float(DXGI_FORMAT_R11G11B10_FLOAT))
+        );
     }
 
     // ---- Real D3D12 Hardware Compute Shader Harness (RX 9070 XT) ----
@@ -3013,9 +3279,9 @@ mod tests {
             &ScatterResources {
                 spec_signal_out: &pool.spec_signal_out,
                 gi_flags: (&gi_tex, DXGI_FORMAT_R8_UINT, 0),
-                out_written: (&out_written, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                out_written: Some((&out_written, DXGI_FORMAT_R16G16B16A16_FLOAT)),
                 out_history: Some((&out_history, DXGI_FORMAT_R16G16B16A16_FLOAT)),
-                out_packed: Some((&out_packed, DXGI_FORMAT_R16G16B16A16_FLOAT)),
+                out_packed: Some((&out_packed, PackedUav::Float(DXGI_FORMAT_R16G16B16A16_FLOAT))),
             },
         );
 
@@ -3043,7 +3309,19 @@ mod tests {
             record_textures7(list7, &to_uav);
             dispatch_prepare(list, &heap, prep_table, &pipelines.prepare, prep_params);
             record_textures7(list7, &to_srv);
-            dispatch_scatter(list, &heap, scat_table, &pipelines.scatter, render, true, true, false);
+            dispatch_scatter(
+                list,
+                &heap,
+                scat_table,
+                &pipelines.scatter,
+                render,
+                build_scatter_flags(
+                    true,
+                    true,
+                    Some(PackedUav::Float(DXGI_FORMAT_R16G16B16A16_FLOAT)),
+                    false,
+                ),
+            );
         });
 
         // 1. Verify signed view-space `linear_depth` (`pView.z = -d`).
