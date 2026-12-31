@@ -298,3 +298,98 @@ caches. It prints aggregate counts and byte totals without file names or
 shader contents. A cache without supported records produces an error.
 See [pixel shader input signatures](../../../docs/cache-benchmarks.md#pixel-shader-input-signatures)
 for how to interpret the counts.
+
+## Test compute shader profiles on a local capture
+
+Use Python 3.9 or later and run these commands from this directory. Ranking
+only reads a completed `orbit.toml` capture with matching `.log`, `.out`,
+`.csv` and `.tsv` files. Record it with `REVIVE_CARD_TIMES=1` and set
+`REVIVE_CARD_TIMES_FILE` to the TSV path. The probe must have warm caches,
+the native 2560×1440 route, a 120 FPS clock and cap, no dropped draws and
+no pipeline blocking during movement.
+
+```powershell
+$probe = 'E:\Trials\reference\orbit.log'
+python -B shader_tune.py $probe --limit 8
+```
+
+The list ranks compute work on the graphics queue by GPU milliseconds per
+frame. The shortlist excludes replacements and requires at least five
+complete sampling windows with the shader present in every window. GPU
+time spent on a shader is an upper bound on the savings from that shader.
+
+Screening and gameplay currently target Windows with an RX 9070 XT. Use a
+trusted runtime bundle matching the source checkout, a populated local
+cache and a repeatable save. Keep the release DXC version fixed for any
+runtime rebuilds. Close the game first. Each output directory
+must be new and outside the checkout and live data and cache directories.
+
+```powershell
+$tools = python -B build_tuner.py | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Tuner build failed' }
+$params = @($probe, '--runtime', 'E:\Runtime\revive-runtime.exe',
+            '--source', "$env:LOCALAPPDATA\ReVIve",
+            '--extract', $tools.extract, '--harness', $tools.harness)
+python -B shader_tune.py @params --out E:\Trials\screen-01
+```
+
+This extracts selected programs from the local pipeline cache and runs
+each variant in a separate WARP software-renderer process. The comparison
+requires changed bytecode and repeatable, bit-identical output with writes
+across eight synthetic inputs. These samples cannot prove visual equivalence
+in every scene. A crash, timeout or missing proof ends testing for that
+shader. Use `--exhaustive` to continue after insufficient writes. Screening
+alone never launches the game.
+
+```powershell
+$game = 'E:\Title\game.exe'
+python -B shader_tune.py @params --game $game --search --cache E:\Trials\decisions --out E:\Trials\search-01
+```
+
+Allow space for two copies of the cache, private save snapshots, temporary
+shader dumps and logs. A normal exit or handled failure removes the scratch
+data. Keep the remaining evidence local. Logs can contain machine paths.
+
+* The default trial takes the first passing profile for the highest-cost
+  eligible shader. Use `--shader 26b8bbb2e7ae4dc6` to target a specific
+  hash from your list. Use `--choice 2` for the second passing profile,
+  `--search` to measure all passing profiles for one shader, or `--width 2`
+  to test two shaders together as one group.
+* Each profile or group gets two warmups and at least three measured pairs
+  (AB, BA, AB). A is the original translation. Only B gets process-local
+  overrides. Both use Series X, full textures, FSR native, Ray Regeneration,
+  frame generation off and separate compute. Both disable the shader pack
+  because overrides change its compatibility key. Loose replacements stay
+  in place. Warmup checks the original program and independently reproduces
+  both in-game DXIL binaries byte for byte before timing.
+* Warmups can expose different graphics pipelines. The tuner gives both
+  private caches the same list of drawn pipeline keys before timing and
+  records the counts in `residency.json`. Compiled shaders, driver blobs
+  and pipeline descriptions remain private to each arm.
+* To investigate a stall on the next trial, add `--warm-from E:\Trials\previous`
+  with the folder containing that trial's `trial.json` and logs. A matching
+  run can contribute up to 400 graphics pipeline keys from movement waits
+  and newly drawn pipelines recorded in `*-drawn.json`. This includes
+  draws below the individual wait threshold. Both arms receive the same hints
+  before launch. The added count goes into `hints.json`. This uses a separate
+  decision cache and never reuses a previous score.
+* A failed capture stops the trial. Inspect the logs, frame CSVs and GPU
+  TSVs alongside `rank.json`, `screen.json` and `production.json`.
+  `coverage.json` splits reference cost across replaced, unscreened,
+  failed and passing shaders. It lists the five heaviest in each group. The
+  per-run metrics cover movement only. When the tuner reports a blocked
+  frame, look for `pipeline wait:` in that run's log. With card timing
+  enabled, the runtime reports individual in-play waits of at least 2 ms,
+  including shader stages and hashes. The frame CSV sums waits across
+  threads, so its total may exceed the duration of a single wait. A
+  complete trial writes
+  `scores.json` with reasons for rejection.
+* Each shader must improve per frame and per dispatch stretch in every
+  pair. At least two thirds of pairs must save both 5% and 0.005 ms per
+  frame. The scorer also checks coverage, dispatch counts, FPS and p99
+  frame time. A group passes only if every member passes together.
+* Only the tuner reads its decision cache. It rechecks a winner against the
+  current shader screen and retimes it on the same hardware, driver, runtime,
+  harness, game, save, settings and route. A completed failed retest retires
+  that entry. Interrupted trials keep the previous decision. No command
+  here changes the launcher profile or installs a shader override.
