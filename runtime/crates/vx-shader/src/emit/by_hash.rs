@@ -80,9 +80,7 @@ const SUN_TILE_PACK: &[Code] = &[
 
 fn sun_tile_pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        sun_tile_requested(std::env::var("REVIVE_SUN_TILE_PACK").ok().as_deref())
-    })
+    *ON.get_or_init(|| sun_tile_requested(std::env::var("REVIVE_SUN_TILE_PACK").ok().as_deref()))
 }
 
 fn sun_tile_requested(value: Option<&str>) -> bool {
@@ -131,22 +129,22 @@ fn water_tap_rules(
 /// Ported from Xiaohu `3.10.1` (`fce8959`, GPL-3.0-or-later).
 const WIRE_SHADOWS: &[Code] = include!("by_hash/wire_shadows.rs");
 
-/// Whether [`WIRE_SHADOWS`] is applied: on by default unless `REVIVE_WIRE_SHADOWS`
-/// is an off word (`0`, `off`, `false`, `no`, or empty). No other program depends on it.
+/// Whether [`WIRE_SHADOWS`] is applied: off by default to preserve console shadow
+/// thickness; opt-in via `REVIVE_WIRE_SHADOWS=1` (`1`, `on`, `true`, `yes`).
 fn wire_shadows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_unless_off("REVIVE_WIRE_SHADOWS"))
+    *ON.get_or_init(|| opt_in("REVIVE_WIRE_SHADOWS"))
 }
 
-fn on_unless_off(name: &str) -> bool {
-    on_unless_off_value(std::env::var_os(name).as_deref())
+fn opt_in(name: &str) -> bool {
+    opt_in_value(std::env::var_os(name).as_deref())
 }
 
-fn on_unless_off_value(value: Option<&std::ffi::OsStr>) -> bool {
-    !value.is_some_and(|v| {
+fn opt_in_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| {
         matches!(
             v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     })
 }
@@ -157,10 +155,7 @@ fn wire_shadow_rules(
     enabled: impl Fn() -> bool,
 ) -> impl Iterator<Item = &'static Code> {
     WIRE_SHADOWS.iter().filter(move |r| {
-        r.len == len
-            && r.fnv == fnv
-            && enabled()
-            && (r.every_host || super::host_uses_wave32())
+        r.len == len && r.fnv == fnv && enabled() && (r.every_host || super::host_uses_wave32())
     })
 }
 
@@ -170,7 +165,10 @@ fn wire_shadow_rules(
 const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
 
 fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
-    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+    LDS_BYTES
+        .iter()
+        .find(|e| e.0 == len && e.1 == fnv)
+        .map(|e| e.2)
 }
 
 /// Shared memory allocation in bytes for a compute program, applying [`LDS_BYTES`]
@@ -808,8 +806,11 @@ fn lowering_of_with_uint(h: u64, uint_enabled: bool) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD
         // hosts; NVIDIA breaks tiled shadows under R32_UINT (vodka #1159 / MiniXS #691).
         uint_buffer: (uint_enabled
-            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
-            .then_some((4, 480)),
+            && matches!(
+                h,
+                0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272
+            ))
+        .then_some((4, 480)),
     }
 }
 
@@ -888,8 +889,10 @@ fn rule_of(h: u64) -> Option<Rule> {
 }
 
 fn rule_of_with_paired_shadows(h: u64, paired_shadows: bool) -> Option<Rule> {
-    if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
-        && !paired_shadows
+    if matches!(
+        h,
+        0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85
+    ) && !paired_shadows
     {
         return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
     }
@@ -967,7 +970,10 @@ fn feed_static_rules(c: &Container, f: &mut Feed) -> bool {
     // [`TABLE`], by the code's key
     let r = rules(c);
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules {
+            swizzle_exec,
+            unread,
+        } = r;
         f.u64(2);
         f.bool(swizzle_exec);
         f.list(unread, |f, u| {
@@ -1073,7 +1079,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let mut any = super::translated_program(&c)
         .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     any |= feed_static_rules(&c, &mut f);
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    if any {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -1171,21 +1181,27 @@ mod tests {
 
     #[test]
     fn classifier_uint_gates_only_the_three_classifiers() {
-        const CLASSIFIERS: [u64; 3] = [
-            0x9991e29feaa26e3e,
-            0x67353810417f6c19,
-            0x4e9b58cc637d9272,
-        ];
+        const CLASSIFIERS: [u64; 3] = [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272];
         for h in CLASSIFIERS {
-            assert_eq!(lowering_of_with_uint(h, false).uint_buffer, None, "{h:016x} off");
+            assert_eq!(
+                lowering_of_with_uint(h, false).uint_buffer,
+                None,
+                "{h:016x} off"
+            );
             assert_eq!(
                 lowering_of_with_uint(h, true).uint_buffer,
                 Some((4, 480)),
                 "{h:016x} on"
             );
         }
-        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, true).uint_buffer, None);
-        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, false).uint_buffer, None);
+        assert_eq!(
+            lowering_of_with_uint(0x9991e29feaa26e3f, true).uint_buffer,
+            None
+        );
+        assert_eq!(
+            lowering_of_with_uint(0x9991e29feaa26e3f, false).uint_buffer,
+            None
+        );
         assert!(
             crate::SWITCHES.contains(&"REVIVE_CLASSIFIER_UINT"),
             "REVIVE_CLASSIFIER_UINT must be in SWITCHES so cache keys stay isolated"
@@ -1219,7 +1235,11 @@ mod tests {
             0xbe6ce5d849d51127,
         ];
         for h in paired {
-            assert_eq!(rule_of_with_paired_shadows(h, true), Some(Rule::LanePairs), "{h:016x}");
+            assert_eq!(
+                rule_of_with_paired_shadows(h, true),
+                Some(Rule::LanePairs),
+                "{h:016x}"
+            );
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
         }
         assert_eq!(rule_of_with_paired_shadows(0x922e1d0ee1e19a85, false), None);
@@ -1232,9 +1252,18 @@ mod tests {
             rule_of_with_paired_shadows(0x2620_6188_6907_2a85, false),
             Some(Rule::WaveWide)
         );
-        assert_eq!(rule_of_with_paired_shadows(0xeb9a_057a_81d1_8c42, true), Some(Rule::WaveWide));
-        assert_eq!(rule_of_with_paired_shadows(0x7168_dd78_1ca7_efb9, true), Some(Rule::WaveWide));
-        assert_eq!(rule_of_with_paired_shadows(0xd2b1_69b8_2f67_ec5b, true), Some(Rule::WaveWide));
+        assert_eq!(
+            rule_of_with_paired_shadows(0xeb9a_057a_81d1_8c42, true),
+            Some(Rule::WaveWide)
+        );
+        assert_eq!(
+            rule_of_with_paired_shadows(0x7168_dd78_1ca7_efb9, true),
+            Some(Rule::WaveWide)
+        );
+        assert_eq!(
+            rule_of_with_paired_shadows(0xd2b1_69b8_2f67_ec5b, true),
+            Some(Rule::WaveWide)
+        );
         assert!(crate::SWITCHES.contains(&"REVIVE_PAIRED_SHADOWS"));
     }
 
@@ -1254,7 +1283,8 @@ mod tests {
 
     #[test]
     fn parses_profile_specs() {
-        let spec = "# comment\n922e1d0ee1e19a85=BalancedSinkRemat\n0xbba90b2f00000001 = agg, *=Standard\n";
+        let spec =
+            "# comment\n922e1d0ee1e19a85=BalancedSinkRemat\n0xbba90b2f00000001 = agg, *=Standard\n";
         let parsed = parse_profile_spec(spec);
         assert_eq!(
             parsed.map.get(&0x922e1d0ee1e19a85),
@@ -1274,7 +1304,14 @@ mod tests {
         const SUN_EDITS: [(usize, u32); 2] = [(0x1330, 0x8709_8F14), (0x1354, 0x98AE_0809)];
 
         assert!(sun_tile_requested(Some("1")));
-        for value in [None, Some(""), Some("0"), Some("true"), Some("on"), Some(" 1 ")] {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("on"),
+            Some(" 1 "),
+        ] {
             assert!(!sun_tile_requested(value));
         }
 
@@ -1309,33 +1346,54 @@ mod tests {
         assert_eq!(water_tap_rules(WATER_LEN, WATER_FNV, || true).count(), 2);
 
         // Verify the 3 newly added IDLE_LDS_READS entries are present.
-        for h in [0xeb9a057a81d18c42u64, 0x34992f2b65a789a5, 0x67353810417f6c19] {
+        for h in [
+            0xeb9a057a81d18c42u64,
+            0x34992f2b65a789a5,
+            0x67353810417f6c19,
+        ] {
             assert!(idle_lds_reads_of(h), "missing IDLE_LDS_READS: {h:016x}");
         }
         // Verify the 3 newly added CODE rules match their `(len, fnv)` keys.
-        assert_eq!(code_rules_with(29632, 0x40c3_10aa_bce1_82f4, || false).count(), 2);
-        assert_eq!(code_rules_with(32896, 0x342a_9848_c7dc_1377, || false).count(), 2);
-        assert!(CODE.iter().filter(|r| r.len == 2112 && r.fnv == 0x377a_8d97_4fb8_631f).count() == 2);
+        assert_eq!(
+            code_rules_with(29632, 0x40c3_10aa_bce1_82f4, || false).count(),
+            2
+        );
+        assert_eq!(
+            code_rules_with(32896, 0x342a_9848_c7dc_1377, || false).count(),
+            2
+        );
+        assert!(
+            CODE.iter()
+                .filter(|r| r.len == 2112 && r.fnv == 0x377a_8d97_4fb8_631f)
+                .count()
+                == 2
+        );
         assert!(crate::SWITCHES.contains(&"REVIVE_SUN_TILE_PACK"));
         assert!(crate::SWITCHES.contains(&"REVIVE_WATER_TAPS"));
         assert!(crate::SWITCHES.contains(&"REVIVE_CUBE_ARRAYS"));
     }
 
-    /// `REVIVE_WIRE_SHADOWS` (default on) adds one rule to `MSNC_VS_Cable_Cascade`
-    /// (`7eefb872d56bb1d8`) and nothing to any other program. What it leaves for the code
-    /// after `0x4e8`: the cascade VP matrix in `s[4:19]`, and the moved position in `v3`,
-    /// `v2` and `v1`, with `0x4c4..0x4e8` padded with `s_nop`.
+    /// `REVIVE_WIRE_SHADOWS` (default off for console shadow parity; opt-in via `1`/`on`)
+    /// adds one rule to `MSNC_VS_Cable_Cascade` (`7eefb872d56bb1d8`) and nothing to any
+    /// other program. What it leaves for the code after `0x4e8`: the cascade VP matrix in
+    /// `s[4:19]`, and the moved position in `v3`, `v2` and `v1`, with `0x4c4..0x4e8`
+    /// padded with `s_nop`.
     #[test]
     fn wire_shadows_turns_cable_ribbon_to_sun_and_matches_only_its_program() {
         use std::ffi::OsStr;
 
-        // Default-on switch parsing matches `vx_core::switch::on_unless_off`.
-        assert!(on_unless_off_value(None));
-        for off in ["", " ", "0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
-            assert!(!on_unless_off_value(Some(OsStr::new(off))), "{off:?} should disable");
+        // Default-off opt-in switch parsing preserves console wire shadow widths unless requested.
+        assert!(!opt_in_value(None));
+        for off in [
+            "", " ", "0", " 0 ", "off", "OFF", "false", "False", "no", "NO", "2",
+        ] {
+            assert!(
+                !opt_in_value(Some(OsStr::new(off))),
+                "{off:?} should stay disabled"
+            );
         }
-        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES", "2"] {
-            assert!(on_unless_off_value(Some(OsStr::new(on))), "{on:?} should enable");
+        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(opt_in_value(Some(OsStr::new(on))), "{on:?} should enable");
         }
         assert!(
             crate::SWITCHES.contains(&"REVIVE_WIRE_SHADOWS"),
@@ -1396,7 +1454,10 @@ mod tests {
         // every surrounding byte untouched.
         let orig = vec![0xA5u8; rule.len];
         let mut patched = orig.clone();
-        apply_code_rules(&mut patched, wire_shadow_rules(rule.len, rule.fnv, || false));
+        apply_code_rules(
+            &mut patched,
+            wire_shadow_rules(rule.len, rule.fnv, || false),
+        );
         assert_eq!(patched, orig);
         apply_code_rules(&mut patched, wire_shadow_rules(rule.len, rule.fnv, || true));
         assert_eq!(&patched[..rule.from], &orig[..rule.from]);
@@ -1444,7 +1505,7 @@ mod tests {
             wire_shadow_rules(rule.len, rule.fnv, || false)
         ));
         if std::env::var_os("REVIVE_WIRE_SHADOWS").is_none() {
-            assert_ne!(code_rules_digest(rule.len, rule.fnv), NO_RULES);
+            assert_eq!(code_rules_digest(rule.len, rule.fnv), NO_RULES);
         }
     }
 }
