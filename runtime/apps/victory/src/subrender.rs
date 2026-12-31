@@ -42,9 +42,10 @@
 //!    done right after its last (`vx_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! With REVIVE_SUBRENDER_ASYNC_COMPUTE=1 the first workers also record
-//! compute. Keep the original ten worker contexts in total. The remaining
-//! workers take the title's graphics-only path. See `paired_workers`.
+//! Async compute is turned off by the title's own switch: each recording
+//! thread would have a second context for it, and the title has twelve
+//! track slots for all its contexts (the render thread's and five threads'
+//! two each are eleven).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -59,9 +60,6 @@ use vx_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
-const MAX_WORKERS: usize = u8::BITS as usize;
-const TRACK_IDS: usize = 12;
-const TRACK_CELLS: usize = TRACK_IDS * 2;
 
 struct Live {
     table: &'static Subrender,
@@ -167,7 +165,7 @@ fn cache_slot(hash: u64, len: usize) -> usize {
     (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.ilog2())) as usize
 }
 
-type TrackCells = [AtomicU64; TRACK_CELLS];
+type TrackCells = [AtomicU64; 6];
 type ViewKey = (usize, usize, usize);
 
 thread_local! {
@@ -183,21 +181,18 @@ thread_local! {
 /// title clears a record it allocates, and so are they then.
 static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::empty() }; SHARDS];
 
-/// Queue numbers 5..7 overlap the compute range. Index extra pointers by
-/// the same unique ID the title uses for the generation at record+0x50.
-extern "C" fn track_cell(entry: usize, id: usize, kind: usize) -> *const AtomicU64 {
-    let at = id * 2 + kind;
+/// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
+/// (5 to 7).
+extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
+    let at = ((slot - BUILT) * 2 + kind).min(5);
     let cells = TRACK_CACHE.with(|cache| {
         let cached = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN)];
         let (key, cells) = cached.get();
-        if key == entry
-            && let Some(cells) = cells
-        {
+        if key == entry && let Some(cells) = cells {
             return cells;
         }
-        let cells = TRACK[(entry >> 6) & (SHARDS - 1)].get_or_make(entry, || {
-            Box::leak(Box::new([const { AtomicU64::new(0) }; TRACK_CELLS]))
-        });
+        let cells = TRACK[(entry >> 6) & (SHARDS - 1)]
+            .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
         cached.set((entry, Some(cells)));
         cells
     });
@@ -258,432 +253,20 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn retail_subrender() -> &'static Subrender {
-        vx_game::hooks::hooks(RETAIL_1_0_2_1_BLAKE3)
-            .unwrap()
-            .subrender
-            .unwrap()
-    }
-
-    // Exercise the six actual replacements with the title's register
-    // assignments. Read each old pair before writing or clearing it.
-    std::arch::global_asm!(
-        "
-        .globl vx_test_track_pair
-    vx_test_track_pair:
-        push rbx
-        push rbp
-        push rdi
-        push r12
-        push r13
-        push r14
-        push r15
-        mov r13, rcx
-        mov r14, rcx
-        mov edi, edx
-        mov ebp, r8d
-        mov r15d, r8d
-        call vx_track_load_first
-        mov [r9 + 16], r12
-        mov r12d, edi
-        call vx_track_load_second
-        mov [r9 + 24], rbx
-        cmp qword ptr [r9], 0
-        je 2f
-        mov rbx, [r9 + 8]
-        call vx_track_store_second
-        mov r12, [r9]
-        call vx_track_store_first
-        jmp 3f
-    2:
-        call vx_track_clear_first
-        call vx_track_clear_second
-    3:
-        pop r15
-        pop r14
-        pop r13
-        pop r12
-        pop rdi
-        pop rbp
-        pop rbx
-        ret
-        "
-    );
-
-    #[test]
-    fn overlapping_queue_numbers_do_not_share_tracking_pointers() {
-        unsafe extern "system" {
-            fn vx_test_track_pair(entry: *mut u64, slot: usize, id: usize, values: *mut u64);
-        }
-        let mut record = [0u64; 16];
-        track_made(record.as_ptr() as usize, 0);
-        let mut exchange = |slot, id, first, second| {
-            let mut values = [first, second, 0, 0];
-            // SAFETY: the register harness accesses two pointers per ID or
-            // two in-record slots and four live input/output words.
-            unsafe { vx_test_track_pair(record.as_mut_ptr(), slot, id, values.as_mut_ptr()) };
-            [values[2], values[3]]
-        };
-        assert_eq!(exchange(4, 1, 7, 8), [0, 0]);
-        for id in 0..TRACK_IDS {
-            assert_eq!(
-                exchange(5 + id % 3, id, id as u64 + 1, id as u64 + 20),
-                [0, 0]
-            );
-        }
-        for id in 0..TRACK_IDS {
-            assert_eq!(
-                exchange(5 + id % 3, id, 0, 0),
-                [id as u64 + 1, id as u64 + 20]
-            );
-            assert_eq!(exchange(5 + id % 3, id, 0, 0), [0, 0]);
-        }
-        assert_eq!(exchange(4, 1, 0, 0), [7, 8]);
-        assert_eq!(record, [0; 16]);
-    }
-
-    #[test]
-    fn combined_workers_keep_retail_context_and_event_bounds() {
-        let s = retail_subrender();
-        use AsyncPolicy::{Combined, NativeOnly, Off};
-        let plan = |global, combined| recording_plan(None, global, combined, 8, 16);
-        assert_eq!(plan(None, None), (Some(8), NativeOnly));
-        assert_eq!(plan(None, Some(" On ")), (Some(8), Combined));
-        assert_eq!(plan(Some("yes"), Some("1")), (Some(8), Combined));
-        for off in ["0", " OFF ", "false", "no"] {
-            assert_eq!(plan(Some(off), Some("1")), (Some(8), Off));
-            assert_eq!(plan(Some("1"), Some(off)), (None, NativeOnly));
-            assert_eq!(
-                recording_plan(Some("5"), Some(off), Some("1"), 8, 16),
-                (None, Off)
-            );
-            assert_eq!(
-                recording_plan(Some("7"), Some("1"), Some(off), 8, 16),
-                (Some(7), NativeOnly)
-            );
-        }
-        assert_eq!(plan(None, Some("invalid")), (Some(8), NativeOnly));
-        let highest = *s.added.iter().max().unwrap();
-        for (threads, pairs) in [(6, 4), (7, 3), (8, 2)] {
-            assert_eq!(paired_workers(threads), pairs);
-            assert_eq!(threads + pairs + 2, TRACK_IDS);
-            let added = &s.added[..threads - BUILT];
-            for &index in added {
-                let slot = usize::from(index) + 1;
-                assert!(slot < 56 && slot + 1 < 256);
-                assert!(s.async_queue.events_at + (slot + 1) * 8 <= async_queue_size(s));
-            }
-            for table in s.tables {
-                let mut extra = Vec::new();
-                for &row in table.rows {
-                    for (k, &index) in added.iter().enumerate() {
-                        let at = row + element(table.by, k, index) * table.stride;
-                        assert!(
-                            at >= table.len && at + table.stride <= room(table, highest),
-                            "{table:?}"
-                        );
-                        assert!(
-                            extra
-                                .iter()
-                                .all(|&other| at.abs_diff(other) >= table.stride)
-                        );
-                        extra.push(at);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn async_stubs_select_live_contexts_and_preserve_both_query_arms() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
-        };
-        let s = retail_subrender();
-        // SAFETY: private code page, containing only the generated stubs and
-        // test entry points below. No code escapes this test.
-        unsafe {
-            let page = VirtualAlloc(
-                std::ptr::null(),
-                4096,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE,
-            );
-            assert!(!page.is_null());
-            let base = page as usize;
-            let put = |at: usize, code: &[u8]| {
-                assert!(at + code.len() <= 4096);
-                std::ptr::copy_nonoverlapping(code.as_ptr(), (base + at) as *mut u8, code.len());
-            };
-            // push rdi / mov edi,ecx / call +0x20 / movzx eax,cl / pop rdi / ret
-            put(
-                0,
-                &[
-                    0x57, 0x89, 0xCF, 0xE8, 0x18, 0, 0, 0, 0x0F, 0xB6, 0xC1, 0x5F, 0xC3,
-                ],
-            );
-            let create: extern "system" fn(u32) -> u32 = std::mem::transmute(base);
-            for threads in 6..=8 {
-                let pairs = paired_workers(threads);
-                put(0x20, &async_create_stub(base + 0x200, pairs));
-                for enabled in [0, 1] {
-                    put(0x200, &[enabled]);
-                    for worker in 0..threads {
-                        assert_eq!(
-                            create(worker as u32),
-                            u32::from(enabled == 1 && worker < pairs)
-                        );
-                    }
-                }
-            }
-            put(0x80, &[0x48, 0x89, 0xC8]); // mov rax,rcx (TLS)
-            put(0x83, &async_query_stub(s, base + 0x100, base + 0x110));
-            put(0x100, &[0x0F, 0x95, 0xC0, 0x04, 1, 0xC3]); // setnz al / add al,1 / ret
-            put(0x110, &[0x31, 0xC0, 0xC3]); // xor eax,eax / ret
-            let query: extern "system" fn(*const u8) -> u8 = std::mem::transmute(base + 0x80);
-            let mut tls = [0u8; 0x1300];
-            for flag in [0, 1] {
-                for context in [0, 1] {
-                    for flags in [0, 2, 4, 8] {
-                        tls[s.flag_at] = flag;
-                        tls[s.async_workers.compute_at + 4] = context;
-                        tls[0x12D8] = flags;
-                        let expected = if flag == 1 && context == 0 {
-                            0
-                        } else {
-                            1 + u8::from(flags & 6 != 0)
-                        };
-                        assert_eq!(query(tls.as_ptr()), expected);
-                    }
-                }
-            }
-            VirtualFree(page, 0, MEM_RELEASE);
-        }
-    }
-
-    #[test]
-    #[ignore = "requires REVIVE_TEST_TITLE_EXE outside the repository"]
-    fn retail_async_sites_pools_and_tables() {
-        use iced_x86::{Decoder, DecoderOptions, Instruction, Register};
-        let file = std::fs::read(std::env::var_os("REVIVE_TEST_TITLE_EXE").unwrap()).unwrap();
-        assert_eq!(blake3::hash(&file).to_hex().as_str(), RETAIL_1_0_2_1_BLAKE3);
-        let image = vx_pe::ImageInfo::parse(&file).unwrap();
-        let bytes = |rva: usize, len: usize| {
-            let at = image.rva_to_file_offset(rva as u32).unwrap() as usize;
-            &file[at..at + len]
-        };
-        let check = |rva, old: &[u8]| assert_eq!(bytes(rva, old.len()), old, "title+{rva:#x}");
-        let s = retail_subrender();
-        let q = &s.async_queue;
-        for site in async_checks(s).chain(&s.track_slots).chain([
-            &s.count,
-            &s.context_slots,
-            &q.alloc,
-            &q.free,
-            &s.index_store,
-        ]) {
-            check(site.rva, site.old);
-        }
-        for site in [q.construct, q.destruct, s.track_made] {
-            check(site.rva, &site.bytes);
-        }
-        let decode = |rva: usize| {
-            Decoder::with_ip(64, bytes(rva, 15), rva as u64, DecoderOptions::NONE).decode()
-        };
-        for (at, target) in [
-            (q.construct.rva, 0x247_A670),
-            (q.destruct.rva, 0x248_BE50),
-            (0x43C_38F8, 0x247_4930),
-            (0x43C_39A3, 0x591_89E0),
-            (0x591_89E0, 0x1C2_B790),
-            (0x1C2_B7EF, 0x1F7_5F60),
-            (0x1B4_DA27, 0x583_6440),
-            (0x1B4_D8F8, 0x5EB_21B0),
-            (0x43C_3212, 0x247_5530),
-            (0x43C_430F, 0x43C_4370),
-        ] {
-            assert_eq!(decode(at).near_branch_target(), target);
-        }
-        for n in 0..6 {
-            let make = 0x247_AA66 + n * 12;
-            let drop = 0x248_BE81 + n * 12;
-            assert_eq!(decode(make).near_branch_target(), q.event_create as u64);
-            assert_eq!(
-                decode(drop + if n == 5 { 12 } else { 7 }).near_branch_target(),
-                q.event_close as u64
-            );
-            for at in [make + 5, drop] {
-                assert_eq!(
-                    decode(at).memory_displacement64(),
-                    (q.events_at + n * 8) as u64
-                );
-            }
-        }
-        for at in [0x13_31A8, 0x4FB_0A18, 0x537_8D1A] {
-            assert_eq!(decode(at).memory_displacement64(), q.events_at as u64);
-        }
-        assert_eq!(
-            decode(0x4FD_FF7D).memory_displacement64(),
-            (q.events_at - 8) as u64
-        );
-        check(0x1F7_5F68, &[0x88, 0x11]); // compute slot byte
-        check(0x583_648D, &[0x89, 0x86, 0, 0x23, 1, 0]); // graphics slot
-        check(0x5EB_21E4, &[0x89, 0x91, 0x90, 0x21, 1, 0]); // shared tracking ID
-        for at in [
-            0x4DB_D735, 0x4DB_E4D8, 0x4FB_3B24, 0x9_4534, 0x247_53BE, 0x248_394F,
-        ] {
-            assert_eq!(decode(at).memory_displacement64(), 0x12300);
-        }
-        for (load, id, index, read, write) in [
-            (
-                0x4DB_D72E,
-                Register::EBP,
-                Register::RBP,
-                0x4DB_D748,
-                0x4DB_D7F2,
-            ),
-            (
-                0x4DB_E4D1,
-                Register::R15D,
-                Register::R15,
-                0x4DB_E4EA,
-                0x4DB_E584,
-            ),
-        ] {
-            assert_eq!(decode(load).memory_displacement64(), 0x12190);
-            assert_eq!(decode(load).op0_register(), id);
-            for at in [read, write] {
-                assert_eq!(decode(at).memory_displacement64(), 0x50);
-                assert_eq!(decode(at).memory_index_scale(), 4);
-                assert_eq!(decode(at).memory_index(), index);
-            }
-        }
-        assert_eq!(
-            decode(0x48_D886).memory_displacement64(),
-            0x50 + TRACK_IDS as u64 * 4
-        );
-        // Lowest-bit extraction, atomic retry and slot numbering in all three pools.
-        check(0x583_6469, &[0xF6, 0xDA, 0x20, 0xCA, 0x41, 0x28, 0xD0]);
-        check(0x1C2_B7BE, bytes(0x583_6469, 7));
-        check(0x5EB_21B7, &[0xC4, 0xE2, 0x38, 0xF3, 0xDA]);
-        for (at, retry, target, free) in [
-            (0x583_6470, 0x583_647D, 0x583_6462, 0x248_3ABF),
-            (0x1C2_B7C5, 0x1C2_B7D2, 0x1C2_B7B7, 0x247_53CB),
-            (0x5EB_21C4, 0x5EB_21D3, 0x5EB_21B7, 0x247_51D0),
-        ] {
-            assert!(decode(at).has_lock_prefix() && decode(free).has_lock_prefix());
-            assert_eq!(decode(retry).near_branch_target(), target);
-        }
-        check(
-            0x583_6482,
-            &[0xF3, 0x0F, 0xBD, 0xC8, 0xB8, 31, 0, 0, 0, 0x29, 0xC8],
-        );
-        check(0x1C2_B7DA, &[0xB2, 12]);
-        check(
-            0x1C2_B7E6,
-            &[0xF3, 0x0F, 0xBD, 0xC0, 0x83, 0xC0, 0xE8, 0x28, 0xC2],
-        );
-        check(0x247_53C4, &[4, 0xFB]);
-        check(
-            0x5EB_21D9,
-            &[0xBA, 31, 0, 0, 0, 0xF3, 0x0F, 0xBD, 0xC0, 0x29, 0xC2],
-        );
-        let pools: [(usize, &[usize]); 4] = [
-            (
-                s.async_workers.enabled_at,
-                &[
-                    0x19F_4F78, 0x262_9532, 0x43C_390A, 0x43C_39A8, 0x43C_42F6, 0x522_DDF7,
-                ],
-            ),
-            (
-                0x75D_DB7C,
-                &[0x247_0CE4, 0x248_3ABF, 0x583_645C, 0x583_6470],
-            ),
-            (
-                0x75E_7C15,
-                &[0x1C2_B7B1, 0x1C2_B7C5, 0x247_1140, 0x247_53CB],
-            ),
-            (
-                0x75E_7EB8,
-                &[0x247_116E, 0x247_51D0, 0x5EB_21B0, 0x5EB_21C4],
-            ),
-        ];
-        let mut refs = pools.map(|_| Vec::new());
-        let mut tables = s.tables.iter().map(|t| (t, 0u32)).collect::<Vec<_>>();
-        tables.sort_by_key(|(t, _)| t.rva);
-        for section in image
-            .sections
-            .iter()
-            .filter(|sec| sec.characteristics & 0x2000_0000 != 0)
-        {
-            let code = bytes(section.rva as usize, section.virtual_size as usize);
-            let mut decoder =
-                Decoder::with_ip(64, code, u64::from(section.rva), DecoderOptions::NONE);
-            let mut ins = Instruction::default();
-            while decoder.can_decode() {
-                decoder.decode_out(&mut ins);
-                if !ins.is_ip_rel_memory_operand() {
-                    continue;
-                }
-                let target = ins.ip_rel_memory_address() as usize;
-                for (n, &(rva, _)) in pools.iter().enumerate() {
-                    if target == rva {
-                        refs[n].push(ins.ip() as usize);
-                    }
-                }
-                let n = tables.partition_point(|(t, _)| t.rva <= target);
-                if n != 0 {
-                    let (t, count) = &mut tables[n - 1];
-                    *count += u32::from(target - t.rva < t.len);
-                }
-            }
-        }
-        for ((target, expected), found) in pools.into_iter().zip(refs) {
-            assert_eq!(found, expected, "title+{target:#x}");
-        }
-        for (t, count) in tables {
-            assert_eq!(count, t.sites, "{t:?}");
-            for &at in t.extra {
-                assert!(decode(at as usize).is_ip_rel_memory_operand());
-            }
-            for &(at, value) in t.fields {
-                check(at as usize, &value.to_le_bytes());
-            }
-        }
-        let pdata = image
-            .sections
-            .iter()
-            .find(|sec| sec.name == ".pdata")
-            .unwrap();
-        let starts: std::collections::HashSet<_> =
-            bytes(pdata.rva as usize, pdata.virtual_size as usize)
-                .chunks_exact(12)
-                .map(|p| u32::from_le_bytes(p[..4].try_into().unwrap()) as usize)
-                .collect();
-        assert_eq!(s.replay.len(), 100);
-        assert!(s.replay.iter().all(|(at, _)| starts.contains(at)));
-    }
-
     #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
-        let cells: [&AtomicU64; TRACK_CELLS] = std::array::from_fn(|n| {
+        let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
             // SAFETY: track_cell returns a cell in the record's leaked allocation.
-            unsafe { &*track_cell(entry, n / 2, n % 2) }
+            unsafe { &*track_cell(entry, BUILT + n / 2, n % 2) }
         });
-        for (n, cell) in cells.iter().enumerate() {
-            cell.store(n as u64 + 1, Ordering::Relaxed);
+        for cell in cells {
+            cell.store(17, Ordering::Relaxed);
         }
-        for (n, cell) in cells.iter().enumerate() {
-            assert_eq!(cell.load(Ordering::Relaxed), n as u64 + 1);
-        }
-        std::thread::spawn(move || track_made(entry, 0))
-            .join()
-            .unwrap();
+        std::thread::spawn(move || track_made(entry, 0)).join().unwrap();
         for (n, cell) in cells.into_iter().enumerate() {
             assert_eq!(cell.load(Ordering::Relaxed), 0);
-            assert_eq!(std::ptr::from_ref(cell), track_cell(entry, n / 2, n % 2));
+            assert_eq!(std::ptr::from_ref(cell), track_cell(entry, BUILT + n / 2, n % 2));
         }
     }
 
@@ -727,10 +310,10 @@ mod tests {
         assert_eq!(resolve_workers(None, 8, 12), Some(6));
 
         // REVIVE_ASYNC_COMPUTE=1 keeps native 5 workers unless REVIVE_SUBRENDER_WORKERS is explicitly set.
-        assert_eq!(recording_plan(None, Some("1"), None, 8, 16).0, None);
-        assert_eq!(recording_plan(None, Some(" true "), None, 8, 32).0, None);
-        assert_eq!(recording_plan(None, Some("0"), None, 8, 16).0, Some(8));
-        assert_eq!(recording_plan(Some("8"), Some("1"), None, 8, 16).0, Some(8));
+        assert_eq!(resolve_workers_with_async_compute(None, Some("1"), 8, 16), None);
+        assert_eq!(resolve_workers_with_async_compute(None, Some(" true "), 8, 32), None);
+        assert_eq!(resolve_workers_with_async_compute(None, Some("0"), 8, 16), Some(8));
+        assert_eq!(resolve_workers_with_async_compute(Some("8"), Some("1"), 8, 16), Some(8));
     }
 
     #[test]
@@ -2100,8 +1683,7 @@ unsafe extern "C" {
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
 // on the cell `track_cell` gives. `vx_track_cell` takes the record,
-// the tracking ID (ebp for first use, r15d for xrec) and the kind on
-// the stack, returns the cell in rax and keeps
+// the slot and the kind on the stack, returns the cell in rax and keeps
 // every other register and the flags; the two that clear keep the flags
 // themselves, the others stand before a `test` or a `cmp`.
 std::arch::global_asm!(
@@ -2230,7 +1812,7 @@ vx_track_load_first:
     ret
 1:  push rax
     push r13
-    push rbp
+    push rdi
     push 0
     call vx_track_cell
     lea rsp, [rsp + 24]
@@ -2246,7 +1828,7 @@ vx_track_store_first:
     ret
 1:  push rax
     push r13
-    push rbp
+    push rdi
     push 0
     call vx_track_cell
     lea rsp, [rsp + 24]
@@ -2264,7 +1846,7 @@ vx_track_clear_second:
     ret
 1:  push rax
     push r13
-    push rbp
+    push rdi
     push 1
     call vx_track_cell
     lea rsp, [rsp + 24]
@@ -2281,7 +1863,7 @@ vx_track_load_second:
     ret
 1:  push rax
     push r14
-    push r15
+    push r12
     push 1
     call vx_track_cell
     lea rsp, [rsp + 24]
@@ -2297,7 +1879,7 @@ vx_track_store_second:
     ret
 1:  push rax
     push r14
-    push r15
+    push r12
     push 1
     call vx_track_cell
     lea rsp, [rsp + 24]
@@ -2315,7 +1897,7 @@ vx_track_clear_first:
     ret
 1:  push rax
     push r14
-    push r15
+    push r12
     push 0
     call vx_track_cell
     lea rsp, [rsp + 24]
@@ -6161,25 +5743,23 @@ fn async_queue_size(s: &Subrender) -> usize {
     (s.async_queue.events_at + (*s.added.iter().max().unwrap_or(&0) as usize + 2) * 8).next_multiple_of(16)
 }
 
-/// The two waits use index + flag, independent of the compute queue ID.
-/// Only the sparse slots used by added workers need handles. The title's
-/// destructor closes its six handles before the sized free.
-fn async_queue_events(this: usize, closing: usize) {
-    let Some(live) = LIVE.get() else { return };
+/// In place of the call of the async queue's constructor: the call, then
+/// an event for every slot behind the build's six.
+extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usize {
+    let Some(live) = LIVE.get() else { return 0 };
     let q = &live.table.async_queue;
-    // SAFETY: both calls precede the sized free, and the added slots are
-    // inside the expanded allocation. Use the same functions as the title.
+    let rel = i32::from_le_bytes([q.construct.bytes[1], q.construct.bytes[2], q.construct.bytes[3], q.construct.bytes[4]]);
+    let target = (live.base + q.construct.rva + 5).wrapping_add_signed(rel as isize);
+    // SAFETY: the constructor the title's call names, and its own maker of
+    // these events; the object is allocated as long as the events need.
     unsafe {
+        let constructor: extern "system" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(target);
+        let result = constructor(this, b, c, d);
         let create: extern "system" fn() -> usize = std::mem::transmute(live.base + q.event_create);
-        let close: extern "system" fn(usize) = std::mem::transmute(live.base + q.event_close);
-        for &index in live.added {
-            let event = (this + q.events_at + (usize::from(index) + 1) * 8) as *mut usize;
-            if closing == 0 {
-                event.write(create());
-            } else {
-                close(event.read());
-            }
+        for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
+            ((this + q.events_at + slot * 8) as *mut usize).write(create());
         }
+        result
     }
 }
 
@@ -6212,7 +5792,8 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
 /// 6 physical cores with 8 recording threads alongside 6 deferred-list
 /// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`).
+/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
+/// switch remains unchanged unless the user explicitly asks for `5`.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     if most <= BUILT {
         return None;
@@ -6246,147 +5827,56 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AsyncPolicy {
-    Off,
-    NativeOnly,
-    Combined,
-}
-
-/// An explicit global off applies even to the native five. Global on alone
-/// retains five unless a worker count or combined mode was requested.
-fn recording_plan(
+/// Applies `REVIVE_ASYNC_COMPUTE=1|on|true|yes` before falling back to
+/// [`resolve_workers`]: an explicit `REVIVE_SUBRENDER_WORKERS` always wins,
+/// otherwise requesting async compute keeps the title's native 5 workers.
+fn resolve_workers_with_async_compute(
     asked: Option<&str>,
-    global: Option<&str>,
-    combined: Option<&str>,
+    async_compute: Option<&str>,
     most: usize,
     logical_frame_threads: usize,
-) -> (Option<usize>, AsyncPolicy) {
-    let global = global.and_then(vx_core::switch::on_off);
-    let policy = if global == Some(false) {
-        AsyncPolicy::Off
-    } else if combined.and_then(vx_core::switch::on_off) == Some(true) {
-        AsyncPolicy::Combined
-    } else {
-        AsyncPolicy::NativeOnly
-    };
-    if asked.is_none() && global == Some(true) && policy == AsyncPolicy::NativeOnly {
-        return (None, policy);
+) -> Option<usize> {
+    if asked.is_none()
+        && let Some(v) = async_compute
+        && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    {
+        return None;
     }
-    (resolve_workers(asked, most, logical_frame_threads), policy)
+    resolve_workers(asked, most, logical_frame_threads)
 }
 
-/// Both constructors take an ID at +0x12190 from the same 0xfff mask.
-/// A texture's twelve generation words at +0x50 end at its count (+0x80).
-/// Trade a compute context for each added graphics context, preserving the
-/// retail worker budget and leaving both non-worker IDs available. Compute
-/// has its own queue IDs 5..=10 and never consumes a graphics mask bit.
-fn paired_workers(threads: usize) -> usize {
-    2 * BUILT - threads
-}
-
-/// At worker creation cl gates both allocation and the failure check.
-/// Read the live switch for the first workers and use zero for the rest.
-/// rax holds the newly made graphics context and must survive the load.
-fn async_create_stub(enabled: usize, pairs: usize) -> Vec<u8> {
-    let mut stub = vec![0x83, 0xFF, pairs as u8, 0x72, 3, 0x30, 0xC9, 0xC3]; // cmp edi,pairs / jb / xor cl,cl / ret
-    stub.extend([0x50, 0x48, 0xB8]); // push rax / movabs rax,enabled
-    stub.extend(enabled.to_le_bytes());
-    stub.extend([0x8A, 8, 0x58, 0xC3]); // mov cl,[rax] / pop rax / ret
-    stub
-}
-
-/// Both arms of the phase query can allow compute, including the cached
-/// mask arm. Before either, take the existing false branch on a recording
-/// thread with a null compute context. Else replay the displaced test and
-/// preserve its flags through the jump to the original conditional branch.
-fn async_query_stub(s: &Subrender, resume: usize, unavailable: usize) -> Vec<u8> {
-    let w = &s.async_workers;
-    let mut stub = vec![0x80, 0xB8]; // cmp byte [rax+flag],0
-    stub.extend((s.flag_at as u32).to_le_bytes());
-    stub.extend([0, 0x74, 24]); // je original
-    stub.extend([0x48, 0x83, 0xB8]); // cmp qword [rax+compute],0
-    stub.extend((w.compute_at as u32).to_le_bytes());
-    stub.extend([0, 0x75, 14]); // jne original
-    stub.extend([0xFF, 0x25, 0, 0, 0, 0]);
-    stub.extend(unavailable.to_le_bytes());
-    stub.extend(w.query.old);
-    stub.extend([0xFF, 0x25, 0, 0, 0, 0]);
-    stub.extend(resume.to_le_bytes());
-    stub
-}
-
-fn async_checks(s: &Subrender) -> impl Iterator<Item = &vx_game::subrender::Site> {
-    let w = &s.async_workers;
-    [&s.async_compute, &w.create, &w.query, &w.unavailable]
-        .into_iter()
-        .chain(w.checks)
-}
-
-fn disable_async(s: &Subrender, base: usize) -> Result<(), String> {
-    let site = &s.async_compute;
-    let mut off = site.old.to_vec();
-    *off.last_mut().unwrap() = 0;
-    // SAFETY: the exact mapped build, before any title thread runs.
-    unsafe { vx_loader::patch(base + site.rva, site.old, &off) }
-        .map_err(|e| format!("async compute switch at title+{:#x}: {e}", site.rva))
+/// The recording threads to run, if more than the build's: what
+/// `REVIVE_SUBRENDER_WORKERS` asks for, else native 5 when
+/// `REVIVE_ASYNC_COMPUTE=1`, else [`default_workers`] for the
+/// effective title/frame processor pool.
+fn asked(most: usize) -> Option<usize> {
+    let logical = vx_hle::modules::placement::effective_frame_threads();
+    resolve_workers_with_async_compute(
+        std::env::var("REVIVE_SUBRENDER_WORKERS").ok().as_deref(),
+        std::env::var("REVIVE_ASYNC_COMPUTE").ok().as_deref(),
+        most,
+        logical,
+    )
 }
 
 /// Gives the title in the image at `base` the recording threads
-/// [`recording_plan`] selects, if it is a build we have the table
+/// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
     let Some(s) = vx_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
-        tracing::warn!(
-            "hook: none for this build (recording threads); the title keeps its {BUILT}"
-        );
+        tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
-    let most = (BUILT + s.added.len().min(vx_loader::MAX_ADDED)).min(MAX_WORKERS);
-    let (threads, policy) = recording_plan(
-        std::env::var("REVIVE_SUBRENDER_WORKERS").ok().as_deref(),
-        std::env::var("REVIVE_ASYNC_COMPUTE").ok().as_deref(),
-        std::env::var("REVIVE_SUBRENDER_ASYNC_COMPUTE")
-            .ok()
-            .as_deref(),
-        most,
-        vx_hle::modules::placement::effective_frame_threads(),
-    );
-    if policy == AsyncPolicy::Off
-        && let Err(e) = disable_async(s, base)
-    {
-        tracing::warn!("recording threads: {e}; keeping the native configuration");
-        return;
-    }
-    let Some(threads) = threads else {
+    // Eight at most: a recording thread's context takes a bit of a byte.
+    let Some(threads) = asked((BUILT + s.added.len().min(vx_loader::MAX_ADDED)).min(8)) else {
         tracing::info!(
-            "recording threads: {BUILT} (native, async compute {})",
-            if policy == AsyncPolicy::Off {
-                "off"
-            } else {
-                "on"
-            }
+            "recording threads: {BUILT} (native, async compute enabled; set REVIVE_SUBRENDER_WORKERS=6..8 or REVIVE_ASYNC_COMPUTE=0 to expand workers)"
         );
         install_lpt_scheduler(blake3_hex, s, base, BUILT);
         return;
     };
-    if policy == AsyncPolicy::Combined {
-        for site in async_checks(s) {
-            // SAFETY: the hooks table identifies the mapped image by full hash.
-            let actual = unsafe {
-                std::slice::from_raw_parts((base + site.rva) as *const u8, site.old.len())
-            };
-            if actual != site.old {
-                tracing::warn!(
-                    "recording threads: async bytes differ at title+{:#x}; keeping {BUILT}",
-                    site.rva
-                );
-                return;
-            }
-        }
-    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = vx_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -6419,16 +5909,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads, policy) {
+    match place(s, base, tls, threads) {
         Ok(replayed) => {
             install_lpt_scheduler(blake3_hex, s, base, threads);
-            let compute = if policy == AsyncPolicy::Combined {
-                paired_workers(threads)
-            } else {
-                0
-            };
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; {compute} async compute contexts"
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
@@ -6437,13 +5922,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(
-    s: &'static Subrender,
-    base: usize,
-    tls: u32,
-    threads: usize,
-    policy: AsyncPolicy,
-) -> Result<usize, String> {
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -6494,10 +5973,8 @@ fn place(
     let size = (async_queue_size(s) as u32).to_le_bytes();
     patch("the async queue's size", q.alloc.rva, q.alloc.old, &with_last(&q.alloc, &size))?;
     patch("the async queue's size", q.free.rva, q.free.old, &with_last(&q.free, &size))?;
-    for (closing, site) in [q.construct, q.destruct].iter().enumerate() {
-        unsafe { vx_loader::call_after(base + site.rva, &site.bytes, async_queue_events, closing) }
-            .map_err(|e| format!("async queue events at title+{:#x}: {e}", site.rva))?;
-    }
+    unsafe { vx_loader::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
+        .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
     for (k, b) in s.built.iter().enumerate() {
         unsafe { vx_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
             .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
@@ -6547,23 +6024,7 @@ fn place(
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    if policy == AsyncPolicy::Combined {
-        let w = &s.async_workers;
-        let query = base + w.query.rva;
-        let stub = async_query_stub(s, query + w.query.old.len(), base + w.unavailable.rva);
-        unsafe { vx_loader::call_stub_sized(query, w.query.old, &stub, true) }
-            .map_err(|e| format!("async phase query: {e}"))?;
-        let stub = async_create_stub(base + w.enabled_at, paired_workers(threads));
-        unsafe { vx_loader::call_stub(base + w.create.rva, w.create.old, &stub) }
-            .map_err(|e| format!("async worker creation: {e}"))?;
-    } else if policy == AsyncPolicy::NativeOnly {
-        disable_async(s, base)?;
-    }
-    patch(
-        "the count",
-        s.count.rva,
-        s.count.old,
-        &with_last(&s.count, &(threads as u32).to_le_bytes()),
-    )?;
+    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

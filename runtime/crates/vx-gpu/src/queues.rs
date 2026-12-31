@@ -97,36 +97,13 @@ fn single_queue_override(value: Option<&str>) -> Option<bool> {
 }
 
 fn parse_async_compute_queue(value: Option<&str>) -> bool {
-    value.and_then(vx_core::switch::on_off) == Some(true)
-}
-
-// Keep hardware compute opt-in. The previous blanket default exposed
-// cross-queue layout and alias-pool hazards. Pool sharing can turn on at
-// placement time, after queue types freeze, unless explicitly disabled.
-// Only pair the combined-mode opt-in with COMPUTE on native discrete RDNA
-// 2+ under that constraint. An explicit queue choice still takes priority.
-fn combined_compute_queue(
-    native: bool,
-    adapter: Option<(u32, u32)>,
-    combined: Option<&str>,
-    alias_share: Option<&str>,
-) -> bool {
-    use crate::amdgen::{AmdGen, generation};
-    native
-        && combined.and_then(vx_core::switch::on_off) == Some(true)
-        && alias_share.and_then(vx_core::switch::on_off) == Some(false)
-        && matches!(adapter, Some((0x1002, device)) if matches!(generation(device),
-            Some(AmdGen::Rdna2 | AmdGen::Rdna3 | AmdGen::Rdna4)))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 // Windows frame-pacing trial for specific RTX 3060 Ti and Arc Alchemist
 // boards. Keep other adapters on their existing queue defaults.
 fn auto_single_queue(native: bool, adapter: Option<(u32, u32)>) -> bool {
-    native
-        && matches!(
-            adapter,
-            Some((0x10de, 0x2486 | 0x2489) | (0x8086, 0x56a0 | 0x56a1))
-        )
+    native && matches!(adapter, Some((0x10de, 0x2486 | 0x2489) | (0x8086, 0x56a0 | 0x56a1)))
 }
 
 fn select_queue_policy(
@@ -135,32 +112,17 @@ fn select_queue_policy(
     async_compute: Option<&str>,
     native: bool,
     adapter: Option<(u32, u32)>,
-    title_disabled: bool,
-    combined: bool,
 ) -> QueuePolicy {
-    let explicit = !title_disabled && parse_async_compute_queue(async_compute);
-    let paired = !title_disabled && async_compute.is_none() && combined;
-    let separate = if explicit || paired {
-        QueueMode::SeparateCompute
-    } else {
-        QueueMode::SeparateDirect
-    };
+    let async_compute = parse_async_compute_queue(async_compute);
+    let separate = if async_compute { QueueMode::SeparateCompute } else { QueueMode::SeparateDirect };
     let (mode, source) = if let Some(single) = single_queue_override(single) {
-        (
-            if single { QueueMode::Single } else { separate },
-            "REVIVE_SINGLE_QUEUE",
-        )
+        (if single { QueueMode::Single } else { separate }, "REVIVE_SINGLE_QUEUE")
     } else if let Some(single) = single_queue_override(legacy) {
-        (
-            if single { QueueMode::Single } else { separate },
-            "REVIVE_ONE_QUEUE",
-        )
-    } else if explicit {
+        (if single { QueueMode::Single } else { separate }, "REVIVE_ONE_QUEUE")
+    } else if async_compute {
         (separate, "REVIVE_ASYNC_COMPUTE_QUEUE")
     } else if auto_single_queue(native, adapter) {
         (QueueMode::Single, "adapter auto-policy")
-    } else if paired {
-        (separate, "REVIVE_SUBRENDER_ASYNC_COMPUTE")
     } else {
         (separate, "default")
     };
@@ -174,19 +136,6 @@ fn read_policy(native: bool, adapter: Option<(u32, u32)>) -> QueuePolicy {
         std::env::var("REVIVE_ASYNC_COMPUTE_QUEUE").ok().as_deref(),
         native,
         adapter,
-        std::env::var("REVIVE_ASYNC_COMPUTE")
-            .ok()
-            .as_deref()
-            .and_then(vx_core::switch::on_off)
-            == Some(false),
-        combined_compute_queue(
-            native,
-            adapter,
-            std::env::var("REVIVE_SUBRENDER_ASYNC_COMPUTE")
-                .ok()
-                .as_deref(),
-            std::env::var("REVIVE_ALIAS_SHARE").ok().as_deref(),
-        ),
     )
 }
 
@@ -580,68 +529,17 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        QueueMode, combined_compute_queue, parse_async_compute_queue, select_queue_policy,
-        single_queue_override,
-    };
+    use super::{QueueMode, parse_async_compute_queue, select_queue_policy, single_queue_override};
 
     #[test]
     fn explicit_queue_policy_wins_over_adapter_default() {
         let adapter = Some((0x10de, 0x2486));
-        let policy = select_queue_policy(None, None, None, true, adapter, false, false);
+        let policy = select_queue_policy(None, None, None, true, adapter);
         assert_eq!(policy.mode, QueueMode::Single);
-        let policy =
-            select_queue_policy(Some("0"), Some("1"), Some("1"), true, adapter, false, false);
+        let policy = select_queue_policy(Some("0"), Some("1"), Some("1"), true, adapter);
         assert_eq!(policy.mode, QueueMode::SeparateCompute);
-        let policy =
-            select_queue_policy(Some("1"), Some("0"), Some("1"), true, adapter, false, false);
+        let policy = select_queue_policy(Some("1"), Some("0"), Some("1"), true, adapter);
         assert_eq!(policy.mode, QueueMode::Single);
-    }
-
-    #[test]
-    fn combined_policy_preserves_driver_and_alias_pool_guards() {
-        for device in [0x73bf, 0x744c, 0x7550] {
-            let adapter = Some((0x1002, device));
-            let pair = |native, on, share| combined_compute_queue(native, adapter, on, share);
-            assert!(pair(true, Some(" On "), Some("0")));
-            assert!(!pair(false, Some("1"), Some("0")));
-            assert!(!pair(true, None, Some("0")));
-            for share in [None, Some("1"), Some("invalid")] {
-                assert!(!pair(true, Some("1"), share));
-            }
-            let mode = |single, legacy, queue, disabled| {
-                select_queue_policy(single, legacy, queue, true, adapter, disabled, true).mode
-            };
-            assert_eq!(mode(None, None, None, false), QueueMode::SeparateCompute);
-            assert_eq!(
-                mode(None, None, Some("off"), false),
-                QueueMode::SeparateDirect
-            );
-            assert_eq!(mode(None, None, Some("1"), true), QueueMode::SeparateDirect);
-            assert_eq!(mode(None, None, None, true), QueueMode::SeparateDirect);
-            assert_eq!(mode(Some("1"), None, None, false), QueueMode::Single);
-            assert_eq!(mode(None, Some("1"), None, false), QueueMode::Single);
-        }
-        for adapter in [
-            None,
-            Some((0x1002, 0x164e)),
-            Some((0x1002, 0x731f)),
-            Some((0x10de, 0x2684)),
-            Some((0x8086, 0x1234)),
-        ] {
-            assert!(!combined_compute_queue(true, adapter, Some("1"), Some("0")));
-        }
-        for adapter in [
-            (0x10de, 0x2486),
-            (0x10de, 0x2489),
-            (0x8086, 0x56a0),
-            (0x8086, 0x56a1),
-        ] {
-            assert_eq!(
-                select_queue_policy(None, None, None, true, Some(adapter), false, false).mode,
-                QueueMode::Single
-            );
-        }
     }
 
     #[test]

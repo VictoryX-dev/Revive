@@ -126,30 +126,10 @@ pub struct AsyncQueue {
     pub size: usize,
     /// The call of its constructor (`this`).
     pub construct: crate::mips::CallSite,
-    /// Cleanup runs before the sized free. It closes only the original six events.
-    pub destruct: crate::mips::CallSite,
-    pub event_close: usize,
     /// The events' offset in the object (by slot) and
     /// `frame_event_create_auto() -> handle`.
     pub events_at: usize,
     pub event_create: usize,
-}
-
-/// The worker constructor and the per-phase async eligibility query.
-/// The compute queue IDs and the IDs common to both kinds of context
-/// come from distinct pools. Neither is the graphics queue-slot mask.
-#[derive(Debug, Clone, Copy)]
-pub struct AsyncWorkers {
-    /// Load of the global switch into cl, with the worker number in edi.
-    pub create: Site,
-    pub enabled_at: usize,
-    /// Test of the thread flags with the title TLS block in rax, and the
-    /// query's existing false branch. TLS holds this task's compute context.
-    pub query: Site,
-    pub unavailable: Site,
-    pub compute_at: usize,
-    /// Other instructions the two substitutions depend on.
-    pub checks: &'static [Site],
 }
 
 /// The particle manager's three arrays by worker, which lie inside the
@@ -204,8 +184,7 @@ pub struct Subrender {
     /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
     pub async_compute: Site,
     pub async_queue: AsyncQueue,
-    pub async_workers: AsyncWorkers,
-    /// `mov byte [mask], 0x1F`: a bit for each recording thread's graphics context,
+    /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
     /// is made; a context without one indexes with -1. The mask is a byte,
     /// so the recording threads are eight at most.
@@ -217,8 +196,6 @@ pub struct Subrender {
     /// from r12 and the clearing of the second (record r13, slot rdi); in
     /// `gctx_worker_xrec_get_or_alloc` the load of the second into rbx, its
     /// store from rbx and the clearing of the first (record r14, slot r12).
-    /// The generation index from ctx+0x12190 stays in ebp and r15d
-    /// respectively through each triplet, including the clearing stores.
     pub track_slots: [Site; 6],
     /// The local lights' shadow maps keep a view of each depth target for
     /// each of five recording threads (`[12 rows][5]` of {views, count}, 16
@@ -268,100 +245,6 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
-    async_workers: AsyncWorkers {
-        create: Site {
-            rva: 0x43C_390A,
-            old: &[0x8A, 0x0D, 0x49, 0x00, 0x58, 0x06],
-        },
-        enabled_at: 0xA94_3959,
-        query: Site {
-            rva: 0x522_DDCD,
-            old: &[0xF6, 0x80, 0xD8, 0x12, 0, 0, 6],
-        },
-        unavailable: Site {
-            rva: 0x522_DDFF,
-            old: &[0x31, 0xC0, 0xEB, 0xE1],
-        },
-        compute_at: 0x1108,
-        checks: &[
-            // Separate pools of six compute queue IDs and twelve shared tracking IDs.
-            Site {
-                rva: 0x247_1140,
-                old: &[0xC6, 5, 0xCE, 0x6A, 0x17, 5, 0x3F],
-            },
-            Site {
-                rva: 0x247_116E,
-                old: &[0x66, 0xC7, 5, 0x41, 0x6D, 0x17, 5, 0xFF, 0x0F],
-            },
-            Site {
-                rva: 0x247_AA53,
-                old: &[0xC6, 0x46, 0x20, 5, 0xC7, 0x46, 0x24, 6, 0, 0, 0],
-            },
-            // edi starts at zero and advances by one. With cl zero the title
-            // stores null at worker+0x30 and skips the allocation-failure path.
-            Site {
-                rva: 0x43C_38C7,
-                old: &[0x31, 0xFF],
-            },
-            Site {
-                rva: 0x43C_398E,
-                old: &[0x48, 0xFF, 0xC7, 0x49, 0x83, 0xC5, 0x40],
-            },
-            Site {
-                rva: 0x43C_3922,
-                old: &[
-                    0x80, 0xF9, 1, 0x74, 0x79, 0x31, 0xC0, 0x49, 0x89, 0x45, 0x30, 0x48, 0x85,
-                    0xC0, 0x75, 9, 0xF6, 0xC1, 1, 0x0F, 0x85, 0x80, 0, 0, 0,
-                ],
-            },
-            Site {
-                rva: 0x43C_39A3,
-                old: &[0xE8, 0x38, 0x50, 0x55, 1, 0x8A, 0x0D, 0xAB, 0xFF, 0x57, 6],
-            },
-            // Worker dispatch, TLS publication, optional begin, rank and end.
-            Site {
-                rva: 0x43C_4303,
-                old: &[0x4D, 0x8B, 0x47, 0x30],
-            },
-            Site {
-                rva: 0x43C_4413,
-                old: &[0x49, 0x89, 0xB5, 8, 0x11, 0, 0],
-            },
-            Site {
-                rva: 0x43C_442E,
-                old: &[0x48, 0x85, 0xF6, 0x74, 0x0F],
-            },
-            Site {
-                rva: 0x43C_447B,
-                old: &[0x48, 0x85, 0xF6, 0x74, 0x0B],
-            },
-            Site {
-                rva: 0x43C_44CF,
-                old: &[0x4D, 0x8B, 0x65, 0, 0x4D, 0x85, 0xE4, 0x74, 0x1F],
-            },
-            Site {
-                rva: 0x43C_45EF,
-                old: &[0x48, 0x85, 0xF6, 0x74, 8],
-            },
-            Site {
-                rva: 0x247_5530,
-                old: &[0x48, 0x85, 0xC9, 0x0F, 0x85, 0x57, 0x45, 0x24, 0xFE, 0xC3],
-            },
-            // The original query branches on ZF and shares one epilogue.
-            Site {
-                rva: 0x522_DDCA,
-                old: &[0x48, 0x8B, 0],
-            },
-            Site {
-                rva: 0x522_DDD4,
-                old: &[0x74, 0x14],
-            },
-            Site {
-                rva: 0x522_DDE4,
-                old: &[0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3],
-            },
-        ],
-    },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
@@ -381,11 +264,6 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         free: Site { rva: 0x248_B607, old: &[0xBA, 0x60, 0x08, 0x00, 0x00] },
         size: 0x860,
         construct: CallSite { rva: 0x247_89C8, bytes: [0xE8, 0xA3, 0x1C, 0x00, 0x00] },
-        destruct: CallSite {
-            rva: 0x248_B602,
-            bytes: [0xE8, 0x49, 0x08, 0x00, 0x00],
-        },
-        event_close: 0x153_4710,
         events_at: 0x830,
         event_create: 0x19E_CD00,
     },
