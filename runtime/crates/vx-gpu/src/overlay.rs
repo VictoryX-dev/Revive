@@ -333,14 +333,17 @@ impl Look {
     }
 }
 
-// ReVIve's look (launcher/src/theme.rs): near-black surfaces, the brand red for the frame and
+// ReVIve's look (launcher/src/theme.rs): near-black surfaces, the theme's accent for the frame and
 // the row picked, white for values.
 const BACKGROUND: [u8; 3] = [11, 11, 12];
-const BORDER: [u8; 3] = brand::RED;
 const TITLE_BAND: [u8; 3] = [20, 20, 22];
-const SELECTED_BAND: [u8; 3] = [74, 8, 15];
 const RULE: [u8; 3] = [40, 40, 43];
 const MARK: [u8; 3] = [246, 246, 246];
+
+/// The row picked: the theme's accent, dark.
+fn selected_band(accent: [u8; 3]) -> [u8; 3] {
+    if accent == brand::RED { [74, 8, 15] } else { accent.map(|v| (u32::from(v) * 3 / 10) as u8) }
+}
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
@@ -409,6 +412,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
+    let accent = brand::skin().accent;
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
@@ -420,10 +424,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
+        fill(0, 0, width, one, accent);
+        fill(0, height - one, width, height, accent);
+        fill(0, 0, one, height, accent);
+        fill(width - one, 0, width, height, accent);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -434,7 +438,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, selected_band(accent)),
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
@@ -1306,10 +1310,10 @@ mod tests {
             }
         };
         if look.border {
-            fill(0, 0, width, one, super::BORDER);
-            fill(0, height - one, width, height, super::BORDER);
-            fill(0, 0, one, height, super::BORDER);
-            fill(width - one, 0, width, height, super::BORDER);
+            fill(0, 0, width, one, super::brand::skin().accent);
+            fill(0, height - one, width, height, super::brand::skin().accent);
+            fill(0, 0, one, height, super::brand::skin().accent);
+            fill(width - one, 0, width, height, super::brand::skin().accent);
         }
         let mut y = super::top(panel, &look);
         let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();

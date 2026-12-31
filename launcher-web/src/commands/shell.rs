@@ -296,3 +296,70 @@ pub fn import_close(app: State<App>, h: AppHandle) {
         c.user.import_offer_answered = true;
     })
 }
+
+/// The theme shown (js/themes.js), kept with the settings: the game's menus start in it.
+#[tauri::command(async)]
+pub fn launcher_theme(app: State<App>, h: AppHandle, id: String) {
+    if id.len() <= 16 && id.bytes().all(|b| b.is_ascii_lowercase()) {
+        let id = if id == "red" { String::new() } else { id };
+        with(&app, &h, |c| {
+            if c.user.theme != id {
+                c.user.theme = id;
+            }
+        })
+    }
+}
+
+/// The window's icon (taskbar, Alt+Tab) in the page's theme colours (js/themes.js): the red of the
+/// emblem and its tile's edge turned into `top` to `bottom`. The exe's own icon stays as built.
+#[tauri::command(async)]
+pub fn window_icon(w: tauri::WebviewWindow, top: [u8; 3], bottom: [u8; 3]) {
+    let rgba = themed(crate::mark::icon_rgba(64), 64, top, bottom);
+    let _ = w.set_icon(tauri::image::Image::new_owned(rgba, 64, 64));
+}
+
+/// `rgba` (`side` pixels wide) with its share of the brand red replaced, row by row from `top` to
+/// `bottom`. Every pixel of the icon is a mix of the near-black tile, white and that red: red is
+/// the only one of them whose red and green channels differ.
+fn themed(mut rgba: Vec<u8>, side: usize, top: [u8; 3], bottom: [u8; 3]) -> Vec<u8> {
+    let red = crate::mark::RED.map(f32::from);
+    if top == crate::mark::RED && bottom == top {
+        return rgba;
+    }
+    let last = (rgba.len() / 4 / side).saturating_sub(1).max(1) as f32;
+    for (i, p) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let down = (i / side) as f32 / last;
+        let share = ((f32::from(p[0]) - f32::from(p[1])) / (red[0] - red[1])).clamp(0.0, 1.0);
+        for c in 0..3 {
+            let to = f32::from(top[c]) + (f32::from(bottom[c]) - f32::from(top[c])) * down;
+            p[c] = (f32::from(p[c]) + (to - red[c]) * share).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_icon_takes_the_theme_and_keeps_its_white() {
+        let green = [118, 185, 0];
+        let was = crate::mark::icon_rgba(64);
+        let now = themed(was.clone(), 64, green, green);
+        let (mut coloured, mut white) = (0, 0);
+        for (a, b) in was.as_chunks::<4>().0.iter().zip(now.as_chunks::<4>().0) {
+            assert_eq!(a[3], b[3]);
+            if a[0] > 250 && a[1] < 30 && a[3] == 255 {
+                assert!((0..3).all(|c| b[c].abs_diff(green[c]) < 8), "{a:?} became {b:?}");
+                coloured += 1;
+            }
+            if a[..3].iter().all(|&v| v > 240) {
+                assert!(b[..3].iter().all(|&v| v > 225), "{a:?} became {b:?}");
+                white += 1;
+            }
+        }
+        assert!(coloured > 100 && white > 100, "{coloured} {white}");
+        assert_eq!(themed(was.clone(), 64, crate::mark::RED, crate::mark::RED), was);
+    }
+}

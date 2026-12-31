@@ -24,6 +24,15 @@
   --accent-surface: rgba(244, 42, 66, 0.12);
   --accent-border: rgba(244, 42, 66, 0.32);
   --accent-glow: rgba(244, 42, 66, 0.22);
+  /* What stands on a solid --accent (a switch's knob, a number). */
+  --on-accent: var(--text-primary);
+  /* Errors, crashes, removing something: red in every theme (css/themes.css). */
+  --danger: #F42A42;
+  --danger-hover: #FF4259;
+  --danger-surface: rgba(244, 42, 66, 0.12);
+  --danger-border: rgba(244, 42, 66, 0.32);
+  --danger-glow: rgba(244, 42, 66, 0.22);
+  --danger-rgb: 244, 42, 66;
   /* Text. */
   --text-primary: #F0F4FA;
   --text-secondary: #B6C2D4;
@@ -84,7 +93,7 @@ a { color: inherit; }
 .muted { color: var(--text-secondary); }
 .faint { color: var(--text-muted); }
 .lilac { color: var(--text-secondary); }
-.ok { color: var(--status-ok); } .warn { color: var(--status-warn); } .attn { color: var(--status-attn); } .err { color: var(--accent); }
+.ok { color: var(--status-ok); } .warn { color: var(--status-warn); } .attn { color: var(--status-attn); } .err { color: var(--danger); }
 .mono { font-family: var(--font-mono); font-size: 12px; }
 .eyebrow { font: 600 10.5px/1 var(--font-semi); letter-spacing: 0.16em; text-transform: uppercase; color: var(--text-muted); }
 .info-line { display: flex; gap: 8px; align-items: flex-start; color: var(--text-secondary); margin: 6px 0 0; font-size: 13px; }
@@ -162,7 +171,7 @@ a { color: inherit; }
 .row-rec button { margin-left: 6px; }
 .row.flash { animation: flash 2.2s var(--ease); }
 @keyframes flash { 0%, 30% { box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 18px -8px var(--accent-glow); background: var(--accent-surface); } 100% { box-shadow: inset 0 0 0 1.5px transparent; } }
-/* Marks: changed from the default (red square), unsaved (yellow), applies at the next start. */
+/* Marks: changed from the default (a square in the accent), unsaved (yellow), applies at the next start. */
 .mark { display: inline-flex; align-items: center; gap: 4px; font: 600 10.5px/1 var(--font-semi); letter-spacing: 0.04em; padding: 3px 6px; border-radius: 3px; }
 .mark.changed { width: 7px; height: 7px; padding: 0; background: var(--accent); border-radius: 1px; }
 .mark.unsaved { color: var(--status-warn); background: rgba(var(--warn-rgb), 0.1); border: 1px solid rgba(var(--warn-rgb), 0.35); }
@@ -191,8 +200,8 @@ a { color: inherit; }
 .btn.slant:focus-visible { outline-color: var(--cta-text); outline-offset: -5px; }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
 .btn.ghost:hover { color: var(--text-primary); background: var(--bg-card-hover); }
-.btn.danger { color: var(--accent-hover); border-color: var(--accent-border); background: var(--accent-surface); }
-.btn.danger:hover { background: rgba(var(--accent-rgb), 0.18); color: var(--text-primary); }
+.btn.danger { color: var(--danger-hover); border-color: var(--danger-border); background: var(--danger-surface); }
+.btn.danger:hover { background: rgba(var(--danger-rgb), 0.18); color: var(--text-primary); }
 .link { background: none; border: 0; padding: 0; color: var(--text-secondary); font: 600 12.5px var(--font-semi); cursor: pointer; transition: color 0.15s; }
 .link:hover { color: var(--text-primary); }
 .link.red { color: var(--accent); }
@@ -211,7 +220,7 @@ a { color: inherit; }
 }
 .toggle:active::after { width: 20px; }
 .toggle[aria-checked="true"] { background: var(--accent); border-color: var(--accent-hover); }
-.toggle[aria-checked="true"]::after { transform: translateX(18px); background: var(--text-primary); }
+.toggle[aria-checked="true"]::after { transform: translateX(18px); background: var(--on-accent); }
 .toggle[aria-checked="true"]:active::after { transform: translateX(14px); }
 .toggle:disabled { opacity: 0.35; cursor: not-allowed; }
 
@@ -279,7 +288,7 @@ textarea.field { height: auto; padding: 8px 11px; resize: vertical; font-family:
 }
 .badge.green, .badge.rec { color: var(--status-ok); background: var(--status-ok-surface); }
 .badge.yellow { color: var(--status-warn); background: rgba(var(--warn-rgb), 0.13); }
-.badge.red { color: var(--accent-hover); background: var(--accent-surface); }
+.badge.red { color: var(--danger-hover); background: var(--danger-surface); }
 .badge.white { color: var(--cta-text); background: var(--cta-bg); }
 .kbd {
   display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; font: 600 11px/1 var(--font-mono);
@@ -301,7 +310,7 @@ textarea.field { height: auto; padding: 8px 11px; resize: vertical; font-family:
   font: 12px/1.55 var(--font-mono); background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
   padding: 8px 10px; overflow: auto; max-height: 300px; white-space: pre; color: var(--text-secondary);
 }
-.log .e { color: var(--accent-hover); } .log .w { color: var(--status-warn); } .log .c { color: var(--text-primary); }
+.log .e { color: var(--danger-hover); } .log .w { color: var(--status-warn); } .log .c { color: var(--text-primary); }
 
 /* ---- Skeleton (while data loads) --------------------------------------------------------- */
 .skel {
@@ -322,7 +331,7 @@ textarea.field { height: auto; padding: 8px 11px; resize: vertical; font-family:
 .toast.out { animation: toast-out 0.35s var(--ease) forwards; }
 .toast .t-icon { width: 22px; height: 22px; display: grid; place-items: center; clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%); color: var(--cta-text); }
 .toast.ok .t-icon { background: var(--status-ok); } .toast.info .t-icon { background: var(--cta-bg); }
-.toast.warn .t-icon { background: var(--status-warn); } .toast.attn .t-icon { background: var(--status-attn); } .toast.err .t-icon { background: var(--accent); color: var(--text-primary); }
+.toast.warn .t-icon { background: var(--status-warn); } .toast.attn .t-icon { background: var(--status-attn); } .toast.err .t-icon { background: var(--danger); color: var(--text-primary); }
 .toast .t-text { font: 600 13px/1.45 var(--font-semi); color: var(--text-primary); }
 .toast .t-x { background: none; border: 0; color: var(--text-muted); cursor: pointer; font-size: 14px; padding: 0 2px; }
 .toast .t-x:hover { color: var(--text-primary); }

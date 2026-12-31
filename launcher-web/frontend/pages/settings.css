@@ -97,6 +97,18 @@
 .tune-changes b { color: var(--text-primary); }
 .tune-why li { padding: 2px 0; font-size: 12.5px; line-height: 1.45; color: var(--text-secondary); }
 
+/* The launcher's theme: one tile each, its emblem in its own colours. */
+.page-settings .theme-row { padding: 13px 0; border-bottom: 1px solid var(--border-subtle); }
+.page-settings .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px; margin-top: 12px; }
+.page-settings .theme-tile {
+  display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 14px 8px 11px; border-radius: var(--radius);
+  border: 1px solid var(--border-default); background: var(--bg-input); color: var(--text-secondary); font: 600 12.5px/1 var(--font-semi); cursor: pointer;
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+}
+.page-settings .theme-tile img { width: 50px; height: auto; display: block; }
+.page-settings .theme-tile:hover { color: var(--text-primary); background: var(--bg-card-hover); border-color: var(--border-strong); }
+.page-settings .theme-tile[aria-pressed="true"] { color: var(--text-primary); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+
 /* One-click Upscaler & Frame-Gen SDK bar. */
 .sdk-card {
   margin-top: 14px; padding: 13px 16px; border: 1px solid var(--border-default);

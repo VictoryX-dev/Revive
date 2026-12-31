@@ -7,8 +7,8 @@
 /// The brand's accent, Alizarin Cherry #F42A42 (the emblem's triangle).
 pub const RED: [u8; 3] = [0xF4, 0x2A, 0x42];
 
-/// The wordmark's pieces from the left: the text, and whether it is in [`RED`] (the V and I in the
-/// middle) or white. Drawn one after another they read "REVIVE".
+/// The wordmark's pieces from the left: the text, and whether it is in the accent (the V and I in
+/// the middle) or light. Drawn one after another they read "REVIVE".
 pub const WORDMARK: [(&str, bool); 3] = [("RE", false), ("VI", true), ("VE", false)];
 
 /// The wordmark's letters in one piece.
@@ -17,6 +17,101 @@ pub const WORD: &str = "REVIVE";
 /// The light the wordmark's other letters are in on a dark ground: the brand's primary text,
 /// #F0F4FA.
 pub const WHITE: [u8; 3] = [0xF0, 0xF4, 0xFA];
+
+/// The colours of one of the launcher's themes (`launcher-web/frontend/css/themes.css`, and the
+/// emblem's in `js/themes.js`), for the F9 HUD, the F10 menu and the pipelines' progress panel.
+/// What says good, near the limit or wrong is the same in every theme and is not here.
+#[derive(Debug, PartialEq)]
+pub struct Skin {
+    pub id: &'static str,
+    pub accent: [u8; 3],
+    /// The emblem's coloured part, from its top to its bottom, and its light part.
+    pub logo: [[u8; 3]; 2],
+    pub ink: [u8; 3],
+    /// The menu's ground, top and bottom, and the light in its corners.
+    pub ground: [[u8; 3]; 2],
+    pub glow: [u8; 3],
+    /// The row picked.
+    pub pill: [u8; 3],
+    /// The HUD's ground at its top (its bottom is the menu's), its edge, and its tracks.
+    pub panel: [u8; 3],
+    pub edge: [u8; 3],
+    pub track: [u8; 3],
+    /// Text: primary, secondary, muted.
+    pub text: [u8; 3],
+    pub soft: [u8; 3],
+    pub dim: [u8; 3],
+}
+
+const fn hex(v: u32) -> [u8; 3] {
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+/// The launcher's themes, ReVIve Red first.
+pub static SKINS: [Skin; 7] = [
+    Skin {
+        id: "red", accent: RED, logo: [RED, RED], ink: WHITE,
+        ground: [hex(0x10151D), hex(0x0B0F14)], glow: hex(0x5E1220), pill: hex(0x1A222D),
+        panel: hex(0x131921), edge: hex(0x2E3642), track: hex(0x242C38),
+        text: WHITE, soft: hex(0xB6C2D4), dim: hex(0x7E8DA3),
+    },
+    Skin {
+        id: "green", accent: hex(0x76B900), logo: [hex(0x76B900), hex(0x76B900)], ink: WHITE,
+        ground: [hex(0x12160F), hex(0x0C0F0B)], glow: hex(0x2D4700), pill: hex(0x20271B),
+        panel: hex(0x181D15), edge: hex(0x31342F), track: hex(0x2B3325),
+        text: hex(0xF1F6EC), soft: hex(0xBCC7B1), dim: hex(0x86937A),
+    },
+    Skin {
+        id: "blue", accent: hex(0x1F9BF5), logo: [hex(0x1F9BF5), hex(0x1F9BF5)], ink: WHITE,
+        ground: [hex(0x0D1522), hex(0x080E18)], glow: hex(0x093962), pill: hex(0x18263C),
+        panel: hex(0x111C2D), edge: hex(0x2D333D), track: hex(0x20304A),
+        text: hex(0xEEF5FD), soft: hex(0xAFC2DA), dim: hex(0x768BA8),
+    },
+    Skin {
+        id: "neon", accent: hex(0xFF2E9A), logo: [hex(0xFF2E9A), hex(0x22DDF5)], ink: hex(0xF6EEFF),
+        ground: [hex(0x150D24), hex(0x0D0818)], glow: hex(0x650E3D), pill: hex(0x291A45),
+        panel: hex(0x1D1232), edge: hex(0x322D3D), track: hex(0x342257),
+        text: hex(0xF6EEFF), soft: hex(0xC7B4E3), dim: hex(0x9180B0),
+    },
+    Skin {
+        id: "obsidian", accent: hex(0x8A93A3), logo: [hex(0x8A93A3), hex(0x8A93A3)], ink: hex(0xF2F3F5),
+        ground: [hex(0x0E0E10), hex(0x070708)], glow: hex(0x2C3037), pill: hex(0x1D1D21),
+        panel: hex(0x131316), edge: hex(0x2D2D2E), track: hex(0x29292E),
+        text: hex(0xF2F3F5), soft: hex(0xB4B7BE), dim: hex(0x82858E),
+    },
+    Skin {
+        id: "sunset", accent: hex(0xFF7A45), logo: [hex(0xFFB03A), hex(0xFF4F7B)], ink: hex(0xFFF4EC),
+        ground: [hex(0x1C1118), hex(0x130B10)], glow: hex(0x652811), pill: hex(0x36202E),
+        panel: hex(0x271721), edge: hex(0x393033), track: hex(0x442A3A),
+        text: hex(0xFFF4EC), soft: hex(0xDCBFB8), dim: hex(0xA68A8A),
+    },
+    Skin {
+        id: "violet", accent: hex(0x9B6BFF), logo: [hex(0x9B6BFF), hex(0x9B6BFF)], ink: hex(0xF2EFFC),
+        ground: [hex(0x131022), hex(0x0C0A16)], glow: hex(0x39226E), pill: hex(0x25203F),
+        panel: hex(0x1A162E), edge: hex(0x312F3B), track: hex(0x302A50),
+        text: hex(0xF2EFFC), soft: hex(0xBDB5DA), dim: hex(0x8A82AA),
+    },
+];
+
+fn skin_named(name: &str) -> Option<&'static Skin> {
+    let name = name.trim();
+    SKINS.iter().find(|skin| skin.id.eq_ignore_ascii_case(name))
+}
+
+/// The theme of this run (`REVIVE_THEME`, the launcher's theme): ReVIve Red unasked, or for a
+/// name that is none.
+pub fn skin() -> &'static Skin {
+    static NOW: std::sync::OnceLock<&'static Skin> = std::sync::OnceLock::new();
+    NOW.get_or_init(|| {
+        let Some(asked) = std::env::var("REVIVE_THEME").ok().filter(|v| !v.trim().is_empty()) else {
+            return &SKINS[0];
+        };
+        skin_named(&asked).unwrap_or_else(|| {
+            tracing::warn!(asked, "REVIVE_THEME names no theme; ReVIve Red is used");
+            &SKINS[0]
+        })
+    })
+}
 
 /// The wordmark as a panel's spans from `column` on, each piece in its colour (a panel drawn
 /// in text has no emblem; the settings menu's look puts it before them).
@@ -28,7 +123,7 @@ pub fn spans(column: u16) -> Vec<super::Span> {
             let span = super::Span {
                 column: at,
                 text: text.into(),
-                tone: super::Tone::Rgb(if red { RED } else { WHITE }),
+                tone: super::Tone::Rgb(if red { skin().accent } else { skin().ink }),
             };
             at += text.len() as u16;
             span
@@ -107,10 +202,30 @@ impl Bitmap {
     }
 }
 
-/// The emblem's bitmap, read once.
+/// The emblem's bitmap in this run's theme, made once.
 fn emblem() -> Bitmap {
     static B: std::sync::OnceLock<Bitmap> = std::sync::OnceLock::new();
-    *B.get_or_init(|| Bitmap::of(EMBLEM))
+    *B.get_or_init(|| emblem_in(skin()))
+}
+
+/// The emblem in the colours of `skin`: every pixel of the file is a mix of [`RED`] and [`WHITE`],
+/// and keeps its share of each (as `launcher-web/frontend/js/themes.js` does).
+fn emblem_in(skin: &Skin) -> Bitmap {
+    let own = Bitmap::of(EMBLEM);
+    if skin.logo == [RED, RED] && skin.ink == WHITE {
+        return own;
+    }
+    let mut px = own.px.to_vec();
+    let (last, row) = ((own.h - 1) as f32, own.w as usize);
+    for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let down = (i / row) as f32 / last;
+        let share = ((f32::from(WHITE[1]) - f32::from(p[1])) / f32::from(WHITE[1] - RED[1])).clamp(0.0, 1.0);
+        for c in 0..3 {
+            let [top, bottom, ink] = [skin.logo[0][c], skin.logo[1][c], skin.ink[c]].map(f32::from);
+            p[c] = (ink + (top + (bottom - top) * down - ink) * share).round() as u8;
+        }
+    }
+    Bitmap { px: px.leak(), ..own }
 }
 
 /// The emblem's width over its height.
@@ -213,6 +328,61 @@ mod tests {
     fn the_hud_theme_red_is_the_brand_red() {
         // `hud/config.rs` keeps its own literal (the launcher compiles that file alone).
         assert_eq!(super::super::hud::config::BRAND, RED);
+    }
+
+    /// The launcher's own files are where a theme is made: the game's colours are those.
+    #[test]
+    fn the_skins_are_the_launchers_themes() {
+        const JS: &str = include_str!("../../../../../launcher-web/frontend/js/themes.js");
+        const CSS: &str = include_str!("../../../../../launcher-web/frontend/css/themes.css");
+        let code = |c: [u8; 3]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        assert_eq!(JS.matches("{ id: '").count(), SKINS.len());
+        for skin in &SKINS {
+            let line = JS.lines().find(|l| l.contains(&format!("{{ id: '{}'", skin.id))).expect(skin.id);
+            for c in [skin.logo[0], skin.logo[1], skin.ink] {
+                assert!(line.contains(&code(c)), "{} {}", skin.id, code(c));
+            }
+            assert_eq!(skin_named(&skin.id.to_uppercase()), Some(skin));
+            if skin.id == "red" {
+                continue;
+            }
+            let block = CSS.split(&format!("[data-theme=\"{}\"] {{", skin.id)).nth(1).expect(skin.id);
+            let block = &block[..block.find('}').unwrap()];
+            for (token, c) in [
+                ("--accent", skin.accent), ("--bg-canvas-elevated", skin.ground[0]), ("--bg-canvas", skin.ground[1]),
+                ("--text-primary", skin.text), ("--text-secondary", skin.soft), ("--text-muted", skin.dim),
+            ] {
+                assert!(block.contains(&format!("{token}: {};", code(c))), "{} {token}", skin.id);
+            }
+        }
+        assert_eq!(skin_named("no such theme"), None);
+    }
+
+    #[test]
+    fn the_emblem_takes_a_themes_colours_and_keeps_its_shape() {
+        let own = Bitmap::of(EMBLEM);
+        assert_eq!(emblem_in(&SKINS[0]).px, own.px);
+        for skin in &SKINS[1..] {
+            let made = emblem_in(skin);
+            assert_eq!((made.w, made.h), (own.w, own.h));
+            let near = |p: &[u8], c: [u8; 3]| (0..3).all(|i| p[i].abs_diff(c[i]) < 12);
+            let (mut accent, mut light) = (0, 0);
+            for (i, (a, b)) in own.px.chunks_exact(4).zip(made.px.chunks_exact(4)).enumerate() {
+                assert_eq!(a[3], b[3]);
+                if a[3] < 255 {
+                    continue;
+                }
+                let down = (i as u32 / own.w) as f32 / (own.h - 1) as f32;
+                let colour = std::array::from_fn(|c| {
+                    let [top, bottom] = [skin.logo[0][c], skin.logo[1][c]].map(f32::from);
+                    (top + (bottom - top) * down) as u8
+                });
+                accent += u32::from(near(a, RED) && near(b, colour));
+                light += u32::from(near(a, WHITE) && near(b, skin.ink));
+                assert!(!near(a, RED) || near(b, colour), "{} {a:?} {b:?}", skin.id);
+            }
+            assert!(accent > 500 && light > 500, "{} {accent} {light}", skin.id);
+        }
     }
 
     #[test]

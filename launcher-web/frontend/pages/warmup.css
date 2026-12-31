@@ -41,7 +41,7 @@ html.reduce .page-warmup .wu-bar i { animation: none; width: 100%; opacity: 0.55
 .page-warmup .prep-title { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; font-size: 20px; }
 .page-warmup .prep-title.ok { color: var(--status-ok); }
 .page-warmup .prep-title.warn { color: var(--status-warn); }
-.page-warmup .prep-title.err { color: var(--accent-hover); }
+.page-warmup .prep-title.err { color: var(--danger-hover); }
 .page-warmup .prep-btn { flex: none; min-width: 128px; max-width: 100%; min-height: 34px; height: auto; padding-block: 8px; white-space: normal; overflow-wrap: anywhere; }
 .page-warmup .prep-scope { display: flex; align-items: center; gap: 12px; margin-top: 14px; font-size: 12.5px; }
 .page-warmup .prep-scope .seg { flex: none; }
@@ -83,7 +83,7 @@ html.reduce .page-warmup .prep-bar.indet i { animation: none; width: 100%; opaci
 .page-warmup .steps { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .page-warmup .steps li { display: flex; gap: 12px; align-items: flex-start; color: var(--text-secondary); font-size: 13px; }
 .page-warmup .steps .n {
-  flex: none; width: 24px; height: 22px; display: grid; place-items: center; color: var(--text-primary); font: 600 12.5px/1 var(--font-semi);
+  flex: none; width: 24px; height: 22px; display: grid; place-items: center; color: var(--on-accent); font: 600 12.5px/1 var(--font-semi);
   background: var(--accent); clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%); box-shadow: 0 0 12px var(--accent-glow);
 }
 
@@ -99,7 +99,7 @@ html.reduce .page-warmup .prep-bar.indet i { animation: none; width: 100%; opaci
 .page-warmup .check { display: flex; align-items: center; gap: 7px; font-size: 12.5px; margin-top: 8px; }
 .page-warmup .check.ok { color: var(--status-ok); }
 .page-warmup .check.warn { color: var(--status-warn); }
-.page-warmup .check.err { color: var(--accent-hover); }
+.page-warmup .check.err { color: var(--danger-hover); }
 .page-warmup .go { margin-top: 12px; flex-wrap: wrap; }
 .page-warmup .recording-note { margin-top: 12px; padding: 10px 14px; border-left: 3px solid var(--accent); background: var(--accent-muted); border-radius: var(--radius-sm); }
 .page-warmup .recording-note strong { font-variant-numeric: tabular-nums; }
@@ -122,7 +122,7 @@ html.reduce .page-warmup .prep-bar.indet i { animation: none; width: 100%; opaci
 .page-warmup .pack-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 18px; }
 .page-warmup .pack-title.ok { color: var(--status-ok); }
 .page-warmup .pack-title.warn { color: var(--status-warn); }
-.page-warmup .pack-title.err { color: var(--accent-hover); }
+.page-warmup .pack-title.err { color: var(--danger-hover); }
 .page-warmup .pack-desc { margin: 12px 0 0; font-size: 13px; line-height: 1.55; color: var(--text-secondary); }
 .page-warmup .pack-hint { display: flex; align-items: flex-start; gap: 7px; margin-top: 10px; font-size: 12.5px; color: var(--text-secondary); }
 .page-warmup .pack-hint svg { flex: none; margin-top: 2px; color: var(--text-muted); }

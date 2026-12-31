@@ -21,7 +21,7 @@
 .tile-note { font: 400 12.5px var(--font); color: var(--text-secondary); }
 .dot.ok { color: var(--status-ok); }
 .dot.warn { color: var(--status-warn); box-shadow: 0 0 10px rgba(var(--warn-rgb), 0.5); }
-.dot.err { color: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
+.dot.err { color: var(--danger); box-shadow: 0 0 10px var(--danger-glow); }
 .dot.attn { color: var(--status-attn); }
 .why-row { display: grid; grid-template-columns: 14px 84px 1fr; gap: 10px; align-items: start; padding: 9px 0; border-bottom: 1px solid var(--border-subtle); font-size: 12.8px; }
 .why-row:last-child { border-bottom: 0; }

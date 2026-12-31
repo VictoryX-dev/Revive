@@ -31,7 +31,7 @@ html.plain #bg .art { display: none; }
   transition: background 0.15s, color 0.15s; -webkit-app-region: no-drag;
 }
 #titlebar .wbtn:hover { background: var(--bg-card-hover); color: var(--text-primary); }
-#titlebar .wbtn.close:hover { background: var(--accent); color: var(--text-primary); }
+#titlebar .wbtn.close:hover { background: var(--danger); color: var(--text-primary); }
 
 /* ---- Sidebar (frosted glass) ------------------------------------------------------------ */
 #side {
@@ -108,12 +108,12 @@ html.plain #side { background: var(--bg-canvas-elevated); -webkit-backdrop-filte
   color: var(--status-ok); background: var(--status-ok-surface); border: 1px solid var(--status-ok-border);
 }
 .dock .state.run { color: var(--status-warn); background: rgba(var(--warn-rgb), 0.1); border-color: rgba(var(--warn-rgb), 0.34); }
-.dock .state.bad { color: var(--accent); background: var(--accent-surface); border-color: var(--accent-border); }
+.dock .state.bad { color: var(--danger); background: var(--danger-surface); border-color: var(--danger-border); }
 .dock .mid { flex: 1; min-width: 0; }
 .dock .mid .top { display: flex; align-items: center; gap: 10px; }
 .dock .summary { margin-top: 5px; color: var(--text-secondary); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dock .summary .sep { color: var(--text-muted); margin: 0 7px; }
-.dock .blocker { margin-top: 5px; color: var(--accent-hover); font-size: 13px; display: flex; gap: 10px; align-items: center; }
+.dock .blocker { margin-top: 5px; color: var(--danger-hover); font-size: 13px; display: flex; gap: 10px; align-items: center; }
 .unsaved-pill {
   height: 21px; padding: 0 9px; border-radius: 3px; border: 1px solid rgba(var(--warn-rgb), 0.5); background: rgba(var(--warn-rgb), 0.1);
   color: var(--status-warn); font: 600 11px var(--font-semi); cursor: pointer; animation: rise 0.35s var(--ease);

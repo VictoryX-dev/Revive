@@ -178,6 +178,9 @@ pub struct UserSettings {
     pub skip_first_tune: bool,
     /// A plain dark window instead of the picture behind it and the glass panels.
     pub plain_background: bool,
+    /// The window's colour theme, by the name the page gives it (js/themes.js): the in-game menus
+    /// take it too (`REVIVE_THEME`). Empty: ReVIve Red.
+    pub theme: String,
 }
 
 impl Default for UserSettings {
@@ -211,6 +214,7 @@ impl Default for UserSettings {
             detected_at: None,
             skip_first_tune: false,
             plain_background: false,
+            theme: String::new(),
         }
     }
 }

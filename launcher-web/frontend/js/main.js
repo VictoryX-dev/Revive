@@ -6,6 +6,7 @@ import { morph } from './morph.js';
 import * as ui from './ui.js';
 import * as fx from './fx.js';
 import { t, tb, LANGUAGES, language, setLanguage } from './i18n.js';
+import { THEMES, theme, setTheme, initTheme, logo } from './themes.js';
 import { openPalette, addProvider, paletteOpen } from './palette.js';
 import { PAGES } from '../pages/registry.js';
 import { installDialogs } from './dialogs.js';
@@ -47,7 +48,7 @@ export const api = {
   on(name, fn) { handlers[name].add(fn); return () => handlers[name].delete(fn); },
   ui, icon, fx,
   addPaletteItems: addProvider,
-  /** Web-only preferences (not in launcher.toml): reduce effects. */
+  /** Web-only preferences (not in launcher.toml): reduce effects, language, theme. */
   prefs: {
     get reduce() { return localStorage.getItem('revive.reduce') === '1'; },
     set reduce(on) { localStorage.setItem('revive.reduce', on ? '1' : '0'); fx.setReduce(on); },
@@ -55,6 +56,10 @@ export const api = {
     get language() { return language(); },
     set language(id) { setLanguage(id); redraw(); },
     languages: LANGUAGES.map((l) => ({ v: l.id, label: l.name })),
+    /** The launcher's colours and emblem (themes.js). */
+    get theme() { return theme(); },
+    set theme(id) { setTheme(id); redraw(); },
+    get themes() { return THEMES.map((x) => ({ id: x.id, name: x.name, logo: logo(x.id) })); },
   },
 };
 
@@ -65,7 +70,7 @@ function frame() {
   <div id="app">
     <aside id="side">
       <div class="brand" data-tauri-drag-region>
-        <img class="emblem" src="assets/emblem.png" alt="ReVIve" draggable="false" data-tauri-drag-region>
+        <img class="emblem" data-logo src="${logo()}" alt="ReVIve" draggable="false" data-tauri-drag-region>
       </div>
       <nav id="nav"></nav>
       <div class="side-foot" id="side-foot"></div>
@@ -104,7 +109,7 @@ function markPage() {
   else current.el.lang = 'en';
 }
 
-/** Everything again in the language just picked. */
+/** Everything again in the language or theme just picked. */
 function redraw() {
   labelWindow();
   drawNav();
@@ -327,11 +332,13 @@ addProvider(() => [
   { title: t('Save settings'), desc: t('Write the changed game settings (Ctrl+S).'), where: t('Action'), icon: 'check', words: 'save settings', group: t('Actions'), run: save },
   { title: t('Check for updates'), desc: t('Ask GitHub for the newest release.'), where: t('Action'), icon: 'download', words: 'check updates', group: t('Actions'), run: () => api.call('update_check').then(applyShell) },
   ...LANGUAGES.filter((l) => l.id !== language()).map((l) => ({ title: `${t('Launcher language')}: ${l.name}`, where: t('Action'), icon: 'window', words: 'launcher language', group: t('Actions'), run: () => { api.prefs.language = l.id; } })),
+  ...THEMES.filter((x) => x.id !== theme()).map((x) => ({ title: `${t('Launcher theme')}: ${x.name}`, where: t('Action'), icon: 'window', words: 'launcher theme colour color dark logo', group: t('Actions'), run: () => { api.prefs.theme = x.id; } })),
 ]);
 
 // ---- Start ----------------------------------------------------------------------------------
 async function start() {
-  document.body.insertAdjacentHTML('beforeend', `<div id="splash"><div class="inner"><img src="assets/emblem.png" alt=""><div class="wordmark">RE<i>VI</i>VE</div><div class="tagline">COMPATIBILITY RUNTIME</div><div class="load"></div></div></div>`);
+  await initTheme();
+  document.body.insertAdjacentHTML('beforeend', `<div id="splash"><div class="inner"><img data-logo src="${logo()}" alt=""><div class="wordmark">RE<i>VI</i>VE</div><div class="tagline">COMPATIBILITY RUNTIME</div><div class="load"></div></div></div>`);
   frame();
   ui.installComponents();
   fx.install();

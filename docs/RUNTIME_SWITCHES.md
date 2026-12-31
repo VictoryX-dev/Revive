@@ -29,6 +29,7 @@ The runtime (`revive-runtime.exe`) is configured through environment variables p
 | `REVIVE_PROMPTS` | `auto` by default (`xbox`, `playstation`, `keys`); unset when left to the game menu | The button pictures the game shows |
 | `REVIVE_TRAINER` | `1` (on by default) | Mod menus' shared controller page |
 | `REVIVE_PERF_OVERLAY` | your choice; left to the game menu by default | The performance HUD at the start (F9 in game, Shift+F9 next preset) |
+| `REVIVE_THEME` | the launcher's theme (Settings → Launcher & look); unset with ReVIve Red | The colours of the performance HUD, the F10 menu, the ReVIve badge over the pause menu and map, and the pipelines' progress panel |
 | `REVIVE_DISPLAY_MODE` | your choice; left to the game menu by default | The window at the start |
 | `REVIVE_LOG` | your filter, when set | Log filter |
 

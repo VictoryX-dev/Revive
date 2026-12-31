@@ -12,6 +12,8 @@ export const shellState = {
 
 export default {
   shell_view: () => ({ ...shellState }),
+  window_icon: () => null,
+  launcher_theme: () => null,
   poll: () => ({ ...shellState }),
   play_or_close: (_, m) => {
     if (shellState.preparing) return { ...shellState };

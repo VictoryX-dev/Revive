@@ -82,7 +82,7 @@ fn card(w: u32, h: u32, items: &[&str], at: usize, ps: bool) -> Option<(u32, u32
         mid,
         if button { "ReVIve" } else { t("menu.title") },
         font(19.0),
-        WHITE,
+        white(),
     );
     if button {
         for (x, label) in [
@@ -92,14 +92,14 @@ fn card(w: u32, h: u32, items: &[&str], at: usize, ps: bool) -> Option<(u32, u32
             c.rounded(
                 (x * u, mid - 13.0 * u, (x + 36.0) * u, mid + 13.0 * u),
                 6.0 * u,
-                WHITE,
+                white(),
                 1.0,
             );
             let f = font(15.0);
             let tw = c.width(label, f);
             c.text((x + 18.0) * u - tw / 2.0, mid, label, f, INK);
         }
-        c.text(198.0 * u, mid, "+", font(16.0), SOFT);
+        c.text(198.0 * u, mid, "+", font(16.0), soft());
     } else {
         let right = (width - 26.0) * u;
         c.text_right(
@@ -107,7 +107,7 @@ fn card(w: u32, h: u32, items: &[&str], at: usize, ps: bool) -> Option<(u32, u32
             mid,
             &format!("{} / {}", at + 1, items.len()),
             font(14.0),
-            SOFT,
+            soft(),
         );
         for (i, label) in items.iter().enumerate() {
             let y = (88.0 + 43.0 * i as f32) * u;
@@ -116,25 +116,25 @@ fn card(w: u32, h: u32, items: &[&str], at: usize, ps: bool) -> Option<(u32, u32
                 c.rounded(
                     (17.0 * u, y - 20.0 * u, right + 9.0 * u, y + 20.0 * u),
                     6.0 * u,
-                    PILL,
+                    pill(),
                     1.0,
                 );
                 c.rounded(
                     (17.0 * u, y - 12.0 * u, 21.0 * u, y + 12.0 * u),
                     2.0 * u,
-                    PINK,
+                    accent(),
                     1.0,
                 );
             }
             let f = font(17.0);
             let text = c.fitted(label, f, right - 70.0 * u);
-            c.text(34.0 * u, y, &text, f, if active { WHITE } else { SOFT });
+            c.text(34.0 * u, y, &text, f, if active { white() } else { soft() });
             c.text_right(
                 right - 6.0 * u,
                 y,
                 "›",
                 font(23.0),
-                if active { WHITE } else { DIM },
+                if active { white() } else { dim_text() },
             );
         }
         let (select, back) = if ps { ("×", "○") } else { ("A", "B") };
@@ -144,7 +144,7 @@ fn card(w: u32, h: u32, items: &[&str], at: usize, ps: bool) -> Option<(u32, u32
             t("look.foot.back")
         );
         let help = c.fitted(&help, font(14.0), right - 34.0 * u);
-        c.text_right(right, (height - 31.0) * u, &help, font(14.0), WHITE);
+        c.text_right(right, (height - 31.0) * u, &help, font(14.0), white());
     }
     Some((cw, ch, c.finish()))
 }

@@ -35,6 +35,10 @@ black, no pure white for text, no `#FF0000`/`#FF1A27`):
   `--cta-bg` (solid, opaque), `--cta-bg-hover`, `--cta-text`.
 - Status: `--status-ok`, `--status-ok-surface`, `--status-ok-border` (Ready, Done, ticks);
   `--status-warn` and `--status-attn` for unsaved and attention.
+- Themes (`css/themes.css`, `js/themes.js`): `<html data-theme>` sets the tokens again; the values
+  above are the default, ReVIve Red. Never use `--accent` for something wrong: errors, crashes and
+  removing are `--danger` (`-hover`, `-surface`, `-border`, `-glow`, `-rgb`), red in every theme.
+  Text on a solid `--accent` is `--on-accent`. The emblem is `logo()` with `data-logo` on the `<img>`.
 - A tint of a token: `rgba(var(--ink-rgb), a)` (text), `--accent-rgb`, `--canvas-rgb`,
   `--shade-rgb` (shadows), `--ok-rgb`, `--warn-rgb`, `--attn-rgb`.
 - The background is a still, matte wallpaper (`assets/background.jpg`); Plain background is the

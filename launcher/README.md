@@ -74,6 +74,7 @@ Every inherited `REVIVE_*` and legacy `VICTORYX_*` environment variable is clear
 | `REVIVE_DS_TRIGGERS` | `1` by default (`0` or left to F10) |
 | `REVIVE_PROMPTS` | `auto` (`xbox`, `playstation`, `keys`, or left to F10) |
 | `REVIVE_TRAINER` | `1` by default |
+| `REVIVE_THEME` | The launcher's theme, for the in-game menus (unset with ReVIve Red) |
 | `REVIVE_PERF_OVERLAY`, `REVIVE_DISPLAY_MODE`, `REVIVE_LOG` | Applied when chosen |
 
 Command line (run with working directory set to `revive-runtime.exe`'s folder):

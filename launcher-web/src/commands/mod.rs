@@ -59,7 +59,7 @@ pub fn woke(app: &App) {
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         // shell (sidebar, title bar, launch bar, search index, toasts, poll)
-        shell::shell_view, shell::poll, shell::play_or_close, shell::save_settings, shell::dismiss_guide,
+        shell::shell_view, shell::window_icon, shell::launcher_theme, shell::poll, shell::play_or_close, shell::save_settings, shell::dismiss_guide,
         shell::update_install, shell::update_check, shell::guide_view, shell::guide_use_defaults, shell::import_view,
         shell::import_set_folder, shell::import_pick_folder, shell::import_start, shell::import_close,
         // play

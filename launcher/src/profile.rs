@@ -438,6 +438,10 @@ pub static SWITCHES: &[Switch] = &[
         "the performance panel at the start (F9 in game)",
         |c| pick(c.user.perf_overlay)
     ),
+    row!("REVIVE_THEME", Overlay, "the launcher's theme for the in-game menus", |c| when(
+        !matches!(c.user.theme.as_str(), "" | "red"),
+        &c.user.theme
+    )),
     row!("REVIVE_DISPLAY_MODE", Display, "the window at the start", |c| c
         .user
         .display_mode
@@ -632,6 +636,16 @@ mod tests {
         hw.gpus = vec![gpu(0, "Card", vendor, 0x7480, vram_gib, Some(0))];
         hw.selected_gpu = select_gpu(&hw.gpus);
         hw
+    }
+
+    /// The window's theme goes to the in-game menus; ReVIve Red is theirs unasked.
+    #[test]
+    fn the_theme_goes_to_the_game() {
+        let mut user = UserSettings::default();
+        for (theme, sent) in [("", None), ("red", None), ("violet", Some("violet"))] {
+            user.theme = theme.into();
+            assert_eq!(env(&plan(&owner_pc(), &user, &facts(true)), "REVIVE_THEME").as_deref(), sent);
+        }
     }
 
     /// The default start on the owner's PC (16 GB card) is the reference launch.ps1 as Series X.

@@ -111,6 +111,10 @@ export function mount(el, api, opts = {}) {
     control: ui.toggle('web:reduce', api.prefs.reduce, { aria: t('Reduce effects') }),
   });
 
+  const themeRow = () => `<div class="theme-row" data-key="row-web:theme" data-row="web:theme" role="group" aria-label="${esc(t('Launcher theme'))}">
+      <div class="row-title">${esc(t('Launcher theme'))}</div><div class="row-help">${esc(t('The colours of this launcher and its logo. Saves at once; the in-game menus take them when the game next starts.'))}</div>
+      <div class="theme-grid">${api.prefs.themes.map((x) => `<button class="theme-tile" data-key="theme-${esc(x.id)}" data-act="theme" data-id="${esc(x.id)}" aria-pressed="${x.id === api.prefs.theme}"><img src="${esc(x.logo)}" alt="" draggable="false">${esc(x.name)}</button>`).join('')}</div></div>`;
+
   const languageRow = () => ui.row({
     key: 'web:language', title: t('Launcher language'),
     help: t('This launcher only: its menus, launch bar and Settings. Other pages are in English for now. The game and its F10 menu have their own language.'),
@@ -308,7 +312,7 @@ export function mount(el, api, opts = {}) {
     if (cat === QUICK) return quickBody();
     const c = v.categories[cat];
     let rows = c.main.map(settingRow).join('');
-    if (cat === v.categories.length - 1) rows += languageRow() + reduceRow();
+    if (cat === v.categories.length - 1) rows = themeRow() + rows + languageRow() + reduceRow();
     let more = '';
     if (c.more.length) {
       const head = `<span class="semi">${esc(t('More options ({n})', { n: c.more.length }))}</span>${c.more_changed ? `<span class="faint">· ${esc(t('{n} changed', { n: c.more_changed }))}</span>` : ''}`;
@@ -326,7 +330,7 @@ export function mount(el, api, opts = {}) {
       <div class="page-head" data-key="head"><div><h1 class="h1">${esc(t('Settings'))}</h1>${ui.infoLine(t('Game settings are kept when you press Save or Play. Launcher options save at once.'))}</div>
         <div class="hstack">${ui.btn(t('Export…'), { kind: 'ghost', act: 'export', title: t('Save your settings to a file, for another PC or as a copy.') })}${ui.btn(t('Import…'), { kind: 'ghost', act: 'import', title: t('Read settings from a file made with Export.') })}${ui.btn(t('Reset all…'), { kind: 'ghost', act: 'reset', title: t('Every setting back to its default (asks first).') })}${v.dirty ? ui.btn(t('Revert'), { act: 'revert', title: t('Drop the unsaved changes.') }) : ''}${save}</div></div>
       ${profiles()}
-      <div class="settings-grid" data-key="grid"><nav class="glass card tight cats" data-key="cats" aria-label="${esc(t('Settings categories'))}">${catList()}<div class="divider"></div><div class="sub">${esc(t('Changed from the defaults:'))} <b>${v.total_changes}</b></div><div class="faint small">${esc(t('A red square marks each one.'))}</div></nav>${body()}</div>`);
+      <div class="settings-grid" data-key="grid"><nav class="glass card tight cats" data-key="cats" aria-label="${esc(t('Settings categories'))}">${catList()}<div class="divider"></div><div class="sub">${esc(t('Changed from the defaults:'))} <b>${v.total_changes}</b></div><div class="faint small">${esc(t('A coloured square marks each one.'))}</div></nav>${body()}</div>`);
     for (const r of el.querySelectorAll('input[type=range]')) paintRange(r);
     if (jump) doJump();
   };
@@ -374,6 +378,7 @@ export function mount(el, api, opts = {}) {
 
   const act = async (a, d) => {
     switch (a) {
+      case 'theme': api.prefs.theme = d.id; return;
       case 'cat':
         cat = d.i === QUICK ? QUICK : Number(d.i);
         await draw();

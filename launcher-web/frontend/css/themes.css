@@ -1,0 +1,78 @@
+/* The launcher's colour themes: each one sets base.css's tokens again (js/themes.js lists them and
+   puts the chosen one on <html data-theme>). ReVIve Red is base.css itself. Status and error
+   colours (--status-*, --danger*) are the same in every theme: green stays "ready", red "wrong". */
+
+/* Emerald Green: graphite and lime. */
+html[data-theme="green"] {
+  --bg-canvas: #0C0F0B; --bg-canvas-elevated: #12160F; --canvas-rgb: 12, 15, 11; --shade-rgb: 5, 7, 3;
+  --bg-sidebar: rgba(9, 11, 8, 0.72); --bg-card: rgba(24, 29, 21, 0.64); --bg-card-hover: rgba(32, 39, 27, 0.72); --bg-input: rgba(14, 18, 12, 0.68);
+  --border-subtle: rgba(241, 246, 236, 0.08); --border-default: rgba(241, 246, 236, 0.12); --border-strong: rgba(241, 246, 236, 0.20); --divider-sidebar: rgba(241, 246, 236, 0.08);
+  --text-primary: #F1F6EC; --text-secondary: #BCC7B1; --text-muted: #86937A; --ink-rgb: 241, 246, 236;
+  --cta-bg: #F1F6EC; --cta-text: #0C0F0B;
+  --accent: #76B900; --accent-hover: #8FDB0A; --accent-muted: #4B7600; --accent-rgb: 118, 185, 0; --accent-hover-rgb: 143, 219, 10; --on-accent: #0C0F0B;
+  --accent-surface: rgba(118, 185, 0, 0.12); --accent-border: rgba(118, 185, 0, 0.32); --accent-glow: rgba(118, 185, 0, 0.22);
+  --wall-a: rgba(118, 185, 0, 0.3); --wall-b: rgba(118, 185, 0, 0.1);
+}
+/* Blissful Blue: deep navy and bright blue. */
+html[data-theme="blue"] {
+  --bg-canvas: #080E18; --bg-canvas-elevated: #0D1522; --canvas-rgb: 8, 14, 24; --shade-rgb: 3, 6, 12;
+  --bg-sidebar: rgba(6, 11, 19, 0.72); --bg-card: rgba(17, 28, 45, 0.64); --bg-card-hover: rgba(24, 38, 60, 0.72); --bg-input: rgba(10, 18, 31, 0.68);
+  --border-subtle: rgba(238, 245, 253, 0.08); --border-default: rgba(238, 245, 253, 0.12); --border-strong: rgba(238, 245, 253, 0.20); --divider-sidebar: rgba(238, 245, 253, 0.08);
+  --text-primary: #EEF5FD; --text-secondary: #AFC2DA; --text-muted: #768BA8; --ink-rgb: 238, 245, 253;
+  --cta-bg: #EEF5FD; --cta-text: #080E18;
+  --accent: #1F9BF5; --accent-hover: #54B6FF; --accent-muted: #0F5FA3; --accent-rgb: 31, 155, 245; --accent-hover-rgb: 84, 182, 255; --on-accent: #080E18;
+  --accent-surface: rgba(31, 155, 245, 0.12); --accent-border: rgba(31, 155, 245, 0.32); --accent-glow: rgba(31, 155, 245, 0.22);
+  --wall-a: rgba(10, 116, 209, 0.38); --wall-b: rgba(31, 155, 245, 0.12);
+}
+/* Neon Nights: hot pink over midnight purple, with cyan. */
+html[data-theme="neon"] {
+  --bg-canvas: #0D0818; --bg-canvas-elevated: #150D24; --canvas-rgb: 13, 8, 24; --shade-rgb: 5, 2, 9;
+  --bg-sidebar: rgba(10, 6, 19, 0.72); --bg-card: rgba(29, 18, 50, 0.64); --bg-card-hover: rgba(41, 26, 69, 0.72); --bg-input: rgba(18, 10, 32, 0.68);
+  --border-subtle: rgba(246, 238, 255, 0.08); --border-default: rgba(246, 238, 255, 0.12); --border-strong: rgba(246, 238, 255, 0.20); --divider-sidebar: rgba(246, 238, 255, 0.08);
+  --text-primary: #F6EEFF; --text-secondary: #C7B4E3; --text-muted: #9180B0; --ink-rgb: 246, 238, 255;
+  --cta-bg: #F6EEFF; --cta-text: #0D0818;
+  --accent: #FF2E9A; --accent-hover: #FF62B5; --accent-muted: #A81866; --accent-rgb: 255, 46, 154; --accent-hover-rgb: 255, 98, 181; --on-accent: #0D0818;
+  --accent-surface: rgba(255, 46, 154, 0.12); --accent-border: rgba(255, 46, 154, 0.32); --accent-glow: rgba(255, 46, 154, 0.22);
+  --wall-a: rgba(255, 46, 154, 0.34); --wall-b: rgba(34, 221, 245, 0.24);
+}
+/* Obsidian: near-black and steel, no colour. */
+html[data-theme="obsidian"] {
+  --bg-canvas: #070708; --bg-canvas-elevated: #0E0E10; --canvas-rgb: 7, 7, 8; --shade-rgb: 0, 0, 0;
+  --bg-sidebar: rgba(4, 4, 5, 0.72); --bg-card: rgba(19, 19, 22, 0.64); --bg-card-hover: rgba(29, 29, 33, 0.72); --bg-input: rgba(10, 10, 11, 0.68);
+  --border-subtle: rgba(242, 243, 245, 0.08); --border-default: rgba(242, 243, 245, 0.12); --border-strong: rgba(242, 243, 245, 0.20); --divider-sidebar: rgba(242, 243, 245, 0.08);
+  --text-primary: #F2F3F5; --text-secondary: #B4B7BE; --text-muted: #82858E; --ink-rgb: 242, 243, 245;
+  --cta-bg: #F2F3F5; --cta-text: #070708;
+  --accent: #8A93A3; --accent-hover: #AEB6C4; --accent-muted: #4A505C; --accent-rgb: 138, 147, 163; --accent-hover-rgb: 174, 182, 196; --on-accent: #070708;
+  --accent-surface: rgba(138, 147, 163, 0.12); --accent-border: rgba(138, 147, 163, 0.32); --accent-glow: rgba(138, 147, 163, 0.22);
+  --wall-a: rgba(138, 147, 163, 0.07); --wall-b: rgba(138, 147, 163, 0.03);
+}
+/* Sunset: orange into pink over warm dusk. */
+html[data-theme="sunset"] {
+  --bg-canvas: #130B10; --bg-canvas-elevated: #1C1118; --canvas-rgb: 19, 11, 16; --shade-rgb: 8, 4, 6;
+  --bg-sidebar: rgba(14, 8, 12, 0.72); --bg-card: rgba(39, 23, 33, 0.64); --bg-card-hover: rgba(54, 32, 46, 0.72); --bg-input: rgba(23, 13, 20, 0.68);
+  --border-subtle: rgba(255, 244, 236, 0.08); --border-default: rgba(255, 244, 236, 0.12); --border-strong: rgba(255, 244, 236, 0.20); --divider-sidebar: rgba(255, 244, 236, 0.08);
+  --text-primary: #FFF4EC; --text-secondary: #DCBFB8; --text-muted: #A68A8A; --ink-rgb: 255, 244, 236;
+  --cta-bg: #FFF4EC; --cta-text: #130B10;
+  --accent: #FF7A45; --accent-hover: #FF9A6B; --accent-muted: #A8431C; --accent-rgb: 255, 122, 69; --accent-hover-rgb: 255, 154, 107; --on-accent: #130B10;
+  --accent-surface: rgba(255, 122, 69, 0.12); --accent-border: rgba(255, 122, 69, 0.32); --accent-glow: rgba(255, 122, 69, 0.22);
+  --wall-a: rgba(255, 94, 98, 0.34); --wall-b: rgba(255, 176, 58, 0.18);
+}
+/* Ultraviolet: indigo and violet. */
+html[data-theme="violet"] {
+  --bg-canvas: #0C0A16; --bg-canvas-elevated: #131022; --canvas-rgb: 12, 10, 22; --shade-rgb: 4, 3, 9;
+  --bg-sidebar: rgba(9, 7, 17, 0.72); --bg-card: rgba(26, 22, 46, 0.64); --bg-card-hover: rgba(37, 32, 63, 0.72); --bg-input: rgba(16, 13, 29, 0.68);
+  --border-subtle: rgba(242, 239, 252, 0.08); --border-default: rgba(242, 239, 252, 0.12); --border-strong: rgba(242, 239, 252, 0.20); --divider-sidebar: rgba(242, 239, 252, 0.08);
+  --text-primary: #F2EFFC; --text-secondary: #BDB5DA; --text-muted: #8A82AA; --ink-rgb: 242, 239, 252;
+  --cta-bg: #F2EFFC; --cta-text: #0C0A16;
+  --accent: #9B6BFF; --accent-hover: #B592FF; --accent-muted: #5F38B8; --accent-rgb: 155, 107, 255; --accent-hover-rgb: 181, 146, 255; --on-accent: #0C0A16;
+  --accent-surface: rgba(155, 107, 255, 0.12); --accent-border: rgba(155, 107, 255, 0.32); --accent-glow: rgba(155, 107, 255, 0.22);
+  --wall-a: rgba(123, 69, 240, 0.36); --wall-b: rgba(155, 107, 255, 0.12);
+}
+
+/* The wallpaper of the other themes: two still glows of the theme's own, where the red's picture has its. */
+html[data-theme]:not([data-theme="red"]) #bg .img {
+  background:
+    radial-gradient(ellipse 62% 78% at 88% 8%, var(--wall-a), transparent 100%),
+    radial-gradient(ellipse 45% 50% at 10% 92%, var(--wall-b), transparent 100%),
+    var(--bg-canvas);
+}

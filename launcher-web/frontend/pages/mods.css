@@ -19,7 +19,7 @@
 .page-mods .mono-path { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
 .page-mods .icon-only { width: 30px; padding: 0; opacity: 0; transition: opacity 0.2s, background 0.18s, color 0.18s; }
 .page-mods .mod-row:hover .icon-only, .page-mods .icon-only:focus-visible { opacity: 1; }
-.page-mods .icon-only[data-act="remove"]:hover { color: var(--accent-hover); background: var(--accent-surface); }
+.page-mods .icon-only[data-act="remove"]:hover { color: var(--danger-hover); background: var(--danger-surface); }
 
 /* No mods yet. */
 .page-mods .empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; padding: 14px 0 20px; }

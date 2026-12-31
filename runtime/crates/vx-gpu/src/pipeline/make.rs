@@ -2877,7 +2877,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     let count = format!("{made} / {of}");
     let count_w = vx_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    // ReVIve: its wordmark over the bar, the bar in its red.
+    // ReVIve: its wordmark over the bar, the bar in the theme's accent.
     let percent = if of == 0 { 100 } else { made * 100 / of };
     let title_upper = title.to_uppercase();
     let title_w = vx_core::i18n::display_width(&title_upper) as u16;
@@ -2898,7 +2898,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, crate::overlay::brand::RED)], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, crate::overlay::brand::skin().accent)], mark: None, thick: 4 }, spans: Vec::new() },
         ],
     }
     .fit(COLUMNS)

@@ -23,7 +23,7 @@
 .page-tools .tl-tabs.no-anim .tl-ind { transition: none; }
 .page-tools .tl-count {
   min-width: 18px; height: 18px; padding: 0 5px; display: inline-grid; place-items: center; font: 600 10.5px/1 var(--font-semi);
-  color: var(--text-primary); background: var(--accent); clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+  color: var(--on-accent); background: var(--accent); clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
 }
 .page-tools .tl-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent-glow); animation: tl-pulse 1.8s ease-in-out infinite; }
 @keyframes tl-pulse { 50% { box-shadow: 0 0 2px var(--accent-glow); opacity: 0.6; } }
@@ -38,7 +38,7 @@
 .page-tools .tl-sum { font-size: 12.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .page-tools .tl-sum.ok { color: var(--status-ok); }
 .page-tools .tl-sum.warn { color: var(--status-warn); }
-.page-tools .tl-sum.bad { color: var(--accent); }
+.page-tools .tl-sum.bad { color: var(--danger); }
 .page-tools .tl-rows .row-ctl { flex-wrap: wrap; }
 .page-tools .tl-small { font-size: 12px; margin-top: 6px; }
 .page-tools .tl-para { font-size: 12.8px; margin-bottom: 10px; }
@@ -88,10 +88,10 @@
 .page-tools .tl-nv-cache-warn svg { color: var(--status-warn); flex: none; margin-top: 2px; }
 
 /* ---- Crashes & logs ------------------------------------------------------------------------ */
-.page-tools .tl-crash { padding-left: 26px; --glass: var(--bg-card); border-color: var(--accent-border); }
+.page-tools .tl-crash { padding-left: 26px; --glass: var(--bg-card); border-color: var(--danger-border); }
 .page-tools .tl-crash::before {
-  content: ""; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; background: var(--accent); border-radius: var(--radius) 0 0 var(--radius);
-  box-shadow: 0 0 18px 1px var(--accent-glow); z-index: 2;
+  content: ""; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; background: var(--danger); border-radius: var(--radius) 0 0 var(--radius);
+  box-shadow: 0 0 18px 1px var(--danger-glow); z-index: 2;
 }
 .page-tools .tl-crash-end { margin-top: 6px; }
 .page-tools .tl-crash-fix { margin-top: 6px; font-size: 13px; }
@@ -110,7 +110,7 @@
 .page-tools .tl-run.sel::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 2px; background: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
 .page-tools .tl-run .t { font: 600 13px var(--font-semi); color: var(--text-primary); }
 .page-tools .tl-run .s { font-size: 12px; color: var(--text-secondary); }
-.page-tools .tl-run.crash .s { color: var(--accent-hover); }
+.page-tools .tl-run.crash .s { color: var(--danger-hover); }
 .page-tools .tl-run.stopped .s { color: var(--status-attn); }
 .page-tools .tl-run.unknown .s { color: var(--text-muted); }
 
@@ -163,7 +163,7 @@
 .page-tools .tl-check { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; margin-top: 5px; }
 .page-tools .tl-check.ok { color: var(--status-ok); }
 .page-tools .tl-check.warn { color: var(--status-warn); }
-.page-tools .tl-check.bad { color: var(--accent-hover); }
+.page-tools .tl-check.bad { color: var(--danger-hover); }
 .page-tools .tl-check .select { min-width: 110px; }
 .page-tools .tl-check .select > button { height: 26px; font-size: 12px; }
 
@@ -179,7 +179,7 @@
 .page-tools .tl-xline .tag.warn { color: var(--status-attn); }
 .page-tools .tl-xline.bad { grid-template-columns: max-content 1fr auto auto 24px; }
 .page-tools .tl-x { width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 4px; background: none; color: var(--text-muted); cursor: pointer; }
-.page-tools .tl-x:hover { color: var(--text-primary); background: var(--accent-surface); }
+.page-tools .tl-x:hover { color: var(--text-primary); background: var(--danger-surface); }
 
 .page-tools .tl-diag { display: flex; align-items: center; gap: 14px; }
 .page-tools .tl-diag .field { width: 240px; }

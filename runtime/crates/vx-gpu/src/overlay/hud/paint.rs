@@ -120,6 +120,22 @@ const MIST: [u8; 3] = [0xF0, 0xF4, 0xFA];
 const SECONDARY: [u8; 3] = [0xB6, 0xC2, 0xD4];
 const SLATE: [u8; 3] = [0x0B, 0x0F, 0x14];
 
+/// The colours asked for, in the launcher's theme `skin`: all of ReVIve's own look, and the brand's
+/// accent wherever no other was picked. The HUD's other looks, a picked accent and what says good,
+/// near the limit or wrong stay as they are.
+fn themed(c: &Config, skin: &brand::Skin) -> Palette {
+    let mut p = c.palette();
+    if c.theme == Theme::Revive {
+        p.ground = Some((skin.panel, skin.ground[1]));
+        (p.border, p.track) = (Some(skin.edge), skin.track);
+        (p.value, p.label) = (skin.text, skin.dim);
+    }
+    if c.accent == super::config::Accent::Theme && p.accent == brand::RED {
+        p.accent = skin.accent;
+    }
+    p
+}
+
 /// Pieces of text drawn one after another: (text, font, colour).
 type Cell = Vec<(String, Font, [u8; 3])>;
 
@@ -600,7 +616,7 @@ pub(super) fn badges(s: &Snapshot, c: &Config, p: &Palette) -> Vec<Badge> {
         && making + queued > 0
     {
         // (In the accent, or amber where the accent is too light to carry white letters.)
-        let light = p.accent.iter().map(|&v| u32::from(v)).sum::<u32>() > 3 * 170;
+        let light = p.accent != brand::skin().accent && p.accent.iter().map(|&v| u32::from(v)).sum::<u32>() > 3 * 170;
         out.push((
             format!("{} +{}", t("hud.badge.compiling"), making + queued),
             if light { p.warn } else { p.accent },
@@ -814,7 +830,7 @@ pub(super) fn paint(
     c: &Config,
     output: (u32, u32),
 ) -> Option<(u32, u32, Vec<[u8; 4]>)> {
-    let p = c.palette();
+    let p = themed(c, brand::skin());
     let bar = c.orientation_now() == Orientation::Horizontal;
     let items = items(s, c, &p, bar);
     if items.is_empty() {
@@ -1447,7 +1463,14 @@ fn graph(
     let base = y1 - k.max(1.0);
     let line_w = (1.5 * k).max(1.0);
     let y_of = |ms: f32| base - (ms / top).clamp(0.0, 1.0) * (base - y0 - line_w);
-    let light = if p.ground.is_some() && p.value != Theme::Revive.palette().value { p.label } else { SECONDARY };
+    let skin = brand::skin();
+    let light = if p.ground.is_some() && p.value == skin.text {
+        skin.soft
+    } else if p.ground.is_some() && p.value != Theme::Revive.palette().value {
+        p.label
+    } else {
+        SECONDARY
+    };
     let (track, ta) = pen.track(p);
     let mut sf = pen.surface();
     sf.fill(Rect::new(x0, base, x1, y1, 0.0), track, track, ta, None);
@@ -1573,5 +1596,37 @@ fn draw_bar(
         let bw = chip_width(pen, &b.0);
         draw_chip(pen, at + bw, mid, &b.0, Some(b.1));
         at += bw + 8.0 * k;
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::super::config::Accent;
+    use super::*;
+
+    type Colours = (Option<([u8; 3], [u8; 3])>, Option<[u8; 3]>, [[u8; 3]; 7]);
+    fn colours(p: &Palette) -> Colours {
+        (p.ground, p.border, [p.value, p.label, p.accent, p.track, p.good, p.warn, p.bad])
+    }
+
+    #[test]
+    fn a_launcher_theme_colours_the_brands_look_alone() {
+        for skin in &brand::SKINS {
+            for theme in Theme::ALL {
+                let own = Config { theme, ..Config::default() };
+                let (was, now) = (own.palette(), themed(&own, skin));
+                assert_eq!((was.good, was.warn, was.bad), (now.good, now.warn, now.bad));
+                if skin.id == "red" {
+                    assert_eq!(colours(&was), colours(&now));
+                } else if theme == Theme::Revive {
+                    assert_eq!((now.accent, now.value), (skin.accent, skin.text));
+                } else {
+                    assert_eq!((was.ground, was.value), (now.ground, now.value));
+                }
+                let picked = Config { accent: Accent::Rgb([242, 178, 76]), ..own };
+                assert_eq!(picked.palette().accent, themed(&picked, skin).accent);
+            }
+        }
+        assert_eq!(brand::SKINS[0].soft, SECONDARY);
     }
 }

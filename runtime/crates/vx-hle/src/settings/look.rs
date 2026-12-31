@@ -1004,22 +1004,48 @@ type Rgb = (u8, u8, u8);
 // less; the tab shown underlined in cherry; the row picked a slate glass pill with a cherry bar
 // at its left; switches as the launcher's two-part buttons, the part chosen light with slate
 // letters (its call to action).
+// These are ReVIve Red's; the launcher's other themes have their own (`vx_gpu::overlay::brand::skin`).
+fn skin() -> &'static vx_gpu::overlay::brand::Skin {
+    vx_gpu::overlay::brand::skin()
+}
+fn rgb([r, g, b]: [u8; 3]) -> Rgb {
+    (r, g, b)
+}
 /// The ground's colour at its top and at its bottom.
-const GROUND_TOP: Rgb = (0x10, 0x15, 0x1D);
-const GROUND_BOTTOM: Rgb = (0x0B, 0x0F, 0x14);
+fn ground_top() -> Rgb {
+    rgb(skin().ground[0])
+}
+fn ground_bottom() -> Rgb {
+    rgb(skin().ground[1])
+}
 /// The light from the ground's corners (the launcher's backdrop's: its muted cherry, #C41E34,
 /// deep), at its strongest.
-const GLOW: Rgb = (0x5E, 0x12, 0x20);
+fn glow_colour() -> Rgb {
+    rgb(skin().glow)
+}
 /// The primary text, and the cool mist the edges, lines and see-through fills are of.
-const WHITE: Rgb = (0xF0, 0xF4, 0xFA);
+fn white() -> Rgb {
+    rgb(skin().text)
+}
 /// Text that is less: muted (captions, units, what is off), and secondary (the help's text).
-const DIM: Rgb = (0x7E, 0x8D, 0xA3);
-const SOFT: Rgb = (0xB6, 0xC2, 0xD4);
+fn dim_text() -> Rgb {
+    rgb(skin().dim)
+}
+fn soft() -> Rgb {
+    rgb(skin().soft)
+}
 /// Slate: letters on a light part, the shadows, the darkening under the reset question.
 const INK: Rgb = (0x0B, 0x0F, 0x14);
 /// The row picked: a slate glass pill, rgba(26, 34, 45, 0.72).
-const PILL: Rgb = (0x1A, 0x22, 0x2D);
-const PINK: Rgb = (BRAND[0], BRAND[1], BRAND[2]);
+fn pill() -> Rgb {
+    rgb(skin().pill)
+}
+/// The theme's accent: bars, the tab shown, the row picked.
+fn accent() -> Rgb {
+    rgb(skin().accent)
+}
+/// Warnings: the same red in every theme.
+const WARN: Rgb = (BRAND[0], BRAND[1], BRAND[2]);
 const BRAND: [u8; 3] = vx_gpu::overlay::brand::RED;
 /// The emblem's height at the top left, in the 1080-line reference's pixels.
 const EMBLEM_H: f32 = 38.0;
@@ -1399,7 +1425,7 @@ impl Canvas {
                         && fx < ib
                     {
                         if !filled {
-                            Self::put(px, w, h, x, y, WHITE, fill, true);
+                            Self::put(px, w, h, x, y, white(), fill, true);
                         }
                         continue;
                     }
@@ -1414,8 +1440,8 @@ impl Canvas {
                     }
                     if cover > 0.0 {
                         let band = 1.0 - (0.5 - (d + edge_w)).clamp(0.0, 1.0);
-                        Self::put(px, w, h, x, y, WHITE, fill * cover, true);
-                        Self::put(px, w, h, x, y, WHITE, edge * band * cover, true);
+                        Self::put(px, w, h, x, y, white(), fill * cover, true);
+                        Self::put(px, w, h, x, y, white(), edge * band * cover, true);
                     }
                 }
             }
@@ -1427,9 +1453,9 @@ impl Canvas {
         for j in 0..glow {
             let a = 0.14 * (1.0 - j as f32 / glow as f32).powi(2);
             let yy = y0 + thick + j as f32;
-            self.rect(bx0, yy, bx1, yy + 1.0, PINK, a, true);
+            self.rect(bx0, yy, bx1, yy + 1.0, accent(), a, true);
         }
-        self.rounded((bx0, y0 - geo.s(0.5), bx1, y0 - geo.s(0.5) + thick), thick / 2.0, PINK, 1.0);
+        self.rounded((bx0, y0 - geo.s(0.5), bx1, y0 - geo.s(0.5) + thick), thick / 2.0, accent(), 1.0);
     }
 
     /// A picture's whole ground as a glass card's (`paint_panel`'s, which has no ground under
@@ -1446,7 +1472,7 @@ impl Canvas {
             for y in 0..h {
                 let fy = y as f32 + 0.5;
                 let t = ((fy - y0) / tall).clamp(0.0, 1.0);
-                let base = mix_rgb(GROUND_TOP, GROUND_BOTTOM, t);
+                let base = mix_rgb(ground_top(), ground_bottom(), t);
                 let sheen = 0.07 * (1.0 - t / 0.5).max(0.0).powi(2);
                 let edge = 0.12 + 0.08 * (1.0 - t / 0.3).max(0.0).powi(2);
                 for x in 0..w {
@@ -1457,7 +1483,7 @@ impl Canvas {
                     let band = 1.0 - (0.5 - (d + edge_w)).clamp(0.0, 1.0);
                     let lift = 1.0 - (1.0 - sheen) * (1.0 - edge * band);
                     let card_a = alpha + lift * (1.0 - alpha);
-                    let colour = mix_rgb(base, WHITE, lift / card_a.max(1e-3));
+                    let colour = mix_rgb(base, white(), lift / card_a.max(1e-3));
                     let shadow = if room > 0.0 {
                         0.34 * (1.0 - (Self::round_box(shade, r, fx, fy) / room).clamp(0.0, 1.0)).powi(2)
                     } else {
@@ -1475,7 +1501,7 @@ impl Canvas {
         }
         let (bx0, bx1) = (x0 + 14.0 * u, x0 + 60.0 * u);
         let thick = (2.5 * u).max(2.0);
-        self.rounded((bx0, y0, bx1, y0 + thick), thick / 2.0, PINK, 1.0);
+        self.rounded((bx0, y0, bx1, y0 + thick), thick / 2.0, accent(), 1.0);
     }
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
@@ -1571,7 +1597,7 @@ fn draw_control(
     yes_no: (&str, &str),
 ) {
     let faded = dim && !picked;
-    let ink = if faded { DIM } else { WHITE };
+    let ink = if faded { dim_text() } else { white() };
     let chevron_h = geo.s(15.0);
     match control {
         Control::Switch(on) => {
@@ -1586,17 +1612,17 @@ fn draw_control(
             let right = geo.x(936.0);
             let left = right - 2.0 * part - 2.0 * inset;
             let (y0, y1) = (mid - ht / 2.0, mid + ht / 2.0);
-            c.rounded((left, y0, right, y1), geo.s(7.0), WHITE, 0.05);
-            c.rounded_edge((left, y0, right, y1), geo.s(7.0), geo.s(1.0).max(1.0), WHITE, 0.12);
+            c.rounded((left, y0, right, y1), geo.s(7.0), white(), 0.05);
+            c.rounded_edge((left, y0, right, y1), geo.s(7.0), geo.s(1.0).max(1.0), white(), 0.12);
             for (i, word) in words.iter().enumerate() {
                 let x0 = left + inset + i as f32 * part;
                 let chosen = (i == 1) == on;
                 if chosen {
-                    let fill = if faded { DIM } else { WHITE };
+                    let fill = if faded { dim_text() } else { white() };
                     c.rounded((x0, y0 + inset, x0 + part, y1 - inset), geo.s(5.0), fill, 1.0);
                 }
                 let tw = c.width(word, f);
-                let colour = if chosen { INK } else if faded { (0x55, 0x62, 0x77) } else { DIM };
+                let colour = if chosen { INK } else if faded { (0x55, 0x62, 0x77) } else { dim_text() };
                 c.text(x0 + (part - tw) / 2.0, mid, word, f, colour);
             }
         }
@@ -1608,14 +1634,14 @@ fn draw_control(
             let mut end = geo.x(855.0);
             if let (Some(i), true) = (at, values.len() > 1) {
                 let count = format!("{}  /  {}", i + 1, values.len());
-                c.text_right(end, mid, &count, font, DIM);
+                c.text_right(end, mid, &count, font, dim_text());
                 end -= c.width(&count, font) + geo.s(26.0);
             }
             let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
             let shown = c.fitted(value, font, room);
             c.text_right(end, mid, &shown, font, ink);
             if values.len() > 1 {
-                let arrows = if picked { WHITE } else { DIM };
+                let arrows = if picked { white() } else { dim_text() };
                 c.chevron(left, mid, chevron_h, false, arrows);
                 c.chevron(right, mid, chevron_h, true, arrows);
             }
@@ -1639,9 +1665,9 @@ fn keycap(c: &mut Canvas, geo: Geo, right: f32, mid: f32, key: &str) -> f32 {
     let kw = c.width(key, f);
     let (w, h) = (keycap_width(c, geo, key), geo.s(28.0) * geo.text.min(1.25));
     let b = (right - w, mid - h / 2.0, right, mid + h / 2.0);
-    c.rounded(b, geo.s(5.0), WHITE, 0.08);
-    c.rounded_edge(b, geo.s(5.0), geo.s(1.0).max(1.0), WHITE, 0.20);
-    c.text(right - w + (w - kw) / 2.0, mid, key, f, WHITE);
+    c.rounded(b, geo.s(5.0), white(), 0.08);
+    c.rounded_edge(b, geo.s(5.0), geo.s(1.0).max(1.0), white(), 0.20);
+    c.text(right - w + (w - kw) / 2.0, mid, key, f, white());
     w
 }
 
@@ -1654,12 +1680,12 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
         keycap(c, geo, right, mid, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
         let cx = right - r;
-        c.disc(cx, mid, r, PILL);
-        c.ring(cx, mid, r - geo.s(1.0), geo.s(1.6), SOFT);
+        c.disc(cx, mid, r, pill());
+        c.ring(cx, mid, r - geo.s(1.0), geo.s(1.6), soft());
         let k = key.to_string();
         let kf = (SEMI_FACE, geo.px(18.0), 600);
         let kw = c.width(&k, kf);
-        c.text(cx - kw / 2.0, mid, &k, kf, WHITE);
+        c.text(cx - kw / 2.0, mid, &k, kf, white());
         2.0 * r
     } else {
         keycap(
@@ -1678,7 +1704,7 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     let font = (SEMI_FACE, px, 600);
     let ww = c.width(word, font);
     let x = right - key_w - gap - ww;
-    c.text(x, mid, word, font, WHITE);
+    c.text(x, mid, word, font, white());
     x
 }
 
@@ -1686,10 +1712,10 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
 /// its edge cool mist, with a short cherry bar at its left.
 fn picked_pill(c: &mut Canvas, geo: Geo, (x0, y0, x1, y1): (f32, f32, f32, f32)) {
     let r = geo.s(8.0);
-    c.rounded((x0, y0, x1, y1), r, PILL, 0.72);
-    c.rounded_edge((x0, y0, x1, y1), r, geo.s(1.0).max(1.0), WHITE, 0.12);
+    c.rounded((x0, y0, x1, y1), r, pill(), 0.72);
+    c.rounded_edge((x0, y0, x1, y1), r, geo.s(1.0).max(1.0), white(), 0.12);
     let inset = ((y1 - y0) * 0.24).max(geo.s(4.0));
-    c.rounded((x0 + geo.s(1.0), y0 + inset, x0 + geo.s(5.0), y1 - inset), geo.s(2.0), PINK, 1.0);
+    c.rounded((x0 + geo.s(1.0), y0 + inset, x0 + geo.s(5.0), y1 - inset), geo.s(2.0), accent(), 1.0);
 }
 
 /// The picture of `v` for an output `w` x `h`.
@@ -1713,7 +1739,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         ];
         let px = c.px();
         for y in 0..h as usize {
-            let col = mix_rgb(GROUND_TOP, GROUND_BOTTOM, y as f32 / fh);
+            let col = mix_rgb(ground_top(), ground_bottom(), y as f32 / fh);
             let pixel = [col.2, col.1, col.0, alpha];
             let row = &mut px[y * w as usize * 4..(y + 1) * w as usize * 4];
             for p in row.chunks_exact_mut(4) {
@@ -1721,7 +1747,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
             let fy = y as f32 + 0.5;
             // (In 256ths, in whole numbers: this runs over every pixel of the picture.)
-            let glow = [i32::from(GLOW.2), i32::from(GLOW.1), i32::from(GLOW.0)];
+            let glow = [i32::from(glow_colour().2), i32::from(glow_colour().1), i32::from(glow_colour().0)];
             for &(gx, gy, gr, strength) in &glows {
                 let dy = fy - gy;
                 if dy.abs() >= gr {
@@ -1778,8 +1804,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let title = title.trim();
         if !title.is_empty() {
             let x = geo.x(33.0) + banner_w + geo.s(20.0);
-            c.rect(x, geo.y(31.0), x + line_t, geo.y(61.0), WHITE, 0.20, true);
-            c.tracked(x + geo.s(20.0), geo.y(46.0), title, (SEMI_FACE, geo.px(18.0), 600), SOFT, spaced(3.5));
+            c.rect(x, geo.y(31.0), x + line_t, geo.y(61.0), white(), 0.20, true);
+            c.tracked(x + geo.s(20.0), geo.y(46.0), title, (SEMI_FACE, geo.px(18.0), 600), soft(), spaced(3.5));
         }
     }
     // The tab bar: a strip over the list's width, each tab its name in spaced capitals, grey; the
@@ -1824,10 +1850,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let active = i == v.tab;
         if active {
-            c.rounded((x0 + pad_x, ty1 - geo.s(4.0), x1 - pad_x, ty1 - geo.s(1.0)), geo.s(1.5), PINK, 1.0);
+            c.rounded((x0 + pad_x, ty1 - geo.s(4.0), x1 - pad_x, ty1 - geo.s(1.0)), geo.s(1.5), accent(), 1.0);
         }
         let tw = c.tracked_width(name, tab_font, tab_track);
-        c.tracked(x0 + (widths[i] - tw) / 2.0, tmid - geo.s(3.0), name, tab_font, if active { WHITE } else { DIM }, tab_track);
+        c.tracked(x0 + (widths[i] - tw) / 2.0, tmid - geo.s(3.0), name, tab_font, if active { white() } else { dim_text() }, tab_track);
     }
     // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -1915,18 +1941,18 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         match l {
             // A heading: small spaced capitals, grey, close over its rows.
             Line::Heading(title) => {
-                c.tracked(geo.x(lx0 + 16.0), geo.y(y0 + 46.0), title, heading_font, DIM, spaced(2.5));
+                c.tracked(geo.x(lx0 + 16.0), geo.y(y0 + 46.0), title, heading_font, dim_text(), spaced(2.5));
             }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if *dim && !picked { DIM } else { WHITE };
+                let ink = if *dim && !picked { dim_text() } else { white() };
                 if picked {
                     picked_pill(&mut c, geo, (geo.x(lx0), geo.y(y0 + 4.0), geo.x(lx1), geo.y(y1 - 4.0)));
                 } else {
-                    c.rect(geo.x(lx0 + 16.0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.07, false);
+                    c.rect(geo.x(lx0 + 16.0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), white(), 0.07, false);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 15.0), mid, geo.s(3.5), PINK);
+                    c.disc(geo.x(lx0 + 15.0), mid, geo.s(3.5), accent());
                 }
                 let label = c.fitted(label, label_font, geo.s(520.0));
                 c.text(geo.x(lx0 + 28.0), mid, &label, label_font, ink);
@@ -1940,9 +1966,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let (cf, cy) = ((SEMI_FACE, geo.px(20.0), 600), geo.y(886.0));
         let here = counter.0.to_string();
         let rest = format!("  /  {}", counter.1);
-        c.text(geo.x(lx0 + 16.0), cy, &here, cf, WHITE);
+        c.text(geo.x(lx0 + 16.0), cy, &here, cf, white());
         let hw = c.width(&here, cf);
-        c.text(geo.x(lx0 + 16.0) + hw, cy, &rest, (BODY_FACE, geo.px(20.0), 400), DIM);
+        c.text(geo.x(lx0 + 16.0) + hw, cy, &rest, (BODY_FACE, geo.px(20.0), 400), dim_text());
     }
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
@@ -1951,24 +1977,24 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rounded((bx0, geo.y(t0), bx1, geo.y(t1)), geo.s(2.0), WHITE, 0.28);
+        c.rounded((bx0, geo.y(t0), bx1, geo.y(t1)), geo.s(2.0), white(), 0.28);
     }
 
     // The help on the right: the title level with the first heading, a thin line under it, then
     // the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, help_title_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, WHITE, 0.10, true);
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, help_title_font, white());
+    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, white(), 0.10, true);
     hy += 109.0;
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, SOFT);
+        c.text(geo.x(hx0), geo.y(hy), &l, help_font, soft());
         hy += step;
     }
     if v.options.len() > 1 {
         hy += 22.0;
-        c.tracked(geo.x(hx0), geo.y(hy), &upper(&v.words.options, v.chinese), heading_font, DIM, spaced(2.5));
+        c.tracked(geo.x(hx0), geo.y(hy), &upper(&v.words.options, v.chinese), heading_font, dim_text(), spaced(2.5));
         hy += 42.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
             if hy > 895.0 {
@@ -1978,9 +2004,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 picked_pill(&mut c, geo, (geo.x(hx0 - 10.0), geo.y(hy - 20.0), geo.x(hx1), geo.y(hy + 20.0)));
             }
             if *current {
-                c.disc(geo.x(hx0 + 8.0), geo.y(hy), geo.s(3.5), WHITE);
+                c.disc(geo.x(hx0 + 8.0), geo.y(hy), geo.s(3.5), white());
             }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { WHITE } else { SOFT });
+            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { white() } else { soft() });
             hy += 40.0;
         }
     }
@@ -1989,7 +2015,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         for note in &v.notes {
             // A line after a tab: plain help under the red warning.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, SOFT, help_font)] {
+            for (part, ink, f) in [(warn, WARN, (BODY_FACE, geo.px(23.0), 400)), (plain, soft(), help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
                     if hy > 910.0 {
                         break;
@@ -2015,7 +2041,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let beside = right - geo.x(33.0);
         let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, WARN);
     }
 
     // Reset the tab? Over all of it: the rest darkened, the question on a glass card.
@@ -2032,14 +2058,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.glass_card((geo.x(cx0), geo.y(cy0), geo.x(cx1), geo.y(cy0 + tall)), geo, false);
         let mut yy = cy0 + 80.0;
         for l in &titles {
-            c.text(geo.x(tx), geo.y(yy), l, big, WHITE);
+            c.text(geo.x(tx), geo.y(yy), l, big, white());
             yy += 58.0;
         }
         let ly = yy - 58.0 + 44.0;
-        c.rect(geo.x(tx), geo.y(ly), geo.x(cx1 - 50.0), geo.y(ly) + line_t, WHITE, 0.12, true);
+        c.rect(geo.x(tx), geo.y(ly), geo.x(cx1 - 50.0), geo.y(ly) + line_t, white(), 0.12, true);
         let mut ty = ly + 48.0;
         for l in &texts {
-            c.text(geo.x(tx), geo.y(ty), l, help_font, SOFT);
+            c.text(geo.x(tx), geo.y(ty), l, help_font, soft());
             ty += 39.0;
         }
         let mut right = geo.x(1884.0);
@@ -2092,10 +2118,10 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
     let col_x = |col: u16| left + f32::from(col) / columns * (right - left);
     let colour = |t: Tone| -> Rgb {
         match t {
-            Tone::Heading | Tone::Text => WHITE,
-            Tone::Dim => DIM,
-            Tone::Value => WHITE,
-            Tone::Fixed => PINK,
+            Tone::Heading | Tone::Text => white(),
+            Tone::Dim => dim_text(),
+            Tone::Value => white(),
+            Tone::Fixed => WARN,
             Tone::Now => (0x4E, 0xD4, 0x98),
             Tone::Later => (0xF2, 0xB2, 0x4C),
             Tone::Rgb([r, g, b]) => (r, g, b),
@@ -2114,9 +2140,9 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
                 for s in row.spans.iter().skip(skip) {
                     let f = semi(11.0);
                     let tw = c.tracked_width(&s.text, f, 1.5 * u);
-                    c.tracked(right - tw, mid, &s.text, f, DIM, 1.5 * u);
+                    c.tracked(right - tw, mid, &s.text, f, dim_text(), 1.5 * u);
                 }
-                c.rect(left, y + rh - 1.5 * u, right, y + rh - 0.5 * u, WHITE, 0.10, true);
+                c.rect(left, y + rh - 1.5 * u, right, y + rh - 0.5 * u, white(), 0.10, true);
             }
             Band::Head => {
                 // The rate large, what follows it smaller on its baseline, the time at the right.
@@ -2140,7 +2166,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
             }
             Band::Bars(bars) => {
                 let base = y + rh - 3.0 * u;
-                c.rect(left, base, right, base + 1.0 * u, WHITE, 0.12, true);
+                c.rect(left, base, right, base + 1.0 * u, white(), 0.12, true);
                 if !bars.is_empty() {
                     let slot = (right - left) / bars.len() as f32;
                     for (i, &(tall, tone)) in bars.iter().enumerate() {
@@ -2149,17 +2175,17 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
                             continue;
                         }
                         let x0 = left + i as f32 * slot;
-                        let rgb = if tone == Tone::Fixed { PINK } else { SOFT };
+                        let rgb = if tone == Tone::Fixed { WARN } else { soft() };
                         c.rect(x0, base - bar, x0 + (slot * 0.7).max(1.0), base, rgb, 0.9, true);
                     }
                 }
             }
-            Band::Rule => c.rect(left, mid - 0.5 * u, right, mid + 0.5 * u, WHITE, 0.10, true),
+            Band::Rule => c.rect(left, mid - 0.5 * u, right, mid + 0.5 * u, white(), 0.10, true),
             Band::Meter { parts, mark, thick } => {
                 let (top, bottom) = (y + 1.0 * u, y + 1.0 * u + f32::from(*thick) * u);
                 let r = (bottom - top) / 2.0;
                 let track = right - left;
-                c.rounded((left, top, right, bottom), r, WHITE, 0.12);
+                c.rounded((left, top, right, bottom), r, white(), 0.12);
                 let mut at = 0.0f32;
                 for &(len, [cr, cg, cb]) in parts {
                     let l = f32::from(len) / 65535.0 * track;
@@ -2171,7 +2197,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
                 }
                 if let Some(m) = mark {
                     let x = left + f32::from(*m) / 65535.0 * track;
-                    c.rect(x, y, x + 1.5 * u, y + rh, WHITE, 1.0, true);
+                    c.rect(x, y, x + 1.5 * u, y + rh, white(), 1.0, true);
                 }
             }
             Band::Plain | Band::Selected => {
@@ -2444,7 +2470,7 @@ mod tests {
                     spans: vx_gpu::overlay::brand::spans(0).into_iter().chain([span(21, "COMPILING PIPELINES", Tone::Dim)]).collect(),
                 },
                 Row { band: Band::Plain, spans: vec![span(0, "42%", Tone::Heading), span(27, "37470 / 89215", Tone::Value)] },
-                Row { band: Band::Meter { parts: vec![(27525, BRAND)], mark: None, thick: 4 }, spans: Vec::new() },
+                Row { band: Band::Meter { parts: vec![(27525, skin().accent)], mark: None, thick: 4 }, spans: Vec::new() },
             ],
         };
         let (pw, ph, px) = paint_panel(&progress, 1.0).expect("painted");
@@ -2511,9 +2537,9 @@ mod tests {
                 line("GPU", "86%  0.3 MB/frame"),
                 line("RAM", "9.8 GB"),
                 line("VRAM", "11.2 / 14.8 GB"),
-                Row { band: Band::Meter { parts: vec![(30000, BRAND), (12000, [242, 242, 246]), (8000, [168, 170, 182])], mark: Some(58000), thick: 4 }, spans: Vec::new() },
-                Row { band: Band::Plain, spans: vec![span(0, "Streamed", Tone::Rgb(BRAND)), span(24, "5.2 GB", Tone::Text)] },
-                Row { band: Band::Meter { parts: vec![(30000, BRAND)], mark: None, thick: 2 }, spans: Vec::new() },
+                Row { band: Band::Meter { parts: vec![(30000, skin().accent), (12000, [242, 242, 246]), (8000, [168, 170, 182])], mark: Some(58000), thick: 4 }, spans: Vec::new() },
+                Row { band: Band::Plain, spans: vec![span(0, "Streamed", Tone::Rgb(skin().accent)), span(24, "5.2 GB", Tone::Text)] },
+                Row { band: Band::Meter { parts: vec![(30000, skin().accent)], mark: None, thick: 2 }, spans: Vec::new() },
                 line("Pipelines", "89215"),
             ],
         };
@@ -2538,7 +2564,7 @@ mod tests {
                     spans: vx_gpu::overlay::brand::spans(0).into_iter().chain([span(21, "COMPILING PIPELINES", Tone::Dim)]).collect(),
                 },
                 Row { band: Band::Plain, spans: vec![span(0, "42%", Tone::Heading), span(27, "37470 / 89215", Tone::Value)] },
-                Row { band: Band::Meter { parts: vec![(27525, BRAND)], mark: None, thick: 4 }, spans: Vec::new() },
+                Row { band: Band::Meter { parts: vec![(27525, skin().accent)], mark: None, thick: 4 }, spans: Vec::new() },
             ],
         };
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
