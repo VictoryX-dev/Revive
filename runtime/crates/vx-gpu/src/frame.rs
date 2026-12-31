@@ -303,8 +303,11 @@ fn host_rate(setting: u32, explicit: Option<&std::ffi::OsStr>, unattended: bool)
     if unattended && explicit.is_none() && setting <= 60 {
         return Some(1000);
     }
+    // Match the title's settings parser. An invalid override falls back
+    // to the menu rate, while a valid explicit cap still takes priority.
     let rate = explicit
         .and_then(|s| s.to_str()?.trim().parse().ok())
+        .filter(|rate| (1..=1000).contains(rate))
         .unwrap_or(setting);
     (61..=1000).contains(&rate).then_some(rate)
 }
@@ -523,6 +526,29 @@ mod tests {
             assert_eq!(host_rate(60, Some(explicit.as_ref()), true), None);
         }
         assert_eq!(host_rate(60, Some("144".as_ref()), true), Some(144));
+    }
+
+    #[test]
+    fn clock_rejects_the_same_invalid_overrides_as_the_title_settings() {
+        let faster = Duration::from_secs(1) / 120;
+        for unattended in [false, true] {
+            for value in ["0", "1001", "bad", " "] {
+                assert_eq!(host_rate(120, Some(value.as_ref()), unattended), Some(120));
+                assert_eq!(host_rate(0, Some(value.as_ref()), unattended), None);
+            }
+            assert_eq!(host_rate(120, None, unattended), Some(120));
+            assert_eq!(host_rate(60, Some(" 120 ".as_ref()), unattended), Some(120));
+            assert_eq!(host_rate(120, Some("60".as_ref()), unattended), None);
+            assert_eq!(host_rate(120, Some("30".as_ref()), unattended), None);
+        }
+        let max_rate = host_rate(60, Some("1000".as_ref()), false);
+        assert_eq!(
+            interval_for_rate(SIXTIETH, max_rate),
+            Duration::from_millis(1)
+        );
+        assert_eq!(interval_for_rate(faster, Some(90)), faster);
+        let cinematic = Duration::from_secs(1) / 30;
+        assert_eq!(interval_for_rate(cinematic, Some(240)), cinematic);
     }
 
     fn sleep_precise(dur: Duration) {
