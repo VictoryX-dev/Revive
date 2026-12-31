@@ -13,12 +13,14 @@ from spots import number
 
 HOLDS = (("walk", 14), ("turn", 12), ("arc", 16), ("return", 16))
 TAGS = tuple("hold:" + name for name, _ in HOLDS)
+LEAD = ("lead", 4)
 COLUMNS = {"t_ms", "frame_ms", "title_frame", "segment", "dropped_draws", "pso_blocked_ms"}
 
 
-def motion(lines):
+def motion(lines, *, orbit=False, on_position=None):
     """Use player positions to distinguish walking from stationary camera movement."""
     holds, positions = [], []
+    lead = None
     started = locked = complete = False
     count = None
     for raw in lines:
@@ -37,11 +39,21 @@ def motion(lines):
             locked = True
         elif "BENCH_STEP: hold input" in line:
             name = re.search(r"\bname=(\w+)\b", line)
-            if (not locked or complete or not name or len(holds) >= len(HOLDS)
-                    or (name[1], number(line, "seconds")) != HOLDS[len(holds)]):
+            if not locked or complete or not name or len(holds) >= len(HOLDS):
                 raise ValueError("unexpected hold order or duration")
-            holds.append(timestamp(line.split()[0]))
-        elif "BENCH_COORDS:" in line and holds and not complete:
+            step = name[1], number(line, "seconds")
+            at = timestamp(line.split()[0])
+            if orbit and lead is None:
+                if step != LEAD:
+                    raise ValueError("expected orbit lead-in")
+                lead = at
+                continue
+            if step != HOLDS[len(holds)]:
+                raise ValueError("unexpected hold order or duration")
+            if not holds and lead is not None and abs((at - lead).total_seconds() - LEAD[1]) > 0.6:
+                raise ValueError("wrong orbit lead-in duration")
+            holds.append(at)
+        elif "BENCH_COORDS:" in line and (holds or lead is not None) and not complete:
             if not re.search(r"\bin_vehicle=false\b", line):
                 raise ValueError("expected movement on foot")
             point = []
@@ -67,16 +79,19 @@ def motion(lines):
     for i, (name, seconds) in enumerate(HOLDS):
         if i and abs((holds[i] - holds[i - 1]).total_seconds() - HOLDS[i - 1][1]) > 0.6:
             raise ValueError("gap between holds")
-        points = [p for t, p in positions if 0 <= (t - holds[i]).total_seconds() < seconds
+        points = [(t, p) for t, p in positions if 0 <= (t - holds[i]).total_seconds() < seconds
                   and (i + 1 == len(holds) or t < holds[i + 1])]
-        if len(points) < 2 or any(math.dist(a, b) <= 1 for a, b in zip(points, points[1:])):
+        if len(points) < 2 or any(math.dist(a, b) <= 1 for (_, a), (_, b) in zip(points, points[1:])):
             raise ValueError(f"unconfirmed movement during {name}")
+        if on_position is not None:
+            for point in points:
+                on_position(point)
         samples += len(points)
     return count, samples
 
 
-def score(log_lines, csv_lines):
-    expected, samples = motion(log_lines)
+def score(log_lines, csv_lines, *, orbit=False, on_frame=None, on_position=None):
+    expected, samples = motion(log_lines, orbit=orbit, on_position=on_position)
     rows = csv.DictReader(csv_lines, strict=True)
     if (not rows.fieldnames or not COLUMNS.issubset(rows.fieldnames)
             or len(set(rows.fieldnames)) != len(rows.fieldnames)):
@@ -87,6 +102,7 @@ def score(log_lines, csv_lines):
     dropped = count = 0
     previous = None
     segment = -1
+    lead_ms = None
     for row in rows:
         count += 1
         if None in row or None in row.values():
@@ -103,7 +119,11 @@ def score(log_lines, csv_lines):
                 raise ValueError("gap or duplicate in frame data")
         previous = at, frame
         tag = row["segment"]
-        if segment == -1 and tag in ("env", "free"):
+        if segment == -1 and lead_ms is None and tag in ("env", "free"):
+            continue
+        if orbit and segment == -1 and tag == "hold:" + LEAD[0]:
+            # The first interval can include a stall from player setup.
+            lead_ms = 0.0 if lead_ms is None else lead_ms + ms
             continue
         if tag == "exit" and segment >= len(TAGS) - 1:
             segment = len(TAGS)
@@ -116,10 +136,14 @@ def score(log_lines, csv_lines):
                 raise ValueError("unexpected hold order")
             segment = current
             if segment == 0:
+                if orbit and (lead_ms is None or abs(lead_ms - LEAD[1] * 1000) > 600):
+                    raise ValueError("missing or incomplete orbit lead-in")
                 # The first interval straddles the end of the player setup.
                 continue
         durations[segment] += ms
         times.append(ms)
+        if on_frame is not None:
+            on_frame(row)
         dropped += drops
         peak_block = max(peak_block, blocked)
     if count != expected or any(abs(ms - seconds * 1000) > 600
@@ -137,6 +161,7 @@ def score(log_lines, csv_lines):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--orbit", action="store_true", help="require and exclude orbit.toml's four-second lead-in")
     parser.add_argument("logs", nargs="+", type=Path, help="each run.log must have a matching run.csv")
     args = parser.parse_args()
     reports = []
@@ -146,7 +171,7 @@ def main():
         try:
             with path.open(encoding="utf-8-sig", errors="replace") as log, \
                     path.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as frames:
-                reports.append(dict(run=i, **score(log, frames)))
+                reports.append(dict(run=i, **score(log, frames, orbit=args.orbit)))
         except (OSError, ValueError, csv.Error) as exc:
             parser.error(f"run {i} could not be scored ({exc})")
     writer = csv.DictWriter(sys.stdout, fieldnames=list(reports[0]), lineterminator="\n")

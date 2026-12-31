@@ -82,10 +82,119 @@ one metre between consecutive samples. A blocked player or missing evidence
 invalidates the comparison. Sampling cannot rule out a stop between readings.
 The output includes no player coordinates.
 
+If the straight section runs into an obstacle, use [orbit.toml](orbit.toml)
+for **all** runs of a separate comparison. It backs away for four seconds,
+then holds the same movement and camera inputs through four timed sections.
+Use the same save and check that the area behind the player is clear.
+
+    python -B walk.py --orbit first.log second.log > orbits.csv
+
+This mode checks the lead-in in both recordings and excludes it from the
+score. Both routes require movement throughout the 58 measured seconds.
+The log records hold names and durations but cannot verify stick values.
+
 Use `startup.py` on the same logs to compare the time spent waiting for
 input. The walk score alone cannot show work done before the first step.
 Record the graphics settings separately. The route sets no console or
 resolution options and cannot verify equivalent scenes across different saves.
+
+## Check for a frame cap during movement
+
+    python -B frame_limit.py --orbit cap60.log cap120.log
+
+Use the same controller route and save with a matching CSV for each log.
+Keep the runtime's stdout in the log or a matching `.out` file. Omit
+`--orbit` for the straight walk. Use native FSR, Series X, ray tracing on
+and frame generation off. The tool checks the live render and swap-chain
+sizes and reports the cap applied to the title and the selected frame
+interval separately. A device request for 16.667 ms may have been shortened
+by the runtime. Check the selected interval and actual throughput together.
+
+`fastest_60_ms` is the shortest span of 60 consecutive measured intervals.
+`under_950ms_pct` is the share of overlapping spans shorter than 950 ms,
+leaving 50 ms of margin below one second for jitter. These spans are not
+independent samples. Compare averages and lows separately. The draw bands
+show how frame time changes with scene load. GPU idle time is an estimate,
+and CPU time waiting for the GPU can overlap other work. Keep GPU timing
+probes separate and compare the same adapter, FSR version, queue mode,
+tearing setting, pack and quality settings. The measurements describe
+title frames, not monitor scanout.
+
+Check `workers`, `title_async` and `queue` together. The game has twelve
+context slots. Expanding beyond five recording workers turns off its own
+async compute, even if the host queue policy is `SeparateCompute`. A null
+field means its startup message is missing or unrecognized. Use the same
+build for worker comparisons and record both sides of this tradeoff.
+
+`motion` reports the sum of distances between consecutive sampled positions
+in metres, the sampled duration, the mean speed and the fastest interval.
+The positions exclude setup and the orbit lead-in. These straight-line
+estimates miss movement between samples. Compare speeds to spot a sprint
+or a detour on an otherwise valid walk. The score still includes all
+measured frames.
+
+`slowest_frame` keeps the counters from the longest measured interval
+together. Use `title_frame` to locate the CSV record. Its `end_ms` is
+relative to the start of the scored intervals. The first occurrence wins
+ties. Counters can overlap, and each covers only the work it measures.
+For example, zero recorded pipeline wait does not identify what stalled.
+
+## Measure GPU work on the controller route
+
+    python -B motion_gpu.py --orbit run.log trace.tsv
+
+Use the matching `run.csv` and a fresh `REVIVE_CARD_TIMES_FILE` from a
+separate run with `REVIVE_CARD_TIMES=1`. Omit `--orbit` for the straight
+walk. The tool verifies the walk and checks report order, frame counts,
+queue totals and row counts against the log. It selects only full reporting
+windows between the start of the walk and completion and rejects reported
+missed marks inside that interval. The first and last report numbers can
+also be passed to `shader_profile.py`.
+
+The per-frame means weight each window by its frame count. Queue totals
+exclude gaps and can overlap. Ray Regeneration passes are already included
+in those totals. `graphics_ms` breaks down the graphics queue by label.
+Dispatches here run on that queue, separate from the compute queue.
+`layer_calls_ms` shows CPU time in Present and frame-event waits when every
+selected report has matching counters. These measurements can overlap with
+GPU work and with each other. An omitted counter means the capture lacks
+evidence. The runtime rounds individual wait reports to 0.01 ms. Use a
+separate run without timestamps for FPS comparisons.
+
+To compare the projected decal passes on the same route, run this once
+per capture with the matching CSV and TSV.
+
+    python -B motion_gpu.py --orbit run.log trace.tsv --compute 1f1fbd86759b3da2 --compute e4a9f58e3acfcf7b
+
+Each `--compute` takes a lowercase 16-digit shader hash. The report lists
+milliseconds and stretches per frame separately for each queue, plus
+the number of selected windows containing that shader. Windows where
+it did not run contribute zero. A shader missing from all selected
+windows fails the comparison. Check that the run used the intended
+replacement and compare stretch counts before crediting a speedup.
+
+## Prioritize shaders from measured gameplay
+
+Use a separate profiling run with `REVIVE_CARD_TIMES=1`, a fresh
+`REVIVE_CARD_TIMES_FILE` and `REVIVE_SHADER_NAMES` unset. Select consecutive
+reports fully inside gameplay. Match the TSV headers to the log in order,
+including the first, potentially partial startup window when counting.
+For example, if reports 10 through 19 cover the scene, run
+
+    python -B shader_profile.py trace.tsv --first 10 --last 19 --output gameplay.tsv
+
+The tool weights each program row by the number of frames in its report,
+including frames in other selected reports where that program was absent.
+It ignores queue gaps, copies and other work that can mention a shader.
+Only the first and fourth TSV columns are used for ranking. A draw can
+name two stages sharing one time, so avoid adding the stage totals.
+
+Use `revive-runtime compile-shader-pack --card-times gameplay.tsv --top 512 --output candidate.bin`
+with the same runtime and cache. Use an absolute output path outside the live
+cache. Point `REVIVE_SHADER_PACK` at that file for the candidate run and check
+the path and entry count in the `shader pack: in use` log line. Repeat the
+route with timing probes off, recording pipeline warmup separately. A short
+profile can favor one location over the rest of the game.
 
 ## Compare native Series X sessions
 

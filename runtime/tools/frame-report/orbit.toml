@@ -1,0 +1,56 @@
+# Use on open ground with a disposable copy of the same save each run.
+# The four measured sections keep the same stick positions throughout.
+auto_exit = true
+exit_vehicle = false
+free_move_s = 0.0
+
+[[step]]
+type = "wait_world"
+press_a = true
+timeout_s = 180.0
+settle_s = 16.0
+
+[[step]]
+type = "env"
+hour = 12
+minute = 0
+weather = 0
+
+[[step]]
+type = "free_player"
+exit_vehicle = true
+nudge_s = 1.0
+
+[[step]]
+type = "hold"
+name = "lead"
+ly = -1.0
+seconds = 4.0
+
+[[step]]
+type = "hold"
+name = "walk"
+ly = -1.0
+rx = 0.65
+seconds = 14.0
+
+[[step]]
+type = "hold"
+name = "turn"
+ly = -1.0
+rx = 0.65
+seconds = 12.0
+
+[[step]]
+type = "hold"
+name = "arc"
+ly = -1.0
+rx = 0.65
+seconds = 16.0
+
+[[step]]
+type = "hold"
+name = "return"
+ly = -1.0
+rx = 0.65
+seconds = 16.0

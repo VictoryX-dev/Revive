@@ -44,14 +44,14 @@ DISPLAY = re.compile(r"\b(?:frame_rate|resolution|sync_interval|display_mode|sca
 FSR = re.compile(r'\bupscaler=(?:"FSR"|FSR)(?=\s|$)')
 
 
-def display_changed(line):
+def display_changed(line, *, cap=60):
     if "swap chain: buffers made again for another size or format" in line:
         return True
     if "upscaler: the settings' choice taken at the title's frame reset" in line:
         # Also logged on startup, when FSR at native scale is expected.
         return not (FSR.search(line) and re.search(r"\bscale=1(?:\.0+)?(?=\s|$)", line))
     if "frame interval: the settings' frame-rate cap changed" in line:
-        return not re.search(r"\brate=60\b", line)
+        return not re.search(rf"\brate={cap}\b", line)
     if not line.startswith("settings"):
         return False
     if "given at once " in line:
@@ -67,6 +67,13 @@ def display_changed(line):
 
 
 def profile(lines):
+    output, version, adapter, cap = native_profile(lines)
+    if cap != 60:
+        raise ValueError("expected a 60 FPS cap")
+    return output, version, adapter
+
+
+def native_profile(lines):
     """Require evidence of the settings instead of inferring them from the display."""
     lines = [clean(line) for line in lines]
 
@@ -99,15 +106,17 @@ def profile(lines):
     if not any("frame generation off at the start" in line for line in lines) or any(
             generation_used(line) for line in lines):
         raise ValueError("frame generation enabled or unknown")
-    if unique(re.compile(r"^settings\s+the title's first settings apply:.*?\bframe_rate (\d+)(?=\s|,|$)"),
-              "initial frame cap") != ("60",):
-        raise ValueError("expected a 60 FPS cap")
-    if any(display_changed(line) for line in lines):
+    rate, = unique(re.compile(r"^settings\s+the title's first settings apply:.*?\bframe_rate (\d+)(?=\s|,|$)"),
+                   "initial frame cap")
+    cap = int(rate)
+    if not 1 <= cap <= 1000:
+        raise ValueError("invalid initial frame cap")
+    if any(display_changed(line, cap=cap) for line in lines):
         raise ValueError("display settings changed during the session")
     version, = unique(re.compile(r'''FSR: the title's upscaler context made .*?\bruns="(\d+(?:\.\d+)*)"'''),
                       "FSR version")
     adapter, = unique(re.compile(r"host device: selected .*? adapter=(\S.*?) vendor="), "adapter")
-    return output, version, adapter
+    return output, version, adapter, cap
 
 
 DECIMAL = r"[0-9]{1,10}(?:\.[0-9]{1,9})?"

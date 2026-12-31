@@ -15,7 +15,7 @@ def pose(t, *, moving=True):
     return event(t, f"BENCH_COORDS: player pose x={x}.00 y=-10.00 z=4.00 heading=90.0 in_vehicle=false")
 
 
-def capture(*, moving=True):
+def capture(*, moving=True, orbit=False):
     log = [
         event(0, "BENCH_START: starting automated benchmark runner spec=route.toml steps=8"),
         event(1, "BENCH_ENV_APPLIED result=clock=12:00, weather=0 (locked)"),
@@ -32,7 +32,15 @@ def capture(*, moving=True):
     for _ in range(4):
         frame("free", 500, 99, 50)
     t = 3
-    for step, (name, seconds) in enumerate(HOLDS, 4):
+    if orbit:
+        log[0] = log[0].replace("steps=8", "steps=9")
+        log.append(event(t, "BENCH_STEP: hold input step=4 name=lead seconds=4.0"))
+        log.append(pose(t + 1))
+        frame("hold:lead", 1200, 99, 50)  # Includes 700 ms of setup.
+        for _ in range(7):
+            frame("hold:lead", 500, 99, 50)
+        t += 4
+    for step, (name, seconds) in enumerate(HOLDS, 5 if orbit else 4):
         log.append(event(t, f"BENCH_STEP: hold input step={step} name={name} seconds={seconds}.0"))
         log.extend(pose(s, moving=moving) for s in range(t + 2, t + seconds, 5))
         t += seconds
@@ -56,6 +64,26 @@ def capture(*, moving=True):
 class WalkTests(unittest.TestCase):
     def setUp(self):
         self.log, self.rows = capture()
+
+    def test_orbit_excludes_lead_but_requires_it_in_both_recordings(self):
+        log, rows = capture(orbit=True)
+        self.assertEqual(score(log, rows, orbit=True), score(self.log, self.rows))
+        with self.assertRaises(ValueError):
+            score(log, rows)
+        with self.assertRaises(ValueError):
+            score(self.log, rows, orbit=True)
+        with self.assertRaises(ValueError):
+            score(log, self.rows, orbit=True)
+        with self.assertRaises(ValueError):
+            score([line.replace("in_vehicle=false", "in_vehicle=true") if "T12:00:04" in line else line
+                   for line in log], rows, orbit=True)
+        with self.assertRaises(ValueError):
+            score([line.replace("T12:00:03", "T12:00:02") for line in log], rows, orbit=True)
+        with self.assertRaises(ValueError):
+            score(log, [line.replace("hold:lead", "free") if i < 7 else line
+                        for i, line in enumerate(rows)], orbit=True)
+        with self.assertRaises(ValueError):
+            score(*capture(orbit=True, moving=False), orbit=True)
 
     def test_only_intervals_inside_the_route_count(self):
         row = score(iter(self.log), iter(self.rows))
