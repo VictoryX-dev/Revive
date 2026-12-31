@@ -123,6 +123,7 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
         "hud_placement" => Some("Where the game's HUD sits: standard or ultrawide screens."),
         "exposure" => Some("Makes the whole picture brighter or darker."),
         "first_person" => Some("Plays from the character's eyes."),
+        "heat_mirage" => Some("Sunny-weather road heat shimmer and distant asphalt mirage reflections. On matches the console."),
         "language" => Some("Language of the F10 menu and the overlay."),
         "nvapi_cvv" => Some("Uses Resizable BAR on supported NVIDIA cards."),
         "taa" => Some("Smooths jagged edges. Off is sharper but shimmers."),

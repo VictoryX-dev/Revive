@@ -64,6 +64,9 @@ pub enum Target {
     /// The title's first-person view (`vx_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Sunny-weather road heat mirage and heat-haze refraction (`vx_hle::heatmirage`):
+    /// 0 off, 1 on (default `on` for console visual parity).
+    HeatMirage,
     /// Display language for the layer's menu, overlay and advisor
     /// (`vx_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -96,6 +99,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::HeatMirage => Some("on"),
         }
     }
 
@@ -119,6 +123,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::HeatMirage
             | Target::Language => false,
         }
     }
@@ -515,6 +520,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("REVIVE_FIRST_PERSON"),
     },
     Setting {
+        key: "heat_mirage",
+        page: Page::Picture,
+        label: "Road heat mirage",
+        about: "Sunny-weather hot-asphalt inferior mirage reflections and heat-haze shimmer on distant roads. On matches the console; off skips the heat-haze pass immediately. Game build 1.0.2.1 only.",
+        target: Target::HeatMirage,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("REVIVE_HEAT_MIRAGE"),
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -782,5 +797,18 @@ mod renamed_tests {
         assert_eq!(ffx_rr.choices[0].value, 0.0);
         assert_eq!(ffx_rr.choices[1].text, "on");
         assert_eq!(ffx_rr.choices[1].value, 1.0);
+
+        let hm = SETTINGS
+            .iter()
+            .find(|s| s.key == "heat_mirage")
+            .expect("heat_mirage setting");
+        assert_eq!(hm.page, Page::Picture);
+        assert_eq!(hm.target, Target::HeatMirage);
+        assert_eq!(hm.target.layer_default(), Some("on"));
+        assert!(hm.target.is_layer());
+        assert!(!hm.target.in_block());
+        assert_eq!(hm.when, When::Now);
+        assert_eq!(hm.env, Some("REVIVE_HEAT_MIRAGE"));
+        assert_eq!(hm.choices.len(), 2);
     }
 }

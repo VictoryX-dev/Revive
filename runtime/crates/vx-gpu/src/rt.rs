@@ -6683,15 +6683,44 @@ fn top_level() -> TopLevel {
     })
 }
 
+/// Pure policy resolver for [`static_blas_fast_trace`]: defaults to `true` on NVIDIA GPUs
+/// only and `false` on AMD/Intel, with explicit `0`/`1` (`true`/`false`/`on`/`off`) override.
+#[inline]
+fn resolve_static_blas_fast_trace(is_nvidia: bool, override_env: Option<&str>) -> bool {
+    match override_env.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => is_nvidia,
+    }
+}
+
 /// Static and rehydrated BLASes amortize the build over many traces (ported
-/// from `larpcity/larp` #5498, GPL-3.0-or-later). Keep prebuild and build in sync.
+/// from `larpcity/larp` #5498, GPL-3.0-or-later). Defaults to `true` on NVIDIA GPUs
+/// only and `false` on AMD/Intel (including RDNA 4, where streaming builds stay
+/// lighter without `PREFER_FAST_TRACE`). Keep prebuild and build in sync.
 fn static_blas_fast_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on_unless_off("REVIVE_RT_FAST_TRACE");
+        let env = std::env::var("REVIVE_RT_FAST_TRACE").ok();
+        let on = resolve_static_blas_fast_trace(vx_shader::emit::host_nvidia(), env.as_deref());
         tracing::info!(
             on,
-            "ray tracing: static BLAS PREFER_FAST_TRACE (REVIVE_RT_FAST_TRACE=0 disables)"
+            nvidia = vx_shader::emit::host_nvidia(),
+            "ray tracing: static BLAS PREFER_FAST_TRACE (auto on NVIDIA only; REVIVE_RT_FAST_TRACE=0|1 overrides)"
         );
         on
     })
@@ -12621,6 +12650,23 @@ void main(uint3 id : SV_DispatchThreadID) {
                 );
             }
         }
+    }
+
+    #[test]
+    fn static_blas_fast_trace_defaults_to_nvidia_only_with_env_override() {
+        use super::resolve_static_blas_fast_trace;
+        assert!(resolve_static_blas_fast_trace(true, None));
+        assert!(!resolve_static_blas_fast_trace(false, None));
+        assert!(resolve_static_blas_fast_trace(false, Some("1")));
+        assert!(resolve_static_blas_fast_trace(false, Some("true")));
+        assert!(resolve_static_blas_fast_trace(false, Some("on")));
+        assert!(resolve_static_blas_fast_trace(false, Some("yes")));
+        assert!(!resolve_static_blas_fast_trace(true, Some("0")));
+        assert!(!resolve_static_blas_fast_trace(true, Some("false")));
+        assert!(!resolve_static_blas_fast_trace(true, Some("off")));
+        assert!(!resolve_static_blas_fast_trace(true, Some("no")));
+        assert!(!resolve_static_blas_fast_trace(false, Some("invalid")));
+        assert!(resolve_static_blas_fast_trace(true, Some("invalid")));
     }
 
     #[test]

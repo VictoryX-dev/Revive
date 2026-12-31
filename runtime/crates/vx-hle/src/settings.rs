@@ -306,7 +306,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv | Target::RayReconstruction | Target::RayRegeneration => {
+        Target::NvapiCvv | Target::RayReconstruction | Target::RayRegeneration | Target::HeatMirage => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -359,6 +359,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RayReconstruction => vx_gpu::rr::ask(value.map(|v| v >= 0.5)),
         Target::RayRegeneration => vx_gpu::native_denoiser::ask_ffx(value.map(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::HeatMirage => crate::heatmirage::set(value.map(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -415,7 +416,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => vx_gpu::nvapi::status(),
         Target::RayReconstruction => vx_gpu::rr::status(),
         Target::RayRegeneration => vx_gpu::native_denoiser::ffx_status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::HeatMirage | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -896,6 +897,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::RayRegeneration
             | Target::FirstPerson
+            | Target::HeatMirage
             | Target::Language => None,
         }
     }
@@ -945,6 +947,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::RayRegeneration
             | Target::FirstPerson
+            | Target::HeatMirage
             | Target::Language => {}
         }
     }
@@ -1351,5 +1354,21 @@ mod tests {
         assert_eq!(env(&s), None);
         // SAFETY: cleanup.
         unsafe { std::env::remove_var(VAR) };
+
+        let hm_def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::HeatMirage)
+            .expect("heat_mirage setting");
+        crate::heatmirage::set(None);
+        super::ours(Target::HeatMirage, None);
+        if std::env::var_os("REVIVE_HEAT_MIRAGE").is_none() {
+            assert!(crate::heatmirage::on());
+        }
+        super::ours(Target::HeatMirage, Some(0.0));
+        assert!(!crate::heatmirage::on());
+        super::ours(Target::HeatMirage, Some(1.0));
+        assert!(crate::heatmirage::on());
+        super::ours(Target::HeatMirage, None);
+        assert_eq!(hm_def.env, Some("REVIVE_HEAT_MIRAGE"));
     }
 }

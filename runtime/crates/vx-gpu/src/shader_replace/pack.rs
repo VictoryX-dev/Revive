@@ -977,7 +977,8 @@ pub fn translator_abi() -> [u8; 32] {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    part(b"shader pack translator v1");
+    // v2: acyclic-only ps_6_6/cs_6_6 AOT selection + geometry-inclusive ranking.
+    part(b"shader pack translator v2");
     part(sources());
     part(env!("CARGO_PKG_VERSION").as_bytes());
     part(&[u8::from(cfg!(feature = "diagnostics"))]);

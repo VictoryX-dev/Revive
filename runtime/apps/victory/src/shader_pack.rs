@@ -171,16 +171,6 @@ impl Candidate<'_> {
         (self.hash, self.stage)
     }
 
-    // Code size alone overvalues unrolled mesh attributes. Within each
-    // activity class prefer pixel and compute work, then broader use.
-    fn priority(&self) -> (bool, u32, u32) {
-        (
-            matches!(pack::stage_of(self.stage), Some("pixel" | "compute")),
-            self.used.drawn,
-            self.used.pipelines,
-        )
-    }
-
     /// The program as a replacement's file names it: `<hash>.<stage>`.
     fn name(&self) -> String {
         format!(
@@ -191,19 +181,14 @@ impl Candidate<'_> {
     }
 }
 
-/// Measured time always wins. Only untimed programs get the stage and usage
-/// heuristic. Keep drawn work ahead of speculative work and break ties stably.
+/// Measured time always wins, then drawn programs ahead of speculative ones,
+/// then [`weight`] across all stages (keeping heavy geometry shaders alongside
+/// acyclic promoted pixel and compute shaders), then broader pipeline coverage.
 fn hotter(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     b.ms.total_cmp(&a.ms)
         .then((b.used.drawn > 0).cmp(&(a.used.drawn > 0)))
-        .then_with(|| {
-            if a.ms == 0.0 && b.ms == 0.0 {
-                b.priority().cmp(&a.priority())
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
         .then(b.weight.cmp(&a.weight))
+        .then(b.used.pipelines.cmp(&a.used.pipelines))
         .then(a.key().cmp(&b.key()))
 }
 
@@ -279,9 +264,12 @@ const MAX_AOT_VS_MS_HLSL_BYTES: usize = 1280 * 1024;
 const MAX_PACKED_DXIL_BYTES: usize = 256 * 1024;
 
 /// Whether the translator writes a candidate's program as eligible AOT HLSL:
-/// - Compute and pixel programs must stay within [`MAX_AOT_HLSL_BYTES`] and have
+/// - Compute and pixel programs must stay within [`MAX_AOT_HLSL_BYTES`], have
 ///   zero `t252` / `t253` raw descriptor-table fallback (where DXC `-O3` would
-///   lose `vx-shader`'s SGPR first-lane descriptor scalarization).
+///   lose `vx-shader`'s SGPR first-lane descriptor scalarization), and be
+///   acyclic (`!aot.hlsl.contains("[loop] while")`) so DXC `-O3` cannot hoist
+///   live values across loop back-edges or state-machine switches (preserving
+///   `vx-shader`'s cross-block VGPR rematerialization on RDNA 4 `wave64`).
 /// - Vertex (`vs_6_6`) and mesh (`ms_6_6`) programs do not emit `heap_first_lane`
 ///   scalarization and mesh shaders cap root parameters at 28 DWORDs (retaining
 ///   `t252` alongside promoted SRVs), so they allow `t252` / `t253` up to
@@ -293,6 +281,7 @@ fn aot_eligible(aot: &emit::AotHlslProgram) -> bool {
         aot.hlsl.len() <= MAX_AOT_HLSL_BYTES
             && !aot.hlsl.contains("register(t252")
             && !aot.hlsl.contains("register(t253")
+            && !aot.hlsl.contains("[loop] while")
     }
 }
 
@@ -951,7 +940,7 @@ fn build(
     };
     if !aot_eligible(&aot) {
         return Outcome::Skipped(format!(
-            "{NO_HLSL}: unpromoted t252/t253 raw table or exceeds 320 KiB HLSL budget"
+            "{NO_HLSL}: looped control flow, unpromoted t252/t253 raw table, or exceeds HLSL budget"
         ));
     }
     if !profile_fits(aot.profile, job.stage) {
@@ -1506,10 +1495,10 @@ mod tests {
                 .map(|c| c.hash)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(order(0), [5, 3, 2, 4, 1, 6]);
-        assert_eq!(order(3), [5, 3, 2]);
+        assert_eq!(order(0), [5, 3, 4, 2, 1, 6]);
+        assert_eq!(order(3), [5, 3, 4]);
         assert_eq!(order(1), [5]);
-        assert_eq!(order(99), [5, 3, 2, 4, 1, 6]);
+        assert_eq!(order(99), [5, 3, 4, 2, 1, 6]);
         // The order does not depend on the catalogue's.
         let mut reversed = candidates.clone();
         reversed.reverse();
@@ -1601,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn untimed_pixel_and_compute_precede_large_geometry_within_activity_class() {
+    fn drawn_weight_keeps_heavy_geometry_alongside_acyclic_pixel_and_compute() {
         let stage = |name| pack::stage_id(name).unwrap();
         let mesh = Candidate {
             stage: stage("mesh"),
@@ -1627,7 +1616,7 @@ mod tests {
         };
         assert_eq!(
             ranked(vec![mesh, compute, measured, unlisted, pixel]),
-            [measured, pixel, compute, mesh, unlisted],
+            [measured, mesh, compute, pixel, unlisted],
         );
     }
 
@@ -2101,15 +2090,19 @@ mod tests {
             tuavs: String::new(),
         };
         let with_t252 = "ByteAddressBuffer slot_tables : register(t252, space1);".to_owned();
-        // Compute & pixel reject raw t252/t253 fallback and cap at 320 KiB.
+        let with_loop = "    [loop] while (true) {\n        break;\n    }\n".to_owned();
+        // Compute & pixel reject raw t252/t253 fallback, reject `[loop] while`, and cap at 320 KiB.
         assert!(!aot_eligible(&prog("cs_6_6", with_t252.clone())));
         assert!(!aot_eligible(&prog("ps_6_6", with_t252.clone())));
+        assert!(!aot_eligible(&prog("cs_6_6", with_loop.clone())));
+        assert!(!aot_eligible(&prog("ps_6_6", with_loop.clone())));
         assert!(aot_eligible(&prog("cs_6_6", "x".repeat(MAX_AOT_HLSL_BYTES))));
         assert!(!aot_eligible(&prog("cs_6_6", "x".repeat(MAX_AOT_HLSL_BYTES + 1))));
 
-        // Vertex & mesh allow t252/t253 and cap at MAX_AOT_VS_MS_HLSL_BYTES (1280 KiB).
+        // Vertex & mesh allow t252/t253 and structured loops up to MAX_AOT_VS_MS_HLSL_BYTES (1280 KiB).
         assert!(aot_eligible(&prog("vs_6_6", with_t252.clone())));
         assert!(aot_eligible(&prog("ms_6_6", with_t252)));
+        assert!(aot_eligible(&prog("ms_6_6", with_loop)));
         assert!(aot_eligible(&prog("ms_6_6", "x".repeat(MAX_AOT_VS_MS_HLSL_BYTES))));
         assert!(!aot_eligible(&prog("ms_6_6", "x".repeat(MAX_AOT_VS_MS_HLSL_BYTES + 1))));
     }

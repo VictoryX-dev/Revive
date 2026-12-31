@@ -114,7 +114,7 @@ static CATEGORIES: [Category; 8] = [
         name: "World & detail",
         icon: "layers",
         about: "What the game draws: the console it targets and its textures.",
-        main: &[L(Own::Console), S("console"), G("texture_detail")],
+        main: &[L(Own::Console), S("console"), G("texture_detail"), G("heat_mirage")],
         more: &[],
     },
     Category {

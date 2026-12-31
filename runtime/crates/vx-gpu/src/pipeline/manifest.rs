@@ -531,6 +531,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "REVIVE_LOAD_DLLS",
     "REVIVE_STREAM_BUDGET",
     "REVIVE_GIT_HASH",
+    "REVIVE_HEAT_MIRAGE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [

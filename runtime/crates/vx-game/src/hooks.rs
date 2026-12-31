@@ -1306,6 +1306,11 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// `postfx_heat_haze_is_active_q(params) -> bool`: master predicate gating the
+    /// screen-space `HeatHaze` / inferior road-mirage pass (`0x28E_DF70`), its
+    /// post-FX constant flag, and the `HeatHaze` volumetric scattering and early
+    /// composite shader permutations (`heat_mirage` / `REVIVE_HEAT_MIRAGE`).
+    pub heat_mirage: Option<Function>,
     /// The title's large-object `CLZERO` clearing routine (`REVIVE_NATIVE_CLEARING`;
     /// ported from `iamsandakelum/ravana` `cf162094`, GPL-3.0-or-later).
     pub zeroing: Option<Zeroing>,
@@ -2063,6 +2068,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+    }),
+    heat_mirage: Some(Function {
+        // push rsi; sub rsp, 20h; mov rsi, rcx.
+        rva: 0xAA_1290,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE],
+        rip_relative: &[],
     }),
     zeroing: Some(Zeroing {
         clear: Function {

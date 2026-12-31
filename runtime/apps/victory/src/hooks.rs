@@ -2680,6 +2680,44 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+static HEAT_MIRAGE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn heat_mirage_active(params: usize) -> u32 {
+    if !vx_hle::heatmirage::on() {
+        return 0;
+    }
+    // SAFETY: `HEAT_MIRAGE_ACTIVE` holds the trampoline placed over the title's
+    // `postfx_heat_haze_is_active_q(params) -> u8` before title code ran.
+    let orig: unsafe extern "C" fn(usize) -> u8 =
+        unsafe { std::mem::transmute(HEAT_MIRAGE_ACTIVE.load(Ordering::Acquire)) };
+    u32::from(unsafe { orig(params) } != 0)
+}
+
+/// Detours the title's `HeatHaze` / inferior road-mirage master predicate in the
+/// image at `base`, if it is a build we have it for: the `heat_mirage` option
+/// (default `on` for console parity) then toggles sunny-weather road mirage and
+/// heat-haze shimmer live without restarting. Call before the title runs.
+pub fn heat_mirage(blake3_hex: &str, base: usize) {
+    let Some(f) = vx_game::hooks::hooks(blake3_hex).and_then(|h| h.heat_mirage.as_ref()) else {
+        tracing::warn!("hook: none for this build (heat mirage): the heat_mirage option does nothing");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; standard Windows x64 `fn(usize) -> u8/u32` ABI.
+    match unsafe {
+        vx_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            heat_mirage_active as *const () as usize,
+            &HEAT_MIRAGE_ACTIVE,
+        )
+    } {
+        Ok(()) => tracing::debug!("hook: heat mirage predicate at title+{:#x} (heat_mirage option)", f.rva),
+        Err(e) => tracing::warn!("hook: heat mirage predicate at title+{:#x} not placed: {e}; the heat_mirage option does nothing", f.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`vx_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
