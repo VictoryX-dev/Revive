@@ -820,10 +820,33 @@ fn mark_permanently_unsupported(why: &str) {
     }
 }
 
-fn note_fallback() -> &'static str {
-    FALLBACK_FRAMES.fetch_add(1, Relaxed);
+static LAST_FALLBACK: Mutex<&'static str> = Mutex::new("");
+
+#[inline]
+fn should_log_fallback(last: &mut &'static str, why: &'static str) -> bool {
+    if *last != why {
+        *last = why;
+        true
+    } else {
+        false
+    }
+}
+
+fn note_fallback(why: &'static str) -> &'static str {
+    let fallbacks = FALLBACK_FRAMES.fetch_add(1, Relaxed) + 1;
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).temporal.note_gap();
-    "fallback"
+    let mut last = LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    if should_log_fallback(&mut last, why) {
+        #[cfg(not(test))]
+        tracing::info!(
+            dispatched = DISPATCHED_FRAMES.load(Relaxed),
+            fallbacks,
+            "FSR Ray Regeneration: frame fell back to title reflection denoiser ({why})"
+        );
+        #[cfg(test)]
+        let _ = fallbacks;
+    }
+    why
 }
 
 // ---- DXGI Format Resolution Helpers ----
@@ -1448,54 +1471,44 @@ pub(super) fn record_ffx_reflections(
         return Err("unsupported");
     }
     if crate::ffx::device_removed() {
-        let _ = note_fallback();
-        return Err("D3D12 device removed");
+        return Err(note_fallback("D3D12 device removed"));
     }
     let Some(params) = crate::fsr::latest_frame_params() else {
-        let _ = note_fallback();
-        return Err("FSR frame parameters not yet recorded");
+        return Err(note_fallback("FSR frame parameters not yet recorded"));
     };
     let render = params.render;
     if render[0] == 0 || render[1] == 0 {
-        let _ = note_fallback();
-        return Err("FSR render size is zero");
+        return Err(note_fallback("FSR render size is zero"));
     }
 
     let Some(host) = crate::host::host() else {
-        let _ = note_fallback();
-        return Err("host D3D12 device unavailable");
+        return Err(note_fallback("host D3D12 device unavailable"));
     };
 
     // Resolve and validate required outputs BEFORE mutating `list` or any texture.
     let Some(out_written) = resolve_title_tex(inputs.out_written) else {
-        let _ = note_fallback();
-        return Err("out_written texture missing");
+        return Err(note_fallback("out_written texture missing"));
     };
     if !out_written.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         || [out_written.desc.Width as u32, out_written.desc.Height] != render
     {
-        let _ = note_fallback();
-        return Err("out_written texture size or UAV flags mismatch");
+        return Err(note_fallback("out_written texture size or UAV flags mismatch"));
     }
     let Some(out_written_fmt) = resolve_float_uav_format(out_written.desc.Format) else {
-        let _ = note_fallback();
-        return Err("out_written texture format unsupported for UAV");
+        return Err(note_fallback("out_written texture format unsupported for UAV"));
     };
 
     let out_history = if inputs.out_history != 0 {
         let Some(tex) = resolve_title_tex(inputs.out_history) else {
-            let _ = note_fallback();
-            return Err("out_history texture missing");
+            return Err(note_fallback("out_history texture missing"));
         };
         if !tex.desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
             || [tex.desc.Width as u32, tex.desc.Height] != render
         {
-            let _ = note_fallback();
-            return Err("out_history texture size or UAV flags mismatch");
+            return Err(note_fallback("out_history texture size or UAV flags mismatch"));
         }
         let Some(fmt) = resolve_float_uav_format(tex.desc.Format) else {
-            let _ = note_fallback();
-            return Err("out_history texture format unsupported for UAV");
+            return Err(note_fallback("out_history texture format unsupported for UAV"));
         };
         Some((tex, fmt))
     } else {
@@ -1518,38 +1531,30 @@ pub(super) fn record_ffx_reflections(
 
     // Resolve required title SRV inputs.
     let Some(hw_depth) = resolve_title_tex(inputs.hw_depth) else {
-        let _ = note_fallback();
-        return Err("hw_depth texture missing");
+        return Err(note_fallback("hw_depth texture missing"));
     };
     if hw_depth.desc.Width < u64::from(render[0]) || hw_depth.desc.Height < render[1] {
-        let _ = note_fallback();
-        return Err("hw_depth smaller than render size");
+        return Err(note_fallback("hw_depth smaller than render size"));
     }
     let Some(hw_depth_fmt) = resolve_depth_srv_format(hw_depth.this, hw_depth.desc.Format) else {
-        let _ = note_fallback();
-        return Err("hw_depth format unsupported for SRV");
+        return Err(note_fallback("hw_depth format unsupported for SRV"));
     };
 
     let Some(motion_vectors) = resolve_title_tex(inputs.motion_vectors) else {
-        let _ = note_fallback();
-        return Err("motion_vectors texture missing");
+        return Err(note_fallback("motion_vectors texture missing"));
     };
     let Some(mv_fmt) = resolve_float_srv_format(motion_vectors.this, motion_vectors.desc.Format, false) else {
-        let _ = note_fallback();
-        return Err("motion_vectors format unsupported for SRV");
+        return Err(note_fallback("motion_vectors format unsupported for SRV"));
     };
 
     let Some(gi_flags) = resolve_title_tex(inputs.gi_flags) else {
-        let _ = note_fallback();
-        return Err("gi_flags texture missing");
+        return Err(note_fallback("gi_flags texture missing"));
     };
     if gi_flags.desc.Width < u64::from(render[0]) || gi_flags.desc.Height < render[1] {
-        let _ = note_fallback();
-        return Err("gi_flags smaller than render size");
+        return Err(note_fallback("gi_flags smaller than render size"));
     }
     let Some((gi_fmt, gi_plane, gi_channel_y)) = resolve_uint_srv_format(gi_flags.desc.Format) else {
-        let _ = note_fallback();
-        return Err("gi_flags format unsupported for UINT SRV");
+        return Err(note_fallback("gi_flags format unsupported for UINT SRV"));
     };
 
     let optional_ray_ids = resolve_title_tex(inputs.ray_ids);
@@ -1567,12 +1572,10 @@ pub(super) fn record_ffx_reflections(
         Some(pair) => pair,
         None => {
             let Some(rad) = resolve_title_tex(inputs.fallback_traced) else {
-                let _ = note_fallback();
-                return Err("reflection radiance input missing");
+                return Err(note_fallback("reflection radiance input missing"));
             };
             let Some(fmt) = resolve_float_srv_format(rad.this, rad.desc.Format, false) else {
-                let _ = note_fallback();
-                return Err("fallback_traced format unsupported for SRV");
+                return Err(note_fallback("fallback_traced format unsupported for SRV"));
             };
             ((rad, fmt), None)
         }
@@ -1580,20 +1583,17 @@ pub(super) fn record_ffx_reflections(
 
     // Look up G-buffer guides (`rt1`: normals + gloss, `rt2`: specular F0) and camera matrices.
     let Some(gbuf) = crate::rr::gbuffer::latest_for(render) else {
-        let _ = note_fallback();
-        return Err("G-buffer guides not yet captured for render size");
+        return Err(note_fallback("G-buffer guides not yet captured for render size"));
     };
     let now_frame = crate::queue::presented() + 1;
     if now_frame.saturating_sub(MAX_FRESH_GBUFFER_FRAMES) > gbuf.frame {
-        let _ = note_fallback();
-        return Err("G-buffer guides are stale");
+        return Err(note_fallback("G-buffer guides are stale"));
     }
     let (Some(gbuf_normals_tex), Some(gbuf_specular_tex)) = (
         gbuf.textures.get(1).and_then(Option::as_ref).cloned(),
         gbuf.textures.get(2).and_then(Option::as_ref).cloned(),
     ) else {
-        let _ = note_fallback();
-        return Err("G-buffer normal or specular target missing");
+        return Err(note_fallback("G-buffer normal or specular target missing"));
     };
     // SAFETY: live `HostTexture` resources captured by `rr::gbuffer`.
     let (gbuf_n_desc, gbuf_s_desc) = unsafe {
@@ -1604,8 +1604,7 @@ pub(super) fn record_ffx_reflections(
         || gbuf_s_desc.Width < u64::from(render[0])
         || gbuf_s_desc.Height < render[1]
     {
-        let _ = note_fallback();
-        return Err("G-buffer guide dimensions smaller than render size");
+        return Err(note_fallback("G-buffer guide dimensions smaller than render size"));
     }
     let gbuf_n_this = gbuf.slots.get(1).copied().unwrap_or(0) as This;
     let gbuf_s_this = gbuf.slots.get(2).copied().unwrap_or(0) as This;
@@ -1613,25 +1612,22 @@ pub(super) fn record_ffx_reflections(
         resolve_float_srv_format(std::ptr::null_mut(), gbuf_n_desc.Format, true),
         resolve_float_srv_format(std::ptr::null_mut(), gbuf_s_desc.Format, true),
     ) else {
-        let _ = note_fallback();
-        return Err("G-buffer guide format unsupported for SRV");
+        return Err(note_fallback("G-buffer guide format unsupported for SRV"));
     };
 
+    crate::rr::note_view(render);
     let Some(cam) = crate::rr::latest_camera_view(render) else {
-        let _ = note_fallback();
-        return Err("camera view not yet captured");
+        return Err(note_fallback("camera view not yet captured"));
     };
     let (Some(planes), Some(fov)) = (cam.planes, cam.fov) else {
-        let _ = note_fallback();
-        return Err("camera frustum planes or FOV missing");
+        return Err(note_fallback("camera frustum planes or FOV missing"));
     };
     let aspect = crate::dlss::effective_frustum_aspect(cam.aspect, render);
     let Some(projection) = crate::dlss::view_to_clip(planes, fov, aspect, params.depth_inverted) else {
-        let _ = note_fallback();
-        return Err("camera projection parameters invalid");
+        return Err(note_fallback("camera projection parameters invalid"));
     };
 
-    let pipelines = pipelines_for(&host.device)?;
+    let pipelines = pipelines_for(&host.device).map_err(note_fallback)?;
 
     // Lock runtime state, lazily creating/growing `ffx::denoiser::Context` and `GuidePool`.
     let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1670,10 +1666,8 @@ pub(super) fn record_ffx_reflections(
                     mark_permanently_unsupported(&why);
                     return Err("unsupported");
                 }
-                rt.temporal.note_gap();
                 drop(rt);
-                FALLBACK_FRAMES.fetch_add(1, Relaxed);
-                return Err("failed creating FidelityFX denoiser context");
+                return Err(note_fallback("failed creating FidelityFX denoiser context"));
             }
         }
     }
@@ -1689,10 +1683,8 @@ pub(super) fn record_ffx_reflections(
                 if !LOGGED.swap(true, Relaxed) {
                     tracing::warn!("FSR Ray Regeneration: GuidePool allocation failed: {why}");
                 }
-                rt.temporal.note_gap();
                 drop(rt);
-                FALLBACK_FRAMES.fetch_add(1, Relaxed);
-                return Err("failed creating FSR Ray Regeneration guide pool");
+                return Err(note_fallback("failed creating FSR Ray Regeneration guide pool"));
             }
         }
     }
@@ -1701,10 +1693,8 @@ pub(super) fn record_ffx_reflections(
     let (heap, ring_slot) = match acquire_descriptor_slot(list, &host.device) {
         Ok(pair) => pair,
         Err(why) => {
-            rt.temporal.note_gap();
             drop(rt);
-            FALLBACK_FRAMES.fetch_add(1, Relaxed);
-            return Err(why);
+            return Err(note_fallback(why));
         }
     };
 
@@ -1749,10 +1739,8 @@ pub(super) fn record_ffx_reflections(
             &mut prep_title_before,
             &mut prep_title_after,
         ) {
-            rt.temporal.note_gap();
             drop(rt);
-            FALLBACK_FRAMES.fetch_add(1, Relaxed);
-            return Err(why);
+            return Err(note_fallback(why));
         }
     }
     if let Some((ref h, _)) = raw_hit
@@ -1765,10 +1753,8 @@ pub(super) fn record_ffx_reflections(
             &mut prep_title_after,
         )
     {
-        rt.temporal.note_gap();
         drop(rt);
-        FALLBACK_FRAMES.fetch_add(1, Relaxed);
-        return Err(why);
+        return Err(note_fallback(why));
     }
 
     let written_raw = out_written.host.texture.as_raw() as usize;
@@ -1792,10 +1778,8 @@ pub(super) fn record_ffx_reflections(
         &mut scatter_title_before,
         &mut scatter_title_after,
     ) {
-        rt.temporal.note_gap();
         drop(rt);
-        FALLBACK_FRAMES.fetch_add(1, Relaxed);
-        return Err(why);
+        return Err(note_fallback(why));
     }
     if let Err(why) = maybe_bracket_title_uav(
         list,
@@ -1804,10 +1788,8 @@ pub(super) fn record_ffx_reflections(
         &mut scatter_title_before,
         &mut scatter_title_after,
     ) {
-        rt.temporal.note_gap();
         drop(rt);
-        FALLBACK_FRAMES.fetch_add(1, Relaxed);
-        return Err(why);
+        return Err(note_fallback(why));
     }
     if let Some((t, _)) = history_distinct
         && let Err(why) = maybe_bracket_title_uav(
@@ -1818,10 +1800,8 @@ pub(super) fn record_ffx_reflections(
             &mut scatter_title_after,
         )
     {
-        rt.temporal.note_gap();
         drop(rt);
-        FALLBACK_FRAMES.fetch_add(1, Relaxed);
-        return Err(why);
+        return Err(note_fallback(why));
     }
     if let Some((t, _)) = packed_distinct
         && let Err(why) = maybe_bracket_title_uav(
@@ -1832,10 +1812,8 @@ pub(super) fn record_ffx_reflections(
             &mut scatter_title_after,
         )
     {
-        rt.temporal.note_gap();
         drop(rt);
-        FALLBACK_FRAMES.fetch_add(1, Relaxed);
-        return Err(why);
+        return Err(note_fallback(why));
     }
 
     let ctx = rt.context.as_ref().expect("context initialized above").clone();
@@ -1985,7 +1963,6 @@ pub(super) fn record_ffx_reflections(
             crate::barriers::sanitize_compute_textures(&mut restore_out);
         }
         record_textures7(&list.list7, &restore_out);
-        rt.temporal.note_gap();
         drop(rt);
         list.keep(&heap);
         list.keep(&pipelines.prepare.root);
@@ -1995,8 +1972,7 @@ pub(super) fn record_ffx_reflections(
         if !WARNED_DISPATCH.swap(true, Relaxed) {
             tracing::warn!(code, "FSR Ray Regeneration: ffxDispatch failed; falling back to title denoiser (said once)");
         }
-        FALLBACK_FRAMES.fetch_add(1, Relaxed);
-        return Err("FidelityFX denoiser dispatch failed");
+        return Err(note_fallback("FidelityFX denoiser dispatch failed"));
     }
 
     rt.temporal.commit(render, params.reset_epoch, cam.cam_pos);
@@ -2064,9 +2040,16 @@ pub(super) fn record_ffx_reflections(
     if let Some((p, _)) = out_packed {
         held_textures.push(p.host);
     }
+    let first_dispatch = DISPATCHED_FRAMES.fetch_add(1, Relaxed) == 0;
+    if first_dispatch {
+        tracing::info!(
+            version = ctx.version_name(),
+            render = format_args!("{}x{}", render[0], render[1]),
+            "FSR Ray Regeneration: active, denoising indirect specular reflections"
+        );
+    }
     list.hold(Box::new((ctx, pipelines, held_textures)));
 
-    DISPATCHED_FRAMES.fetch_add(1, Relaxed);
     Ok(())
 }
 
@@ -2496,6 +2479,12 @@ mod tests {
         assert!(is_permanent_unsupported_error("ffxCreateContext failed: no provider (4)"));
         assert!(is_permanent_unsupported_error("amd_fidelityfx_denoiser_dx12.dll missing"));
         assert!(!is_permanent_unsupported_error("out of GPU memory (0x8007000e)"));
+
+        let mut last = "";
+        assert!(should_log_fallback(&mut last, "camera view not yet captured"));
+        assert!(!should_log_fallback(&mut last, "camera view not yet captured"));
+        assert!(should_log_fallback(&mut last, "G-buffer guides not yet captured for render size"));
+        assert!(should_log_fallback(&mut last, "camera view not yet captured"));
     }
 
     #[test]

@@ -31,7 +31,7 @@ fn install_root(c: &Core) -> Result<PathBuf, String> {
 
 /// The copy of the picked install's cache, or why there is none.
 fn import_items(c: &Core) -> Result<Vec<crate::gamedata::CopyItem>, String> {
-    install_root(c).and_then(|r| crate::gamedata::cache_import(&r, &c.d.facts.paths.cache_dir))
+    install_root(c).and_then(|r| crate::gamedata::cache_import(&r, &c.effective_cache_dir()))
 }
 
 /// The running copy's progress (any copy: the cache's, or the saves' from Tools), as `copy_progress`.
@@ -58,11 +58,14 @@ fn copy_view(c: &Core) -> Value {
 }
 
 fn custom_folder(c: &Core) -> bool {
-    c.pipeline_folder() != c.d.facts.paths.cache_dir.join("pipelines")
+    c.pipeline_folder() != c.effective_cache_dir().join("pipelines")
 }
 
 fn updating(c: &Core) -> bool {
-    matches!(c.updater.state(), crate::update::State::Downloading { .. } | crate::update::State::Started)
+    matches!(
+        c.updater.state(),
+        crate::update::State::Downloading { .. } | crate::update::State::Started
+    )
 }
 
 fn can_import(c: &Core) -> bool {
@@ -137,7 +140,9 @@ fn shader_pack_unavailable(c: &Core, has_shaders: bool, dxc_available: bool) -> 
     } else if !has_shaders {
         Some("No recorded shaders (created-shaders.bin) yet. Play once or import a cache first.")
     } else if !dxc_available {
-        Some("DirectXShaderCompiler (dxc.exe) is not installed yet. Click Install DXC to fetch v1.8.2502 automatically.")
+        Some(
+            "DirectXShaderCompiler (dxc.exe) is not installed yet. Click Install DXC to fetch v1.8.2502 automatically.",
+        )
     } else {
         None
     }
@@ -154,15 +159,14 @@ pub(crate) fn invalidate_dxc_cache() {
 
 fn discover_dxc_cached(c: &Core) -> Option<PathBuf> {
     let runtime_dir = c.d.facts.paths.workdir();
-    let plan_dxc = c
-        .d
-        .plan
-        .env
-        .iter()
-        .rev()
-        .find(|(k, v)| k.eq_ignore_ascii_case("DXC") && !v.trim().is_empty())
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var("DXC").ok());
+    let plan_dxc =
+        c.d.plan
+            .env
+            .iter()
+            .rev()
+            .find(|(k, v)| k.eq_ignore_ascii_case("DXC") && !v.trim().is_empty())
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("DXC").ok());
     let key: DxcCacheKey = (plan_dxc, runtime_dir.clone(), std::env::var_os("PATH"));
     if let Ok(guard) = DXC_CACHE.lock()
         && let Some((cached_key, at, cached_path)) = guard.as_ref()
@@ -222,7 +226,7 @@ pub fn view(c: &mut Core) -> Value {
     let filled = crate::preparation::has_catalogue(&folder);
     let running = c.running();
     let copying = c.copying();
-    let cache = c.d.facts.paths.cache_dir.clone();
+    let cache = c.effective_cache_dir();
     c.refresh_preparation_stats();
     let stats = c.cache_figures().map(|s| {
         json!({
@@ -241,9 +245,12 @@ pub fn view(c: &mut Core) -> Value {
         })
     });
     let custom = folder != cache.join("pipelines");
-    let built = std::fs::metadata(&folder).and_then(|m| m.modified()).ok()
+    let built = std::fs::metadata(&folder)
+        .and_then(|m| m.modified())
+        .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .filter(|_| filled).map(|d| crate::runs::ago(d.as_secs(), now));
+        .filter(|_| filled)
+        .map(|d| crate::runs::ago(d.as_secs(), now));
     let (state, sub, tone) = if c.preparation.dxc_installing() {
         (
             "Installing DXC 1.8.2502",
@@ -251,15 +258,31 @@ pub fn view(c: &mut Core) -> Value {
             "warn",
         )
     } else if c.preparation.pack_active() {
-        ("Building shader pack", "You can use the launcher while the runtime works.", "warn")
+        (
+            "Building shader pack",
+            "You can use the launcher while the runtime works.",
+            "warn",
+        )
     } else if c.preparing() {
-        ("Preparing for this PC", "You can use the launcher while the runtime works.", "warn")
+        (
+            "Preparing for this PC",
+            "You can use the launcher while the runtime works.",
+            "warn",
+        )
     } else if running {
         ("Game running", "New pipelines are recorded as you play.", "warn")
     } else if filled {
-        ("Recorded pipelines found", "Prepare them for this graphics card and driver before you play.", "ok")
+        (
+            "Recorded pipelines found",
+            "Prepare them for this graphics card and driver before you play.",
+            "ok",
+        )
     } else {
-        ("No recorded pipelines yet", "Import an earlier cache or play once to record pipelines.", "warn")
+        (
+            "No recorded pipelines yet",
+            "Import an earlier cache or play once to record pipelines.",
+            "warn",
+        )
     };
     let mut prep = c.preparation.view();
     let why = unavailable(c, filled);
@@ -273,10 +296,15 @@ pub fn view(c: &mut Core) -> Value {
     let shader_pack = shader_pack_view(c);
     let seeds = session_seeds_view(c);
     let install = install_root(c);
-    let items = install.as_ref().map_err(Clone::clone)
+    let items = install
+        .as_ref()
+        .map_err(Clone::clone)
         .and_then(|r| crate::gamedata::cache_import(r, &cache));
     // Only read a fixed set of input headers. Never walk the source cache on a refresh.
-    let recording = items.as_ref().ok().and_then(|items| items.first())
+    let recording = items
+        .as_ref()
+        .ok()
+        .and_then(|items| items.first())
         .filter(|_| !custom && !filled && !running && !c.preparing())
         .map(|item| match recording::Plan::inspect(item) {
             Ok(plan) => {
@@ -339,16 +367,20 @@ pub fn warmup_view(app: State<App>, h: AppHandle) -> Value {
 #[tauri::command(async)]
 pub fn warmup_open_cache(app: State<App>, h: AppHandle) {
     with(&app, &h, |c| {
-        let cache = if custom_folder(c) { c.pipeline_folder() } else { c.d.facts.paths.cache_dir.clone() };
+        let cache = if custom_folder(c) {
+            c.pipeline_folder()
+        } else {
+            c.effective_cache_dir()
+        };
         c.open_folder(&cache);
     })
 }
 
 #[tauri::command(async)]
-pub fn prepare_pipelines(
-    app: State<App>, h: AppHandle, drawn_only: Option<bool>, play_after: Option<bool>,
-) -> Value {
-    with(&app, &h, |c| prepare(c, drawn_only.unwrap_or(false), play_after.unwrap_or(false)))
+pub fn prepare_pipelines(app: State<App>, h: AppHandle, drawn_only: Option<bool>, play_after: Option<bool>) -> Value {
+    with(&app, &h, |c| {
+        prepare(c, drawn_only.unwrap_or(false), play_after.unwrap_or(false))
+    })
 }
 
 pub(crate) fn prepare(c: &mut Core, drawn_only: bool, play_after: bool) -> Value {
@@ -376,7 +408,10 @@ pub(crate) fn prepare(c: &mut Core, drawn_only: bool, play_after: bool) -> Value
     let Some(game) = c.d.facts.paths.game_exe.as_deref() else {
         return view(c);
     };
-    match c.preparation.start(&c.d.plan, game, c.wake.clone(), drawn_only, context) {
+    match c
+        .preparation
+        .start(&c.d.plan, game, c.wake.clone(), drawn_only, context)
+    {
         Ok(id) => {
             c.preparation_stats_pending = true;
             let mut response = view(c);
@@ -423,11 +458,7 @@ pub fn cancel_preparation(app: State<App>, h: AppHandle) -> Value {
 }
 
 #[tauri::command(async)]
-pub fn warmup_compile_shader_pack(
-    app: State<App>,
-    h: AppHandle,
-    install_dxc_only: Option<bool>,
-) -> Value {
+pub fn warmup_compile_shader_pack(app: State<App>, h: AppHandle, install_dxc_only: Option<bool>) -> Value {
     with(&app, &h, |c| compile_shader_pack(c, install_dxc_only.unwrap_or(false)))
 }
 
@@ -496,7 +527,10 @@ pub(crate) fn compile_shader_pack(c: &mut Core, install_dxc_only: bool) -> Value
         c.say(reason, "attn");
         return view(c);
     }
-    match c.preparation.start_shader_pack(&c.d.plan, &cache_dir, dxc.as_deref(), c.wake.clone()) {
+    match c
+        .preparation
+        .start_shader_pack(&c.d.plan, &cache_dir, dxc.as_deref(), c.wake.clone())
+    {
         Ok(_) => {
             c.preparation_stats_pending = true;
             view(c)
@@ -508,34 +542,34 @@ pub(crate) fn compile_shader_pack(c: &mut Core, install_dxc_only: bool) -> Value
     }
 }
 
+pub(crate) fn rebuild_cache(c: &mut Core) -> Value {
+    if !can_import(c) {
+        c.say(
+            "Use the default cache and finish any game, copy, update or preparation first.",
+            "attn",
+        );
+        return view(c);
+    }
+    let cache = c.effective_cache_dir();
+    match crate::gamedata::clear_compiled(&cache) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(cache.join(crate::preparation::SHADER_PACK_FILE));
+            c.say(
+                "Cache cleared. Play to record new pipelines or import an earlier cache.",
+                "ok",
+            );
+        }
+        Err(e) => c.say(format!("Pipelines not deleted: {e}"), "err"),
+    }
+    c.invalidate_preparation();
+    c.rederive();
+    view(c)
+}
+
 /// The page asks for confirmation before removing the catalogue and compiled files.
 #[tauri::command(async)]
 pub fn warmup_rebuild(app: State<App>, h: AppHandle) -> Value {
-    with(&app, &h, |c| {
-        if !can_import(c) {
-            c.say("Use the default cache and finish any game, copy, update or preparation first.", "attn");
-            return view(c);
-        }
-        let cache = c.d.facts.paths.cache_dir.clone();
-        let eff_cache = c.effective_cache_dir();
-        match crate::gamedata::clear_compiled(&cache) {
-            Ok(_) => {
-                let _ = std::fs::remove_file(cache.join(crate::preparation::SHADER_PACK_FILE));
-                if eff_cache != cache {
-                    let _ =
-                        std::fs::remove_file(eff_cache.join(crate::preparation::SHADER_PACK_FILE));
-                }
-                c.say(
-                    "Cache cleared. Play to record new pipelines or import an earlier cache.",
-                    "ok",
-                );
-            }
-            Err(e) => c.say(format!("Pipelines not deleted: {e}"), "err"),
-        }
-        c.invalidate_preparation();
-        c.rederive();
-        view(c)
-    })
+    with(&app, &h, rebuild_cache)
 }
 
 /// "Browse…" for the earlier install: the folder dialog (outside the lock), then the pick.
@@ -572,7 +606,10 @@ pub fn warmup_import_recording(app: State<App>, h: AppHandle, path: String) -> V
     with(&app, &h, |c| {
         c.rederive();
         if !can_import(c) || c.install_folder.as_deref() != Some(std::path::Path::new(&path)) {
-            c.say("Check the selected install and finish any game, copy, update or preparation first.", "attn");
+            c.say(
+                "Check the selected install and finish any game, copy, update or preparation first.",
+                "attn",
+            );
             return view(c);
         }
         let plan = import_items(c).and_then(|items| {
@@ -596,14 +633,17 @@ pub fn warmup_import(app: State<App>, h: AppHandle, path: String, destination: S
     with(&app, &h, |c| {
         c.rederive();
         if c.install_folder.as_deref() != Some(std::path::Path::new(&path))
-            || c.d.facts.paths.cache_dir != std::path::Path::new(&destination)
+            || c.effective_cache_dir() != std::path::Path::new(&destination)
         {
             c.say("The source or destination changed. Check both folders first.", "attn");
             return view(c);
         }
         match import_items(c) {
             Ok(items) if can_import(c) => c.start_copy("the cache", items),
-            Ok(_) => c.say("Use the default cache and finish any game, copy, update or preparation first.", "attn"),
+            Ok(_) => c.say(
+                "Use the default cache and finish any game, copy, update or preparation first.",
+                "attn",
+            ),
             Err(e) => c.say(format!("the cache not imported: {e}"), "attn"),
         }
         view(c)
@@ -678,8 +718,7 @@ fn read_cache_counts(pipeline_dir: &Path) -> CacheCounts {
                 .and_then(|mut f| {
                     let mut hdr = [0u8; 16];
                     f.read_exact(&mut hdr).ok()?;
-                    (&hdr == PACK_INDEX_MAGIC)
-                        .then(|| f.metadata().ok().map(|m| m.len().saturating_sub(16) / 32))?
+                    (&hdr == PACK_INDEX_MAGIC).then(|| f.metadata().ok().map(|m| m.len().saturating_sub(16) / 32))?
                 })
                 .unwrap_or(0);
             let manifest = File::open(path.join("warm-manifest-v1.bin"))
@@ -687,8 +726,7 @@ fn read_cache_counts(pipeline_dir: &Path) -> CacheCounts {
                 .and_then(|mut f| {
                     let mut hdr = [0u8; 8];
                     f.read_exact(&mut hdr).ok()?;
-                    (&hdr == MANIFEST_MAGIC)
-                        .then(|| f.metadata().ok().map(|m| m.len().saturating_sub(40) / 32))?
+                    (&hdr == MANIFEST_MAGIC).then(|| f.metadata().ok().map(|m| m.len().saturating_sub(40) / 32))?
                 })
                 .unwrap_or(0);
             if blobs > best_blobs || (blobs == best_blobs && manifest > best_manifest) {
@@ -800,7 +838,9 @@ fn dll_version(path: &Path) -> Option<String> {
     }
     let parsed = read_pe_version(path);
     if let Ok(mut guard) = VERSIONS.lock() {
-        guard.get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (mtime, parsed.clone()));
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), (mtime, parsed.clone()));
     }
     parsed
 }
@@ -871,14 +911,13 @@ pub fn fix_nvidia_heap(app: State<App>, h: AppHandle, mb: Option<u32>) -> Result
         let usable_vram = c.hw.gpu().map_or(0, hw::sizing_memory);
         let rec_mb = preflight::recommended_nvidia_heap_mb(usable_vram);
         let target = mb.unwrap_or(rec_mb);
-        let exe = c
-            .d
-            .facts
-            .paths
-            .runtime_exe
-            .clone()
-            .filter(|p| p.is_file())
-            .ok_or_else(|| "revive-runtime.exe was not found. Check Tools > Advanced > Paths.".to_owned())?;
+        let exe =
+            c.d.facts
+                .paths
+                .runtime_exe
+                .clone()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "revive-runtime.exe was not found. Check Tools > Advanced > Paths.".to_owned())?;
         Ok::<_, String>((exe, target))
     })?;
 
@@ -940,27 +979,24 @@ fn upscaler_status(c: &mut Core) -> Value {
     } else {
         "FSR 3.1"
     };
-    let fsr_ver = c
-        .d
-        .facts
-        .paths
-        .fidelityfx_dir
-        .as_deref()
-        .and_then(|d| dll_version(&d.join(settings::FSR_UPSCALER_DLL)));
-    let dlss_ver = c
-        .d
-        .facts
-        .paths
-        .dlss_dir
-        .as_deref()
-        .and_then(|d| dll_version(&d.join(settings::DLSS_DLL)));
-    let xess_ver = c
-        .d
-        .facts
-        .paths
-        .xess_dir
-        .as_deref()
-        .and_then(|d| dll_version(&d.join(settings::XESS_DLL)));
+    let fsr_ver =
+        c.d.facts
+            .paths
+            .fidelityfx_dir
+            .as_deref()
+            .and_then(|d| dll_version(&d.join(settings::FSR_UPSCALER_DLL)));
+    let dlss_ver =
+        c.d.facts
+            .paths
+            .dlss_dir
+            .as_deref()
+            .and_then(|d| dll_version(&d.join(settings::DLSS_DLL)));
+    let xess_ver =
+        c.d.facts
+            .paths
+            .xess_dir
+            .as_deref()
+            .and_then(|d| dll_version(&d.join(settings::XESS_DLL)));
 
     let pretty_mode = if mode == "default" || mode.is_empty() {
         "Auto".to_owned()
@@ -1008,10 +1044,8 @@ fn upscaler_status(c: &mut Core) -> Value {
                     "warn",
                 )
             } else if c.d.facts.dlss {
-                let ver_text = dlss_ver.map_or_else(
-                    || "nvngx_dlss.dll found".to_owned(),
-                    |v| format!("nvngx_dlss.dll v{v}"),
-                );
+                let ver_text =
+                    dlss_ver.map_or_else(|| "nvngx_dlss.dll found".to_owned(), |v| format!("nvngx_dlss.dll v{v}"));
                 (format!("DLSS · {pretty_mode}"), ver_text, "ok")
             } else {
                 (
@@ -1023,10 +1057,7 @@ fn upscaler_status(c: &mut Core) -> Value {
         }
         "xess" => {
             if c.d.facts.xess {
-                let ver_text = xess_ver.map_or_else(
-                    || "libxess.dll found".to_owned(),
-                    |v| format!("libxess.dll v{v}"),
-                );
+                let ver_text = xess_ver.map_or_else(|| "libxess.dll found".to_owned(), |v| format!("libxess.dll v{v}"));
                 (format!("XeSS · {pretty_mode}"), ver_text, "ok")
             } else {
                 (
@@ -1117,18 +1148,25 @@ pub(crate) fn hardware_and_optimizations(c: &mut Core) -> Value {
     let arch_tier = arch_tier_label(&g);
     let usable_vram = hw::sizing_memory(&g);
     let vram = if hw::uma_in_scope(&g) {
-        format!("{} usable ({} carveout)", hw::gib(usable_vram), hw::gib(g.dedicated_vram))
+        format!(
+            "{} usable ({} carveout)",
+            hw::gib(usable_vram),
+            hw::gib(g.dedicated_vram)
+        )
     } else {
         hw::gib(g.dedicated_vram)
     };
     let console = c.d.plan.decisions.console;
-    let budget_mb = c
-        .d
-        .plan
-        .decisions
-        .stream_budget
-        .unwrap_or_else(|| console.own_stream_budget());
-    let vram_budget = format!("{} · {} MB stream budget", console.name(), comma_u64(u64::from(budget_mb)));
+    let budget_mb =
+        c.d.plan
+            .decisions
+            .stream_budget
+            .unwrap_or_else(|| console.own_stream_budget());
+    let vram_budget = format!(
+        "{} · {} MB stream budget",
+        console.name(),
+        comma_u64(u64::from(budget_mb))
+    );
     let vram_tone = if c.d.plan.warnings.iter().any(|w| w.contains("Series X on a card")) {
         "warn"
     } else {
@@ -1390,7 +1428,11 @@ mod tests {
         assert!(!crate::preparation::has_shader_catalogue(&dir.join("pipelines")));
 
         // Valid created-shaders.bin + dxc.exe beside runtime -> discover_dxc finds it.
-        std::fs::write(dir.join("pipelines").join("created-shaders.bin"), b"VICPSHD1\x01\0\0\0s").unwrap();
+        std::fs::write(
+            dir.join("pipelines").join("created-shaders.bin"),
+            b"VICPSHD1\x01\0\0\0s",
+        )
+        .unwrap();
         assert!(crate::preparation::has_shader_catalogue(&dir.join("pipelines")));
         assert_eq!(
             crate::preparation::discover_dxc(Some(&dir), &BTreeMap::new()),
@@ -1425,6 +1467,32 @@ mod tests {
 
         super::invalidate_dxc_cache();
         assert!(super::DXC_CACHE.lock().unwrap().is_none());
+
+        // rebuild_cache clears pipelines and shader-pack.bin in effective_cache_dir() without touching paths.cache_dir.
+        std::fs::create_dir_all(custom_cache.join("pipelines")).unwrap();
+        std::fs::write(
+            custom_cache.join("pipelines").join("created-pipelines.bin"),
+            b"VICPSOS1\x01\0\0\0p",
+        )
+        .unwrap();
+        std::fs::write(
+            custom_cache.join("pipelines").join("created-shaders.bin"),
+            b"VICPSHD1\x01\0\0\0s",
+        )
+        .unwrap();
+        std::fs::write(custom_cache.join("shader-pack.bin"), &pack_bytes).unwrap();
+        assert!(dir.join("shader-pack.bin").is_file());
+        assert!(custom_cache.join("shader-pack.bin").is_file());
+
+        let mut core = crate::core::Core::for_test(hw, user, &dir.join("appdata"));
+        let rebuilt = super::rebuild_cache(&mut core);
+        assert_eq!(rebuilt["shader_pack"]["present"], false);
+        assert!(!custom_cache.join("shader-pack.bin").exists());
+        assert!(!custom_cache.join("pipelines").exists());
+        assert!(
+            dir.join("shader-pack.bin").is_file(),
+            "non-effective paths.cache_dir shader-pack.bin must stay untouched"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

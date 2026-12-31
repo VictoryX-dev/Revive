@@ -4381,18 +4381,10 @@ impl<'a> Lower<'a> {
                     x.io.exports.iter().map(|e| e.site.0).collect();
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
                     Ok(plan) => {
-                        // Mesh shaders do not declare `WaveSize(64)` (`s.wave_size` is None, or
-                        // 32 by `REVIVE_MESH_WAVE32`), so the counts are broadcast for host
-                        // waves of 32.
-                        let host_wave = if !host_uses_wave32() && s.wave_size == Some(64) {
-                            64
-                        } else {
-                            32
-                        };
-                        if !plan.group_uniform && ms.threads > host_wave {
-                            // Multi-wave mesh group with non-provably-uniform counts:
+                        if !plan.group_uniform {
+                            // Mesh group with non-provably-uniform counts:
                             // reserve 2 LDS dwords (<= 28 KiB limit) to broadcast
-                            // thread 0's counts across waves before SetMeshOutputCounts.
+                            // thread 0's counts across all lanes/waves before SetMeshOutputCounts.
                             if s.lds_dwords + 2 <= 7168 {
                                 mesh_count_lds = Some(s.lds_dwords);
                                 s.lds_dwords += 2;
@@ -11841,7 +11833,7 @@ impl<'a> Lower<'a> {
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
     /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
-    fn whole_blocks(&self) -> Option<&[bool]> {
+    pub(super) fn whole_blocks(&self) -> Option<&[bool]> {
         self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
     }
 

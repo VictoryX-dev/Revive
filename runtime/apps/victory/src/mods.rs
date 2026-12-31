@@ -6,7 +6,8 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<vx-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\VictoryX\mods` (deduplicated by filename). Set `REVIVE_NO_MODS=1` to disable.
+//!   and `%LOCALAPPDATA%\ReVIve\mods` (plus `%LOCALAPPDATA%\VictoryX\mods` only when
+//!   `REVIVE_LEGACY_MODS=1`, deduplicated by filename). Set `REVIVE_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `revive-runtime.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
 //!   loaded here, first, by its full path, instead of while Windows starts the process (the
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
@@ -76,6 +77,8 @@ fn mfg_candidates() -> Vec<PathBuf> {
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        dirs.push(local.join("ReVIve").join("mfg"));
+        dirs.push(local.join("ReVIve").join("mfg-unlocker"));
         dirs.push(local.join("VictoryX").join("mfg"));
         dirs.push(local.join("VictoryX").join("mfg-unlocker"));
         dirs.push(local.join("darner").join("mfg"));
@@ -275,23 +278,41 @@ fn warn_ampere_external_unlocker_dlss() {
     );
 }
 
-/// Loads `.dll` and `.asi` mods from `<vx-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\VictoryX\mods`.
+/// Candidate `mods` folders in scan order: `<vx-root>\mods`, `<exe-dir>\mods`,
+/// `%LOCALAPPDATA%\ReVIve\mods`, and (only when `include_legacy` is true,
+/// i.e. `REVIVE_LEGACY_MODS=1`) `%LOCALAPPDATA%\VictoryX\mods`.
+fn mod_dirs(
+    exe: Option<&Path>,
+    local_appdata: Option<&Path>,
+    include_legacy: bool,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(bin_dir) = exe.and_then(Path::parent) {
+        if let Some(root) = bin_dir.parent() {
+            dirs.push(root.join("mods"));
+        }
+        dirs.push(bin_dir.join("mods"));
+    }
+    if let Some(local) = local_appdata {
+        dirs.push(local.join("ReVIve").join("mods"));
+        if include_legacy {
+            dirs.push(local.join("VictoryX").join("mods"));
+        }
+    }
+    dirs
+}
+
+/// Loads `.dll` and `.asi` mods from `<vx-root>\mods`, `<exe-dir>\mods`, and
+/// `%LOCALAPPDATA%\ReVIve\mods` (plus `%LOCALAPPDATA%\VictoryX\mods` when
+/// `REVIVE_LEGACY_MODS=1`).
 pub fn load_mods() {
     if std::env::var("REVIVE_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            if let Some(root) = bin_dir.parent() {
-                dirs.push(root.join("mods"));
-            }
-            dirs.push(bin_dir.join("mods"));
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("VictoryX").join("mods"));
-    }
+    let exe = std::env::current_exe().ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let include_legacy = vx_core::switch::on("REVIVE_LEGACY_MODS");
+    let dirs = mod_dirs(exe.as_deref(), local.as_deref(), include_legacy);
 
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut dlls: Vec<PathBuf> = Vec::new();
@@ -551,5 +572,54 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let pos = |p: PathBuf| {
+                cands
+                    .iter()
+                    .position(|c| c == &p)
+                    .unwrap_or_else(|| panic!("missing {} in {cands:?}", p.display()))
+            };
+            let revive_mfg = pos(local.join("ReVIve").join("mfg").join("winmm.dll"));
+            let revive_unlocker = pos(local.join("ReVIve").join("mfg-unlocker").join("winmm.dll"));
+            let legacy_mfg = pos(local.join("VictoryX").join("mfg").join("winmm.dll"));
+            let darner_mfg = pos(local.join("darner").join("mfg").join("winmm.dll"));
+            assert!(revive_mfg < revive_unlocker);
+            assert!(revive_unlocker < legacy_mfg);
+            assert!(legacy_mfg < darner_mfg);
+        }
+    }
+
+    #[test]
+    fn mod_dirs_isolates_revive_mods_by_default_and_gates_legacy_folder() {
+        let exe = Path::new(r"C:\ReVIve\bin\revive-runtime.exe");
+        let local = Path::new(r"C:\AppData\Local");
+
+        let isolated = mod_dirs(Some(exe), Some(local), false);
+        assert_eq!(
+            isolated,
+            vec![
+                PathBuf::from(r"C:\ReVIve\mods"),
+                PathBuf::from(r"C:\ReVIve\bin\mods"),
+                local.join("ReVIve").join("mods"),
+            ]
+        );
+        assert!(
+            !isolated.contains(&local.join("VictoryX").join("mods")),
+            "legacy VictoryX\\mods must not be scanned unless include_legacy is true"
+        );
+
+        let with_legacy = mod_dirs(Some(exe), Some(local), true);
+        assert_eq!(
+            with_legacy,
+            vec![
+                PathBuf::from(r"C:\ReVIve\mods"),
+                PathBuf::from(r"C:\ReVIve\bin\mods"),
+                local.join("ReVIve").join("mods"),
+                local.join("VictoryX").join("mods"),
+            ]
+        );
+
+        assert_eq!(mod_dirs(None, Some(local), false), vec![local.join("ReVIve").join("mods")]);
+        assert!(mod_dirs(None, None, true).is_empty());
     }
 }

@@ -358,12 +358,17 @@ pub(crate) fn evaluate_pending_for_dispatch(
 /// UAV bindings are unconditionally overwritten across the full dispatched plane.
 /// Conservatively returns `has_dynamic_heap = true, targets = []` on any error
 /// or unsupported construct.
+#[inline]
+fn is_compute_stage(stage: &str) -> bool {
+    stage.eq_ignore_ascii_case("cs") || stage.eq_ignore_ascii_case("compute")
+}
+
 pub(crate) fn analyze_container(stage: &str, container: &[u8]) -> ComputeOverwriteProfile {
     let conservative = || ComputeOverwriteProfile {
         has_dynamic_heap: true,
         targets: Vec::new(),
     };
-    if stage != "cs" {
+    if !is_compute_stage(stage) {
         return conservative();
     }
     let Ok(c) = Container::parse(container) else {
@@ -1393,5 +1398,16 @@ mod tests {
 
         // Binding mismatch MUST fail!
         assert!(!merged.matches_store((0, 3), 8, &local_0_8(), 8, &local_0_8()));
+    }
+
+    #[test]
+    fn compute_stage_filter_accepts_pipeline_compute_and_short_cs_labels() {
+        assert!(is_compute_stage("compute"));
+        assert!(is_compute_stage("COMPUTE"));
+        assert!(is_compute_stage("cs"));
+        assert!(is_compute_stage("CS"));
+        for other in ["", "pixel", "vertex", "mesh", "ps", "vs", "ms"] {
+            assert!(!is_compute_stage(other), "{other}");
+        }
     }
 }

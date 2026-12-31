@@ -139,7 +139,13 @@ fn parse(line: &str) -> Option<Report> {
         "stats" => {
             let [elapsed_ms, loaded, made, passed, link_hits, link_misses, link_shared] = numbers::<7>(tail)?;
             Some(Report::Stats(Stats {
-                elapsed_ms, loaded, made, passed, link_hits, link_misses, link_shared,
+                elapsed_ms,
+                loaded,
+                made,
+                passed,
+                link_hits,
+                link_misses,
+                link_shared,
             }))
         }
         "done" => {
@@ -163,9 +169,16 @@ pub struct PackStats {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PackReport {
-    Progress { done: u64, total: u64 },
+    Progress {
+        done: u64,
+        total: u64,
+    },
     Stats(PackStats),
-    Done { packed: u64, total: u64, output_path: String },
+    Done {
+        packed: u64,
+        total: u64,
+        output_path: String,
+    },
     Empty,
     Error(String),
 }
@@ -350,7 +363,10 @@ impl Status {
                 if skipped == 0 {
                     format!("{done} pipelines prepared.")
                 } else {
-                    format!("{} pipelines prepared, {skipped} skipped.", done.saturating_sub(skipped))
+                    format!(
+                        "{} pipelines prepared, {skipped} skipped.",
+                        done.saturating_sub(skipped)
+                    )
                 },
             ),
             Some(Report::Error(m)) if !m.is_empty() => (Phase::Error, m),
@@ -410,12 +426,10 @@ impl Invocation {
         // The default is to prime the driver's cache too. An explicit
         // opt-out permits verified disk hits to bypass driver creation.
         let is_warm_from_blobs = |k: &str| {
-            k.eq_ignore_ascii_case("REVIVE_WARM_FROM_BLOBS")
-                || k.eq_ignore_ascii_case("VICTORYX_WARM_FROM_BLOBS")
+            k.eq_ignore_ascii_case("REVIVE_WARM_FROM_BLOBS") || k.eq_ignore_ascii_case("VICTORYX_WARM_FROM_BLOBS")
         };
-        let is_preload = |k: &str| {
-            k.eq_ignore_ascii_case("REVIVE_PRELOAD") || k.eq_ignore_ascii_case("VICTORYX_PRELOAD")
-        };
+        let is_preload =
+            |k: &str| k.eq_ignore_ascii_case("REVIVE_PRELOAD") || k.eq_ignore_ascii_case("VICTORYX_PRELOAD");
         let warm_setting = env
             .iter()
             .rev()
@@ -448,9 +462,7 @@ impl Invocation {
         if self.drawn_only {
             cmd.arg("--drawn-only");
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if let Some(w) = &self.workdir {
             cmd.current_dir(w);
         }
@@ -683,9 +695,7 @@ impl PackStatus {
         let (phase, message) = match self.result.take() {
             _ if self.cancelled => (Phase::Cancelled, "Shader pack build stopped.".into()),
             Some(PackReport::Done {
-                packed,
-                output_path,
-                ..
+                packed, output_path, ..
             }) if ok => {
                 self.output_path = (!output_path.is_empty()).then_some(output_path);
                 (
@@ -718,10 +728,7 @@ impl PackStatus {
                         (Phase::Error, err)
                     }
                 } else if ok {
-                    (
-                        Phase::Error,
-                        "The runtime ended without a shader pack result.".into(),
-                    )
+                    (Phase::Error, "The runtime ended without a shader pack result.".into())
                 } else {
                     (
                         Phase::Error,
@@ -757,13 +764,10 @@ impl PackInvocation {
         dxc: Option<&Path>,
     ) -> Result<Self, String> {
         let program = program.ok_or("The runtime was not found.")?;
-        let cache_dir = std::path::absolute(cache_dir)
-            .map_err(|e| format!("The cache folder path is not usable: {e}"))?;
+        let cache_dir =
+            std::path::absolute(cache_dir).map_err(|e| format!("The cache folder path is not usable: {e}"))?;
         let dxc = match dxc {
-            Some(p) => Some(
-                std::path::absolute(p)
-                    .map_err(|e| format!("The dxc.exe path is not usable: {e}"))?,
-            ),
+            Some(p) => Some(std::path::absolute(p).map_err(|e| format!("The dxc.exe path is not usable: {e}"))?),
             None => None,
         };
         Ok(PackInvocation {
@@ -779,13 +783,13 @@ impl PackInvocation {
         let mut cmd = Command::new(&self.program);
         cmd.arg("compile-shader-pack")
             .arg("--cache-dir")
-            .arg(&self.cache_dir);
+            .arg(&self.cache_dir)
+            .arg("--top")
+            .arg("256");
         if let Some(dxc) = &self.dxc {
             cmd.arg("--dxc").arg(dxc);
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(w) = &self.workdir {
             cmd.current_dir(w);
         }
@@ -828,16 +832,14 @@ fn supervise_pack(inv: &PackInvocation, shared: &SharedPack, wake: &Wake) {
     let (stdout_tx, stdout_rx) = channel::<()>();
     let out_reader = child.stdout.take().map(|out| {
         let shared = shared.clone();
-        std::thread::Builder::new()
-            .name("pack-output".into())
-            .spawn(move || {
-                read_lines(out, |line| {
-                    if let Some(r) = parse_pack(line) {
-                        lock_pack(&shared).apply(r);
-                    }
-                });
-                drop(stdout_tx);
-            })
+        std::thread::Builder::new().name("pack-output".into()).spawn(move || {
+            read_lines(out, |line| {
+                if let Some(r) = parse_pack(line) {
+                    lock_pack(&shared).apply(r);
+                }
+            });
+            drop(stdout_tx);
+        })
     });
     if !matches!(out_reader, Some(Ok(_))) {
         let _ = child.kill();
@@ -849,20 +851,18 @@ fn supervise_pack(inv: &PackInvocation, shared: &SharedPack, wake: &Wake) {
     let (stderr_tx, stderr_rx) = channel::<()>();
     let err_reader = child.stderr.take().map(|err| {
         let tail = stderr_tail.clone();
-        std::thread::Builder::new()
-            .name("pack-stderr".into())
-            .spawn(move || {
-                read_lines(err, |line| {
-                    let clean = crate::process::strip_ansi(line);
-                    let trimmed = clean.trim();
-                    if !trimmed.is_empty()
-                        && let Ok(mut g) = tail.lock()
-                    {
-                        *g = Some(trimmed.chars().take(MAX_MESSAGE).collect());
-                    }
-                });
-                drop(stderr_tx);
-            })
+        std::thread::Builder::new().name("pack-stderr".into()).spawn(move || {
+            read_lines(err, |line| {
+                let clean = crate::process::strip_ansi(line);
+                let trimmed = clean.trim();
+                if !trimmed.is_empty()
+                    && let Ok(mut g) = tail.lock()
+                {
+                    *g = Some(trimmed.chars().take(MAX_MESSAGE).collect());
+                }
+            });
+            drop(stderr_tx);
+        })
     });
     let exit = wait_child(
         &mut child,
@@ -902,7 +902,9 @@ pub struct Preparation {
 }
 
 fn valid_catalogue_file(path: &Path, tag: &[u8; 8]) -> bool {
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
     let mut first = [0; 12];
     if f.read_exact(&mut first).is_err() || !first.starts_with(tag) {
         return false;
@@ -945,10 +947,7 @@ pub fn inspect_shader_pack(cache_dir: &Path) -> ShaderPackInfo {
     };
     let bytes = f.metadata().map_or(0, |m| m.len());
     let mut hdr = [0u8; 32];
-    if bytes < u64::from(HEADER_BYTES)
-        || f.read_exact(&mut hdr).is_err()
-        || &hdr[0..8] != SHADER_PACK_MAGIC
-    {
+    if bytes < u64::from(HEADER_BYTES) || f.read_exact(&mut hdr).is_err() || &hdr[0..8] != SHADER_PACK_MAGIC {
         return ShaderPackInfo {
             present: true,
             valid: false,
@@ -1006,7 +1005,9 @@ fn find_windows_kit_dxc(kits_bin_dir: &Path) -> Option<PathBuf> {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
         let Some(ver) = parse_kit_version(&name) else { continue };
         let dxc = entry.path().join("x64").join("dxc.exe");
         if dxc.is_file() {
@@ -1089,12 +1090,8 @@ pub fn discover_dxc(runtime_dir: Option<&Path>, plan_env: &BTreeMap<String, Stri
         .map(|(_, v)| v.clone())
         .or_else(|| std::env::var("DXC").ok());
     let managed = managed_dxc_dir();
-    let kits_bin = std::env::var_os("ProgramFiles(x86)").map(|pf| {
-        PathBuf::from(pf)
-            .join("Windows Kits")
-            .join("10")
-            .join("bin")
-    });
+    let kits_bin =
+        std::env::var_os("ProgramFiles(x86)").map(|pf| PathBuf::from(pf).join("Windows Kits").join("10").join("bin"));
     let path_env = std::env::var_os("PATH");
     find_dxc_with(
         env_override.as_deref(),
@@ -1109,14 +1106,14 @@ pub fn discover_dxc(runtime_dir: Option<&Path>, plan_env: &BTreeMap<String, Stri
 // Self-contained FIPS 180-4 SHA-256 + Pinned DXC 1.8.2502 Auto-Installer
 
 const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+    0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+    0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+    0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
 ];
 
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -1133,7 +1130,11 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     for i in 0..64 {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let temp2 = s0.wrapping_add(maj);
@@ -1154,8 +1155,7 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// Self-contained FIPS 180-4 SHA-256 over any `Read` stream, returning 64-character lowercase hex.
 fn sha256_reader_hex(mut reader: impl Read) -> std::io::Result<String> {
     let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
     let mut total_bytes: u64 = 0;
     let mut buf = [0u8; 64];
@@ -1251,9 +1251,9 @@ fn download_dxc_zip(
 ) -> Result<(), DxcInstallError> {
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows::core::PCWSTR;
 
@@ -1270,9 +1270,7 @@ fn download_dxc_zip(
     }
 
     if !url.starts_with("https://github.com/microsoft/DirectXShaderCompiler/") {
-        return Err(DxcInstallError::Failed(
-            "Refused untrusted DXC download URL.".into(),
-        ));
+        return Err(DxcInstallError::Failed("Refused untrusted DXC download URL.".into()));
     }
     if is_cancelled() {
         return Err(DxcInstallError::Cancelled);
@@ -1284,12 +1282,7 @@ fn download_dxc_zip(
         .split_once('/')
         .map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-    let (agent, host_w, path_w, verb) = (
-        wide("ReVIve-Launcher"),
-        wide(host),
-        wide(&path),
-        wide("GET"),
-    );
+    let (agent, host_w, path_w, verb) = (wide("ReVIve-Launcher"), wide(host), wide(&path), wide("GET"));
 
     let file = std::fs::File::create_new(dest_zip)
         .map_err(|e| DxcInstallError::Failed(format!("Could not create {}: {e}", dest_zip.display())))?;
@@ -1394,13 +1387,8 @@ fn download_dxc_zip(
                 return Err(DxcInstallError::Cancelled);
             }
             let mut read = 0u32;
-            WinHttpReadData(
-                request.0,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &mut read,
-            )
-            .map_err(|e| DxcInstallError::Failed(format!("Download from {host} interrupted: {e}")))?;
+            WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
+                .map_err(|e| DxcInstallError::Failed(format!("Download from {host} interrupted: {e}")))?;
             if read == 0 {
                 break;
             }
@@ -1442,13 +1430,8 @@ fn download_dxc_zip(
     ))
 }
 
-fn run_extractor_command(
-    mut cmd: Command,
-    is_cancelled: &impl Fn() -> bool,
-) -> Result<bool, DxcInstallError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+fn run_extractor_command(mut cmd: Command, is_cancelled: &impl Fn() -> bool) -> Result<bool, DxcInstallError> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1491,11 +1474,7 @@ fn extract_dxc_archive(
     std::fs::create_dir_all(unpack_dir)
         .map_err(|e| DxcInstallError::Failed(format!("Could not prepare extraction folder: {e}")))?;
 
-    let wanted = [
-        DXC_PINNED_SHA256[0].0,
-        DXC_PINNED_SHA256[1].0,
-        DXC_PINNED_SHA256[2].0,
-    ];
+    let wanted = [DXC_PINNED_SHA256[0].0, DXC_PINNED_SHA256[1].0, DXC_PINNED_SHA256[2].0];
 
     if prefer_tar {
         let sys_root = std::env::var_os("SystemRoot")
@@ -1504,18 +1483,12 @@ fn extract_dxc_archive(
         let tar_exe = sys_root.join("System32").join("tar.exe");
         if tar_exe.is_file() {
             let mut cmd = Command::new(&tar_exe);
-            cmd.arg("-xf")
-                .arg(zip_path)
-                .arg("-C")
-                .arg(unpack_dir)
-                .args([
-                    "bin/x64/dxc.exe",
-                    "bin/x64/dxcompiler.dll",
-                    "bin/x64/dxil.dll",
-                ]);
-            if run_extractor_command(cmd, &is_cancelled)?
-                && extracted_dxc_complete(unpack_dir, &wanted)
-            {
+            cmd.arg("-xf").arg(zip_path).arg("-C").arg(unpack_dir).args([
+                "bin/x64/dxc.exe",
+                "bin/x64/dxcompiler.dll",
+                "bin/x64/dxil.dll",
+            ]);
+            if run_extractor_command(cmd, &is_cancelled)? && extracted_dxc_complete(unpack_dir, &wanted) {
                 return Ok(unpack_dir.join("bin").join("x64"));
             }
         }
@@ -1565,9 +1538,8 @@ fn verify_dxc_files_with_pins<'a>(
                 "DXC archive is missing {name}; installation refused."
             )));
         }
-        let actual = sha256_file_hex(&path).map_err(|e| {
-            DxcInstallError::Failed(format!("Could not read {name} for SHA-256 verification: {e}"))
-        })?;
+        let actual = sha256_file_hex(&path)
+            .map_err(|e| DxcInstallError::Failed(format!("Could not read {name} for SHA-256 verification: {e}")))?;
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(DxcInstallError::Failed(format!(
                 "SHA-256 mismatch for {name} (expected {expected}, got {actual}); installation refused."
@@ -1581,8 +1553,7 @@ fn verify_dxc_files_with_pins<'a>(
 }
 
 fn install_verified_dxc_into(files: &[(&str, PathBuf); 3], dest_dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Could not create {}: {e}", dest_dir.display()))?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Could not create {}: {e}", dest_dir.display()))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -1718,8 +1689,8 @@ fn run_real_dxc_install(
     }
 
     let fallback = managed_dxc_dir();
-    let installed = install_verified_dxc_with_fallback(&verified, runtime_dir, &fallback)
-        .map_err(DxcInstallError::Failed)?;
+    let installed =
+        install_verified_dxc_with_fallback(&verified, runtime_dir, &fallback).map_err(DxcInstallError::Failed)?;
     staging.cleanup_now();
     Ok(installed)
 }
@@ -1727,7 +1698,9 @@ fn run_real_dxc_install(
 impl Preparation {
     /// Whether pipeline preparation is running (also after cancel until exit).
     pub fn pipelines_active(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| lock(&j.status).phase == Phase::Running)
+        self.job
+            .as_ref()
+            .is_some_and(|j| lock(&j.status).phase == Phase::Running)
     }
 
     /// Whether AOT shader pack compilation or DXC auto-installation is running (also after cancel until exit).
@@ -1760,7 +1733,13 @@ impl Preparation {
         drawn_only: bool,
         play_after: Option<PlayContext>,
     ) -> Result<u64, String> {
-        let inv = Invocation::new(plan.program.as_deref(), plan.workdir.as_deref(), &plan.env, game, drawn_only)?;
+        let inv = Invocation::new(
+            plan.program.as_deref(),
+            plan.workdir.as_deref(),
+            &plan.env,
+            game,
+            drawn_only,
+        )?;
         self.begin(inv, wake, play_after)
     }
 
@@ -1783,7 +1762,11 @@ impl Preparation {
             })
             .map_err(|e| format!("The preparation did not start: {e}"))?;
         let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
-        self.job = Some(Job { id, status: shared, play_after });
+        self.job = Some(Job {
+            id,
+            status: shared,
+            play_after,
+        });
         Ok(id)
     }
 
@@ -1919,12 +1902,18 @@ impl Preparation {
     /// Only the request that started this job may use it. Consume its launch
     /// before checking the current settings, so a failed handoff cannot be retried.
     pub fn take_play(&mut self, id: u64) -> Result<PlayContext, String> {
-        let job = self.job.as_mut().filter(|j| j.id == id).ok_or("This preparation is no longer current.")?;
+        let job = self
+            .job
+            .as_mut()
+            .filter(|j| j.id == id)
+            .ok_or("This preparation is no longer current.")?;
         let status = lock(&job.status);
         if status.phase != Phase::Done || status.cancelled {
             return Err("Preparation has not finished successfully.".into());
         }
-        job.play_after.take().ok_or_else(|| "Play is no longer pending for this preparation.".into())
+        job.play_after
+            .take()
+            .ok_or_else(|| "Play is no longer pending for this preparation.".into())
     }
 
     pub fn disarm_play(&mut self) {
@@ -1969,7 +1958,9 @@ impl Preparation {
             "done": s.done,
             "total": s.total,
         });
-        if s.phase == Phase::Done && let Some(stats) = &s.stats {
+        if s.phase == Phase::Done
+            && let Some(stats) = &s.stats
+        {
             view["stats"] = json!(stats);
         }
         view
@@ -2038,7 +2029,12 @@ mod tests {
         let sh = dir.join("created-shaders.bin");
         std::fs::write(&ps, b"VICPSOS1\x01\0\0\0p").unwrap();
         assert!(!has_catalogue(&dir));
-        for empty in [b"VICPSHD1".as_slice(), b"NOTATAG1xxxxx", b"VICPSHD1\x02\0\0\0s", b"VICPSHD1\0\0\0\0s"] {
+        for empty in [
+            b"VICPSHD1".as_slice(),
+            b"NOTATAG1xxxxx",
+            b"VICPSHD1\x02\0\0\0s",
+            b"VICPSHD1\0\0\0\0s",
+        ] {
             std::fs::write(&sh, empty).unwrap();
             assert!(!has_catalogue(&dir));
         }
@@ -2138,8 +2134,14 @@ mod tests {
             ("revive_warm_from_blobs".to_owned(), "1".to_owned()),
             ("victoryx_warm_from_blobs".to_owned(), "0".to_owned()),
         ]);
-        let inv =
-            Invocation::new(Some(Path::new("runtime.exe")), None, &both, Path::new("game.exe"), false).unwrap();
+        let inv = Invocation::new(
+            Some(Path::new("runtime.exe")),
+            None,
+            &both,
+            Path::new("game.exe"),
+            false,
+        )
+        .unwrap();
         assert_eq!(inv.env["REVIVE_WARM_FROM_BLOBS"], "1");
         assert_eq!(inv.env.len(), 2);
     }
@@ -2182,6 +2184,40 @@ mod tests {
         let path = absolute.as_os_str();
         assert!(command(false).get_args().eq([prepare, path]));
         assert!(command(true).get_args().eq([prepare, path, OsStr::new("--drawn-only")]));
+    }
+
+    #[test]
+    fn pack_invocation_passes_top_256_and_optional_dxc() {
+        use std::ffi::OsStr;
+
+        let cache = Path::new("cache folder");
+        let dxc = Path::new("tools/dxc.exe");
+        let abs_cache = std::path::absolute(cache).unwrap();
+        let abs_dxc = std::path::absolute(dxc).unwrap();
+
+        let without_dxc = PackInvocation::new(Some(Path::new("runtime.exe")), None, &BTreeMap::new(), cache, None)
+            .unwrap()
+            .command();
+        assert!(without_dxc.get_args().eq([
+            OsStr::new("compile-shader-pack"),
+            OsStr::new("--cache-dir"),
+            abs_cache.as_os_str(),
+            OsStr::new("--top"),
+            OsStr::new("256"),
+        ]));
+
+        let with_dxc = PackInvocation::new(Some(Path::new("runtime.exe")), None, &BTreeMap::new(), cache, Some(dxc))
+            .unwrap()
+            .command();
+        assert!(with_dxc.get_args().eq([
+            OsStr::new("compile-shader-pack"),
+            OsStr::new("--cache-dir"),
+            abs_cache.as_os_str(),
+            OsStr::new("--top"),
+            OsStr::new("256"),
+            OsStr::new("--dxc"),
+            abs_dxc.as_os_str(),
+        ]));
     }
 
     #[test]
@@ -2291,8 +2327,14 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let program = dir.join("runtime.cmd");
             std::fs::write(&program, format!("@echo off\r\n{}\r\n", body.replace('\n', "\r\n"))).unwrap();
-            let inv = Invocation::new(Some(&program), Some(&dir), &BTreeMap::new(), Path::new("game.exe"), drawn_only)
-                .unwrap();
+            let inv = Invocation::new(
+                Some(&program),
+                Some(&dir),
+                &BTreeMap::new(),
+                Path::new("game.exe"),
+                drawn_only,
+            )
+            .unwrap();
             let mut p = Preparation::default();
             p.begin(inv, crate::process::no_wake(), None).unwrap();
             (p, dir)
@@ -2327,8 +2369,14 @@ mod tests {
             assert!(p.view().get("stats").is_none());
 
             let program = dir.join("runtime.cmd");
-            let inv = Invocation::new(Some(&program), Some(&dir), &BTreeMap::new(), Path::new("game.exe"), false)
-                .unwrap();
+            let inv = Invocation::new(
+                Some(&program),
+                Some(&dir),
+                &BTreeMap::new(),
+                Path::new("game.exe"),
+                false,
+            )
+            .unwrap();
             let old = p.view()["job_id"].as_u64().unwrap();
             let id = p.begin(inv, crate::process::no_wake(), None).unwrap();
             assert!(id > old);
@@ -2353,19 +2401,28 @@ mod tests {
             assert_eq!(v["drawn_only"], false);
             assert_eq!((v["done"].as_u64(), v["total"].as_u64()), (Some(10), Some(10)));
             assert_eq!(v["message"], "9 pipelines prepared, 1 skipped.");
-            assert_eq!(v["stats"], json!({
-                "elapsed_ms": 123, "loaded": 2, "made": 3, "passed": 4,
-                "link_hits": 5, "link_misses": 6, "link_shared": 7,
-            }));
+            assert_eq!(
+                v["stats"],
+                json!({
+                    "elapsed_ms": 123, "loaded": 2, "made": 3, "passed": 4,
+                    "link_hits": 5, "link_misses": 6, "link_shared": 7,
+                })
+            );
 
             let stats = outcome("stats-only", "echo PREPARE stats 123 2 3 4 5 6 7\nexit /b 0");
             assert_eq!(stats["phase"], "error");
             assert!(stats.get("stats").is_none());
-            let old = outcome("bad-stats", "echo PREPARE stats 1 2 x\necho PREPARE done 1 1 0\nexit /b 0");
+            let old = outcome(
+                "bad-stats",
+                "echo PREPARE stats 1 2 x\necho PREPARE done 1 1 0\nexit /b 0",
+            );
             assert_eq!(old["phase"], "done");
             assert!(old.get("stats").is_none());
 
-            let crash = outcome("crash", "echo PREPARE stats 123 2 3 4 5 6 7\necho PREPARE done 10 10 0\nexit /b 5");
+            let crash = outcome(
+                "crash",
+                "echo PREPARE stats 123 2 3 4 5 6 7\necho PREPARE done 10 10 0\nexit /b 5",
+            );
             assert_eq!(crash["phase"], "error");
             assert!(crash.get("stats").is_none());
             assert_eq!(outcome("silent", "echo hello\nexit /b 0")["phase"], "error");
@@ -2404,7 +2461,10 @@ mod tests {
             until("progress", || p.view()["done"] == 1);
             let inv = Invocation::new(Some(Path::new("x.exe")), None, &BTreeMap::new(), Path::new("g"), false).unwrap();
             let id = p.view()["job_id"].as_u64().unwrap();
-            assert!(p.begin(inv, crate::process::no_wake(), Some(PlayContext::default())).is_err());
+            assert!(
+                p.begin(inv, crate::process::no_wake(), Some(PlayContext::default()))
+                    .is_err()
+            );
             assert_eq!(p.view()["job_id"], id);
             assert!(p.job.as_ref().unwrap().play_after.is_none());
             assert_eq!(p.view()["drawn_only"], true);
@@ -2430,7 +2490,9 @@ mod tests {
                     "@echo off\r\n\
                      if not \"%1\"==\"compile-shader-pack\" exit /b 9\r\n\
                      if not \"%2\"==\"--cache-dir\" exit /b 8\r\n\
-                     if not \"%4\"==\"--dxc\" exit /b 7\r\n\
+                     if not \"%4\"==\"--top\" exit /b 11\r\n\
+                     if not \"%5\"==\"256\" exit /b 12\r\n\
+                     if not \"%6\"==\"--dxc\" exit /b 7\r\n\
                      echo PACK progress 0 10\r\n\
                      echo PACK progress 5 10\r\n\
                      echo PACK stats 456 8 2 0 12345\r\n\
@@ -2477,19 +2539,13 @@ mod tests {
             )
             .unwrap();
             let mut p = Preparation::default();
-            let inv = PackInvocation::new(
-                Some(&program),
-                Some(&dir),
-                &BTreeMap::new(),
-                &dir,
-                None,
-            )
-            .unwrap();
+            let inv = PackInvocation::new(Some(&program), Some(&dir), &BTreeMap::new(), &dir, None).unwrap();
             p.begin_pack(inv, crate::process::no_wake()).unwrap();
             until("pack progress", || p.pack_view()["done"] == 2);
             assert!(p.active() && p.pack_active() && !p.pipelines_active());
 
-            let prep_inv = Invocation::new(Some(&program), Some(&dir), &BTreeMap::new(), Path::new("g.exe"), false).unwrap();
+            let prep_inv =
+                Invocation::new(Some(&program), Some(&dir), &BTreeMap::new(), Path::new("g.exe"), false).unwrap();
             assert!(p.begin(prep_inv, crate::process::no_wake(), None).is_err());
 
             p.cancel_shader_pack();
@@ -2516,7 +2572,10 @@ mod tests {
             until("pack err", || !p.active());
             let v = p.pack_view();
             assert_eq!(v["phase"], "error");
-            assert_eq!(v["message"], "This runtime build does not support compile-shader-pack yet.");
+            assert_eq!(
+                v["message"],
+                "This runtime build does not support compile-shader-pack yet."
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
 
@@ -2569,7 +2628,12 @@ mod tests {
         std::fs::write(&file, b"VICPACK1").unwrap();
         assert_eq!(
             inspect_shader_pack(&dir),
-            ShaderPackInfo { present: true, valid: false, bytes: 8, entries: None }
+            ShaderPackInfo {
+                present: true,
+                valid: false,
+                bytes: 8,
+                entries: None
+            }
         );
 
         std::fs::write(&file, b"BADMAGIC\x01\0\0\0\x05\0\0\0").unwrap();
@@ -2646,17 +2710,35 @@ mod tests {
         );
         // 2. <runtime_dir>\dxc.exe wins over managed fallback, Windows Kits, and PATH.
         assert_eq!(
-            find_dxc_with(None, Some(&runtime_dir), Some(&managed_dir), Some(&kits_bin), Some(&joined_path)),
+            find_dxc_with(
+                None,
+                Some(&runtime_dir),
+                Some(&managed_dir),
+                Some(&kits_bin),
+                Some(&joined_path)
+            ),
             Some(rt_dxc)
         );
         // 3. Managed fallback (%LOCALAPPDATA%\VictoryX\tools\dxc-1.8.2502\dxc.exe) wins over Windows Kits and PATH.
         assert_eq!(
-            find_dxc_with(None, Some(&dir.join("missing")), Some(&managed_dir), Some(&kits_bin), Some(&joined_path)),
+            find_dxc_with(
+                None,
+                Some(&dir.join("missing")),
+                Some(&managed_dir),
+                Some(&kits_bin),
+                Some(&joined_path)
+            ),
             Some(managed_dxc)
         );
         // 4. Newest numeric Windows Kit wins over PATH when runtime_dir and managed_dir lack dxc.exe.
         assert_eq!(
-            find_dxc_with(None, Some(&dir.join("missing")), Some(&dir.join("no-managed")), Some(&kits_bin), Some(&joined_path)),
+            find_dxc_with(
+                None,
+                Some(&dir.join("missing")),
+                Some(&dir.join("no-managed")),
+                Some(&kits_bin),
+                Some(&joined_path)
+            ),
             Some(kit_new)
         );
         // 5. PATH fallback.
@@ -2665,7 +2747,10 @@ mod tests {
             Some(path_dxc)
         );
         assert_eq!(find_dxc_with(None, None, None, None, None), None);
-        assert_eq!(managed_dxc_dir(), crate::settings::app_dir().join("tools").join("dxc-1.8.2502"));
+        assert_eq!(
+            managed_dxc_dir(),
+            crate::settings::app_dir().join("tools").join("dxc-1.8.2502")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2701,9 +2786,18 @@ mod tests {
         assert_eq!(
             DXC_PINNED_SHA256,
             [
-                ("dxc.exe", "ae4bf100b8c64ab03cdc0ee5996d5f212e96c59d6d37340359342d714ac6c004"),
-                ("dxcompiler.dll", "f79943b02f73b621421b58a569fd6ee120d0023fb6bfa23844ecad6b00d6a295"),
-                ("dxil.dll", "62736e99aa534a942873f92b881a71b2cb6ad62b8d7481ea7a8ad8e9888a8056"),
+                (
+                    "dxc.exe",
+                    "ae4bf100b8c64ab03cdc0ee5996d5f212e96c59d6d37340359342d714ac6c004"
+                ),
+                (
+                    "dxcompiler.dll",
+                    "f79943b02f73b621421b58a569fd6ee120d0023fb6bfa23844ecad6b00d6a295"
+                ),
+                (
+                    "dxil.dll",
+                    "62736e99aa534a942873f92b881a71b2cb6ad62b8d7481ea7a8ad8e9888a8056"
+                ),
             ]
         );
     }
@@ -2729,7 +2823,10 @@ mod tests {
         // Tampered hash must be refused immediately.
         let bad_pins = [
             ("dxc.exe", exe_sha.as_str()),
-            ("dxcompiler.dll", "0000000000000000000000000000000000000000000000000000000000000000"),
+            (
+                "dxcompiler.dll",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
             ("dxil.dll", dxil_sha.as_str()),
         ];
         let err = verify_dxc_files_with_pins(&bin_dir, &bad_pins, || false).unwrap_err();
@@ -2757,8 +2854,7 @@ mod tests {
         let blocked_rt = dir.join("blocked-file-not-a-dir");
         std::fs::write(&blocked_rt, b"not a directory").unwrap();
         let fallback_dir = dir.join("managed-fallback");
-        let installed_fb =
-            install_verified_dxc_with_fallback(&verified, Some(&blocked_rt), &fallback_dir).unwrap();
+        let installed_fb = install_verified_dxc_with_fallback(&verified, Some(&blocked_rt), &fallback_dir).unwrap();
         assert_eq!(installed_fb, fallback_dir.join("dxc.exe"));
         assert_eq!(std::fs::read(fallback_dir.join("dxc.exe")).unwrap(), exe_bytes);
         assert_eq!(std::fs::read(fallback_dir.join("dxcompiler.dll")).unwrap(), dll_bytes);
@@ -2815,8 +2911,10 @@ mod tests {
             format!(
                 "@echo off\r\n\
                  if not \"%1\"==\"compile-shader-pack\" exit /b 9\r\n\
-                 if not \"%4\"==\"--dxc\" exit /b 8\r\n\
-                 if not exist \"%~5\" exit /b 7\r\n\
+                 if not \"%4\"==\"--top\" exit /b 11\r\n\
+                 if not \"%5\"==\"256\" exit /b 12\r\n\
+                 if not \"%6\"==\"--dxc\" exit /b 8\r\n\
+                 if not exist \"%~7\" exit /b 7\r\n\
                  echo PACK progress 1 4\r\n\
                  echo PACK stats 120 4 0 0 2048\r\n\
                  echo PACK done 4 4 {}\r\n\
@@ -2826,14 +2924,8 @@ mod tests {
         )
         .unwrap();
 
-        let pack_inv = PackInvocation::new(
-            Some(&program),
-            Some(&target_rt),
-            &BTreeMap::new(),
-            &cache_dir,
-            None,
-        )
-        .unwrap();
+        let pack_inv =
+            PackInvocation::new(Some(&program), Some(&target_rt), &BTreeMap::new(), &cache_dir, None).unwrap();
         let mut prep = Preparation::default();
         let dxc_target = expected_dxc.clone();
         prep.begin_dxc_install_with(Some(pack_inv), crate::process::no_wake(), move |shared, _| {
@@ -2868,7 +2960,10 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while standalone.active() {
-            assert!(Instant::now() < deadline, "timed out waiting for standalone DXC install");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for standalone DXC install"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         let sv = standalone.pack_view();

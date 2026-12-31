@@ -90,9 +90,28 @@ pub fn asked() -> bool {
 }
 
 pub(crate) fn ready() -> bool {
-    // Shared by G-buffer tracking and prepare_guides(). Returning false here goes
-    // directly to SR without recording a failed RR attempt or changing settings.
+    // Returning false here goes directly to SR without recording a failed RR
+    // attempt or changing settings.
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed) && !crate::rt::explicitly_off()
+}
+
+#[inline]
+fn gbuffer_tracking_active_with(
+    rr_ready: bool,
+    rt_explicitly_off: impl FnOnce() -> bool,
+    ffx_active: impl FnOnce() -> bool,
+    mode_reports: impl FnOnce() -> bool,
+) -> bool {
+    rr_ready || (!rt_explicitly_off() && (ffx_active() || mode_reports()))
+}
+
+pub(crate) fn gbuffer_tracking_active() -> bool {
+    gbuffer_tracking_active_with(
+        ready(),
+        crate::rt::explicitly_off,
+        crate::native_denoiser::ffx_active,
+        || crate::native_denoiser::mode().reports(),
+    )
 }
 
 #[allow(dead_code)]
@@ -1136,6 +1155,36 @@ mod tests {
                 assert_eq!(parse_rr_preset(Some(invalid), major), Err(invalid));
             }
         }
+    }
+
+    #[test]
+    fn gbuffer_tracking_activates_for_ffx_rr_or_reports_without_ngx() {
+        // AMD / non-NGX path: `rr_ready == false`, `ffx_active == true` enables G-buffer tracking.
+        assert!(gbuffer_tracking_active_with(false, || false, || true, || false));
+        // Report / probe mode without NGX also enables G-buffer tracking.
+        assert!(gbuffer_tracking_active_with(false, || false, || false, || true));
+        // Explicit RT-off disables non-NGX tracking and short-circuits before querying FFX/mode.
+        assert!(!gbuffer_tracking_active_with(
+            false,
+            || true,
+            || panic!("must short-circuit when RT is explicitly off"),
+            || panic!("must short-circuit when RT is explicitly off"),
+        ));
+        // DLSS RR ready enables G-buffer tracking directly and short-circuits.
+        assert!(gbuffer_tracking_active_with(
+            true,
+            || panic!("must short-circuit when DLSS RR is ready"),
+            || panic!("must short-circuit when DLSS RR is ready"),
+            || panic!("must short-circuit when DLSS RR is ready"),
+        ));
+        // Neither DLSS RR nor FFX RR nor report mode active -> disabled.
+        assert!(!gbuffer_tracking_active_with(false, || false, || false, || false));
+        assert_eq!(
+            gbuffer_tracking_active(),
+            ready()
+                || (!crate::rt::explicitly_off()
+                    && (crate::native_denoiser::ffx_active() || crate::native_denoiser::mode().reports())),
+        );
     }
 
     #[test]

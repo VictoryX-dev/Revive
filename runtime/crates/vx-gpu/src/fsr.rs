@@ -1036,6 +1036,9 @@ pub(crate) fn dispatch(
             ctx_flags & DEPTH_INVERTED != 0,
             effective_reset_pre,
         );
+        if crate::native_denoiser::ffx_active() || crate::native_denoiser::mode().reports() {
+            crate::rr::note_view(d.render);
+        }
         crate::native_denoiser::on_dispatch(runtime.library.name(), d.render);
         crate::cardzones::own(list, card_name(runtime.library));
         let (result, reset) = {

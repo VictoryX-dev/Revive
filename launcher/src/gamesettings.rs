@@ -75,11 +75,7 @@ pub struct Ini {
 impl Ini {
     pub fn parse(text: &str) -> Ini {
         Ini {
-            lines: text
-                .trim_start_matches('\u{FEFF}')
-                .lines()
-                .map(str::to_owned)
-                .collect(),
+            lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
         }
     }
 
@@ -147,10 +143,7 @@ impl Ini {
             std::fs::create_dir_all(d)?;
         }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("settings.ini");
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("settings.ini");
         let new = path.with_file_name(format!(".{stem}.{}.{id}.tmp", std::process::id()));
         std::fs::write(&new, self.text())?;
         let res = std::fs::rename(&new, path);
@@ -281,8 +274,7 @@ fn has_provenance_comment(ini: &Ini) -> bool {
     ini.lines.iter().any(|l| {
         let t = l.trim();
         (t.starts_with(';') || t.starts_with('#'))
-            && t.to_ascii_lowercase()
-                .contains("project revive settings (schema =")
+            && t.to_ascii_lowercase().contains("project revive settings (schema =")
     })
 }
 
@@ -588,9 +580,7 @@ fn ensure_clean_vendor_settings_inner(
 
     // Case C — ReVIve-stamped (or clean) `settings.ini`: check GPU vendor & installed DLL compatibility.
     let had_comment_stamp = has_provenance_comment(&ini);
-    let prev_vendor = ini
-        .get("revive_vendor")
-        .map(|s| s.trim().to_ascii_lowercase());
+    let prev_vendor = ini.get("revive_vendor").map(|s| s.trim().to_ascii_lowercase());
     let cur_vendor = vendor_tag(vendor_id);
     let mut fixed_keys = 0usize;
     let mut set_pic = |ini: &mut Ini, key: &'static str, new_val: &str| {
@@ -613,10 +603,7 @@ fn ensure_clean_vendor_settings_inner(
 
         match vendor_id {
             crate::hw::VENDOR_AMD => {
-                if up == "dlss"
-                    || (up == "xess" && !facts.xess)
-                    || (was_pending && up == "default" && fsr_ok)
-                {
+                if up == "dlss" || (up == "xess" && !facts.xess) || (was_pending && up == "default" && fsr_ok) {
                     set_pic(&mut ini, "upscaler", "fsr");
                 }
                 if fg == "dlss" || (fg == "xefg" && !facts.xess_fg) {
@@ -625,16 +612,13 @@ fn ensure_clean_vendor_settings_inner(
                 if rr == "on" {
                     set_pic(&mut ini, "ray_reconstruction", "off");
                 }
-                if rregen == "on" {
-                    set_pic(&mut ini, "ray_regeneration", "off");
-                }
                 if reflex != "off" && reflex != "default" {
                     set_pic(&mut ini, "reflex", "off");
                 }
                 if was_pending && antilag2 == "on" {
                     set_pic(&mut ini, "antilag2", "off");
                 }
-                if was_pending && rregen == "on" {
+                if (was_pending || matches!(prev_vendor.as_deref(), Some("nvidia" | "intel"))) && rregen == "on" {
                     set_pic(&mut ini, "ray_regeneration", "off");
                 }
             }
@@ -919,9 +903,18 @@ pub const START_OPTIONS: &[StartOption] = &[
         label: "Controller speaker volume",
         help: "Set the volume of calls and police radio on DualSense. Zero mutes the speaker. Auto uses the connection default. Vibration stays independent.",
         values: &[
-            ("auto", "Auto"), ("0", "Mute"), ("10", "10%"), ("20", "20%"),
-            ("30", "30%"), ("40", "40%"), ("50", "50%"), ("60", "60%"),
-            ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"),
+            ("auto", "Auto"),
+            ("0", "Mute"),
+            ("10", "10%"),
+            ("20", "20%"),
+            ("30", "30%"),
+            ("40", "40%"),
+            ("50", "50%"),
+            ("60", "60%"),
+            ("70", "70%"),
+            ("80", "80%"),
+            ("90", "90%"),
+            ("100", "100%"),
         ],
         default: "auto",
         keep: false,
@@ -1264,7 +1257,14 @@ mod tests {
         d
     }
 
-    fn make_hw(name: &str, vendor: u32, device: u32, vram_gib: f64, width: u32, height: u32) -> crate::hw::HardwareInfo {
+    fn make_hw(
+        name: &str,
+        vendor: u32,
+        device: u32,
+        vram_gib: f64,
+        width: u32,
+        height: u32,
+    ) -> crate::hw::HardwareInfo {
         let mut hw = crate::hw::tests::owner_pc();
         hw.gpus = vec![crate::hw::tests::gpu(0, name, vendor, device, vram_gib, Some(0))];
         hw.selected_gpu = crate::hw::select_gpu(&hw.gpus);
@@ -1433,7 +1433,10 @@ mod tests {
         assert_eq!(out.removed_unknown_keys, 28);
         assert_eq!(out.reset_untested_keys, 21);
         let bak = out.backup_path.as_ref().expect("backup path");
-        assert_eq!(bak.file_name().and_then(|n| n.to_str()), Some("settings.before-revive.bak"));
+        assert_eq!(
+            bak.file_name().and_then(|n| n.to_str()),
+            Some("settings.before-revive.bak")
+        );
         assert_eq!(std::fs::read(bak).unwrap(), poisoned.as_bytes());
         assert!(
             out.summary
@@ -1550,6 +1553,65 @@ mod tests {
         let no_dlss = ensure_clean_vendor_settings(&d, &hw_nv, &fsr_facts, false).unwrap();
         assert!(no_dlss.adapted_vendor);
         assert_eq!(Ini::load(&p).get("upscaler"), Some("fsr"));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stamped_amd_settings_ini_preserves_ray_regeneration_on() {
+        use crate::hw::VENDOR_AMD;
+        use crate::profile::Facts;
+
+        let d = temp_data("amd-ray-regen");
+        let hw_amd = make_hw("AMD Radeon RX 9070 XT", VENDOR_AMD, 0x7550, 15.9, 3840, 2160);
+        let fsr_facts = Facts {
+            fsr_loader: true,
+            fsr_upscaler: true,
+            fsr_framegen: true,
+            fsr_denoiser: true,
+            ..Default::default()
+        };
+
+        // 1. Seed stamped AMD RX 9070 XT settings.ini, enable ray_regeneration = on, and re-run.
+        let seeded = ensure_clean_vendor_settings(&d, &hw_amd, &fsr_facts, false).unwrap();
+        assert!(seeded.seeded_defaults);
+        let p = settings_path(&d);
+        let mut ini = Ini::load(&p);
+        ini.set("ray_regeneration", "on", Some("picture"));
+        ini.save(&p).unwrap();
+
+        let out = ensure_clean_vendor_settings(&d, &hw_amd, &fsr_facts, false).unwrap();
+        assert_eq!(out.fixed_keys, 0);
+        assert!(!out.adapted_vendor && !out.sanitized_foreign && !out.seeded_defaults);
+        let after = Ini::load(&p);
+        assert_eq!(after.get("ray_regeneration"), Some("on"));
+        assert_eq!(after.get("revive_vendor"), Some("amd"));
+
+        // 2. Stamped settings.ini with no revive_vendor key (`None`) on AMD also keeps ray_regeneration = on.
+        let mut no_vendor = Ini::load(&p);
+        no_vendor.remove("revive_vendor");
+        no_vendor.save(&p).unwrap();
+        assert_eq!(Ini::load(&p).get("revive_vendor"), None);
+
+        let out_none = ensure_clean_vendor_settings(&d, &hw_amd, &fsr_facts, false).unwrap();
+        assert_eq!(out_none.fixed_keys, 0);
+        assert!(!out_none.adapted_vendor && !out_none.sanitized_foreign);
+        let after_none = Ini::load(&p);
+        assert_eq!(after_none.get("ray_regeneration"), Some("on"));
+        assert_eq!(after_none.get("revive_vendor"), Some("amd"));
+
+        // 3. Cross-vendor or pending stamped files (`pending`, `nvidia`, `intel`) reset ray_regeneration to off on AMD.
+        for prev in ["pending", "nvidia", "intel"] {
+            let mut cross = Ini::load(&p);
+            cross.set("revive_vendor", prev, Some("layer"));
+            cross.set("ray_regeneration", "on", Some("picture"));
+            cross.save(&p).unwrap();
+
+            let out_cross = ensure_clean_vendor_settings(&d, &hw_amd, &fsr_facts, false).unwrap();
+            assert!(out_cross.fixed_keys >= 1, "{prev}");
+            assert_eq!(Ini::load(&p).get("ray_regeneration"), Some("off"), "{prev}");
+            assert_eq!(Ini::load(&p).get("revive_vendor"), Some("amd"), "{prev}");
+        }
 
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -58,7 +58,7 @@ use vx_shader::emit::{self, HostShader};
 use vx_shader::{Container, FourCC, HwStage, NativeProgram, native_programs};
 
 /// How many programs a run compiles when `--top` says nothing.
-pub const DEFAULT_TOP: usize = 64;
+pub const DEFAULT_TOP: usize = 256;
 
 /// What the command line asks for.
 #[derive(Debug, Default)]
@@ -1482,12 +1482,13 @@ mod tests {
 
     #[test]
     fn the_costliest_programs_with_hlsl_are_taken_whatever_the_workers() {
+        assert_eq!(DEFAULT_TOP, 256);
         let items: Vec<u32> = (0..1000).collect();
         // Every third has no HLSL, and none of the first hundred.
         let emits = |item: &u32| *item >= 100 && !item.is_multiple_of(3);
         let expected: Vec<u32> = items.iter().copied().filter(|item| emits(item)).collect();
         for threads in [1, 4, 33] {
-            for top in [1, 7, 64, 65, 200] {
+            for top in [1, 7, 64, 65, 200, DEFAULT_TOP] {
                 let asked = AtomicUsize::new(0);
                 let counted = |item: &u32| {
                     asked.fetch_add(1, Ordering::Relaxed);

@@ -379,27 +379,19 @@ impl Shader {
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
-    /// that begins by killing the pixels the draw's quad sample mask leaves out
-    /// and is depth-tested after it runs
-    /// (`vx_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// from `&self.container` that begins by killing the pixels the draw's quad
+    /// sample mask leaves out and is depth-tested after it runs
+    /// (`vx_shader::emit::translate_quad_masked`), including for replaced pixel
+    /// programs (`shader-replace` and `shader-pack.bin`), whose unmasked draws
+    /// continue using their replacement ([`Shader::translated`]). None for other
+    /// stages and for a program whose quad mask variant does not translate (said
+    /// once: its draws with a quad sample mask are drawn whole).
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        const _: fn(&str, &str) -> bool = crate::shader_replace::is_packed;
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel"
-                    || (self.translated()?.replaced
-                        && !crate::shader_replace::is_packed(&self.hash, self.stage))
-                {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
                     return None;
                 }
                 let zone = vx_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
@@ -1506,5 +1498,201 @@ mod ask_ahead_tests {
         let group_only = shader("pixel", b"ShadowReceiver:PS_DeferredTextured_0123abcd_Wrapped");
         assert!(shadow_vs.is_shadow());
         assert!(!group_only.is_shadow());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD: u32 = 65_521;
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % MOD;
+            b = (b + a) % MOD;
+        }
+        (b << 16) | a
+    }
+
+    /// Wraps `data` (< 65535 bytes) in a valid stored zlib stream (RFC 1950 / 1951).
+    fn stored_zlib(data: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(data.len()).expect("fits in one stored deflate block");
+        let nlen = !len;
+        let mut out = Vec::with_capacity(2 + 5 + data.len() + 4);
+        out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&adler32(data).to_be_bytes());
+        out
+    }
+
+    /// Minimal console DXBC container carrying a Wave32 pixel program (`s_endpgm`,
+    /// `db_shader_control = 1 << 12` early-Z) for `translate_quad_masked` tests.
+    fn minimal_pixel_container() -> Vec<u8> {
+        const RECORD_OFFSET: usize = 0x70;
+        const RECORD_SIZE: usize = 0x54;
+        const PS_STAGE_BYTES: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
+        const CODE_OFFSET: usize = RECORD_OFFSET + RECORD_SIZE + PS_STAGE_BYTES;
+        let code = [0x00u8, 0x00, 0x81, 0xBF]; // s_endpgm
+        let mut payload = vec![0u8; CODE_OFFSET + code.len()];
+        payload[0..8].copy_from_slice(&6u64.to_le_bytes());
+        for slot in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x48, 0x60] {
+            payload[slot..slot + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        payload[0x30..0x38].copy_from_slice(&(RECORD_OFFSET as u64).to_le_bytes());
+        // Native record header at RECORD_OFFSET.
+        payload[RECORD_OFFSET..RECORD_OFFSET + 8].copy_from_slice(&(CODE_OFFSET as u64).to_le_bytes());
+        payload[RECORD_OFFSET + 8..RECORD_OFFSET + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        payload[RECORD_OFFSET + 0x14..RECORD_OFFSET + 0x18].copy_from_slice(&(1u32 << 5).to_le_bytes());
+        payload[RECORD_OFFSET + 0x50..RECORD_OFFSET + 0x54].copy_from_slice(&4u32.to_le_bytes());
+        // PS stage IO at E = RECORD_OFFSET + 0x54.
+        let e = RECORD_OFFSET + RECORD_SIZE;
+        payload[e + 0x138..e + 0x13c].copy_from_slice(&(1u32 << 12).to_le_bytes());
+        for mrt in 0..8usize {
+            let at = e + 0x14c + mrt * (4 + 10 * 10 * 4);
+            payload[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        payload[CODE_OFFSET..].copy_from_slice(&code);
+
+        let mut fssm = Vec::with_capacity(16 + payload.len());
+        fssm.extend_from_slice(b"FSSM");
+        fssm.extend_from_slice(&0x101u32.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+
+        let z = stored_zlib(&fssm);
+        let mut xbch = Vec::with_capacity(24 + z.len());
+        xbch.extend_from_slice(b"XBCH");
+        xbch.extend_from_slice(&3u32.to_le_bytes());
+        xbch.extend_from_slice(&(z.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(&z);
+
+        let xbch_offset = 0x18 + 12 + 12;
+        let mut dxil_part = vec![0u8; 0x18];
+        dxil_part.extend_from_slice(b"XDAT");
+        dxil_part.extend_from_slice(&1u32.to_le_bytes());
+        dxil_part.extend_from_slice(&0x24u32.to_le_bytes());
+        dxil_part.extend_from_slice(&0x0du32.to_le_bytes());
+        dxil_part.extend_from_slice(&(xbch_offset as u32).to_le_bytes());
+        dxil_part.extend_from_slice(&(xbch.len() as u32).to_le_bytes());
+        dxil_part.extend_from_slice(&xbch);
+
+        let part_offset = 0x20 + 4;
+        let total = part_offset + 8 + dxil_part.len();
+        let mut dxbc = Vec::with_capacity(total);
+        dxbc.extend_from_slice(b"DXBC");
+        dxbc.extend_from_slice(&[0u8; 16]);
+        dxbc.extend_from_slice(&1u16.to_le_bytes());
+        dxbc.extend_from_slice(&0u16.to_le_bytes());
+        dxbc.extend_from_slice(&(total as u32).to_le_bytes());
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&(part_offset as u32).to_le_bytes());
+        dxbc.extend_from_slice(b"DXIL");
+        dxbc.extend_from_slice(&(dxil_part.len() as u32).to_le_bytes());
+        dxbc.extend_from_slice(&dxil_part);
+        dxbc
+    }
+
+    fn replaced_host_stub() -> vx_shader::emit::HostShader {
+        vx_shader::emit::HostShader {
+            stage: vx_shader::HwStage::Ps,
+            dxil: b"REPLACED_SM66_STUB".to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    #[test]
+    fn quad_translated_translates_from_container_even_when_replaced() {
+        let container = minimal_pixel_container();
+        let digest = blake3::hash(&container);
+        let hash = digest.to_hex()[..16].to_owned();
+
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated {
+            bindings: Bindings::Lists,
+            host: replaced_host_stub(),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            depth_first: true,
+            replaced: true,
+        }));
+        let shader = Shader {
+            stage: "pixel",
+            hash,
+            full_hash: *digest.as_bytes(),
+            cull: false,
+            container: Arc::from(container),
+            translated,
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            overwrite: OnceLock::new(),
+        };
+
+        // Unmasked draws keep the promoted replacement PSO.
+        let base = shader.translated().expect("base replacement");
+        assert!(base.replaced);
+        assert_eq!(base.host.dxil, b"REPLACED_SM66_STUB");
+
+        // Quad-sample-masked draws translate their exact quad-masked variant from `&self.container`.
+        let quad = shader
+            .quad_translated()
+            .expect("replaced pixel program must translate quad mask variant from container");
+        assert!(!quad.replaced);
+        assert_eq!(quad.bindings, Bindings::Normal);
+        assert!(quad.depth_first);
+        assert!(quad.host.dxil.starts_with(b"DXBC"));
+        assert!(
+            quad.host
+                .user_data
+                .iter()
+                .any(|u| matches!(u.root, vx_shader::RootType::Other(_))),
+            "quad mask variant must bind the quad sample mask root constant"
+        );
+    }
+
+    #[test]
+    fn quad_translated_returns_none_for_non_pixel_stages() {
+        let container = minimal_pixel_container();
+        let digest = blake3::hash(&container);
+        for stage in ["vertex", "compute", "mesh"] {
+            let s = Shader {
+                stage,
+                hash: digest.to_hex()[..16].to_owned(),
+                full_hash: *digest.as_bytes(),
+                cull: false,
+                container: Arc::from(container.clone()),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                lists: OnceLock::new(),
+                overwrite: OnceLock::new(),
+            };
+            assert!(s.quad_translated().is_none(), "stage {stage} must have no quad variant");
+        }
     }
 }

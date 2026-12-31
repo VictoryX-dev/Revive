@@ -28,7 +28,7 @@ pub struct Release {
     pub commit: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum State {
     #[default]
     Idle,
@@ -51,45 +51,172 @@ pub fn own_commit() -> Option<&'static str> {
     option_env!("REVIVE_COMMIT").filter(|c| !c.is_empty())
 }
 
+/// This build's version tag, as package.ps1 gave it (falling back to Cargo's package version).
+pub fn own_version() -> Option<&'static str> {
+    option_env!("REVIVE_VERSION")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            option_env!("CARGO_PKG_VERSION")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        })
+}
+
 /// The installers' names, preferred first: ReVIve's, then VictoryX's (the releases before the
 /// rename, and a release that carries both for the launchers that know only the old name).
 const SETUP_PREFIXES: [&str; 2] = ["revive-amd-", "victoryx-amd-"];
 
 /// The newest release with an MSI installer, from the API's list (newest first).
 pub fn newest(releases: &serde_json::Value) -> Option<Release> {
-    releases.as_array()?.iter().filter(|r| r["draft"] != true).find_map(|r| {
-        let setups: Vec<Release> = r["assets"]
-            .as_array()?
-            .iter()
-            .filter_map(|a| {
-                let name = a["name"].as_str()?;
-                if name.contains("-diagnostic-") {
-                    return None;
-                }
-                let stem = name.strip_suffix(".msi")?;
-                let commit = stem.rsplit_once('-')?.1;
-                (commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit())).then(|| Release {
-                    tag: r["tag_name"].as_str().unwrap_or_default().to_owned(),
-                    setup_name: name.to_owned(),
-                    url: a["browser_download_url"].as_str().unwrap_or_default().to_owned(),
-                    size: a["size"].as_u64().unwrap_or_default(),
-                    commit: commit.to_owned(),
-                })
-            })
-            .collect();
-        SETUP_PREFIXES.iter().find_map(|prefix| {
-            setups
+    releases
+        .as_array()?
+        .iter()
+        .filter(|r| r["draft"] != true)
+        .find_map(|r| {
+            let setups: Vec<Release> = r["assets"]
+                .as_array()?
                 .iter()
-                .find(|s| s.setup_name.to_ascii_lowercase().starts_with(prefix))
-                .cloned()
+                .filter_map(|a| {
+                    let name = a["name"].as_str()?;
+                    if name.contains("-diagnostic-") {
+                        return None;
+                    }
+                    let stem = name.strip_suffix(".msi")?;
+                    let commit = stem.rsplit_once('-')?.1;
+                    (commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit())).then(|| Release {
+                        tag: r["tag_name"].as_str().unwrap_or_default().to_owned(),
+                        setup_name: name.to_owned(),
+                        url: a["browser_download_url"].as_str().unwrap_or_default().to_owned(),
+                        size: a["size"].as_u64().unwrap_or_default(),
+                        commit: commit.to_owned(),
+                    })
+                })
+                .collect();
+            SETUP_PREFIXES.iter().find_map(|prefix| {
+                setups
+                    .iter()
+                    .find(|s| s.setup_name.to_ascii_lowercase().starts_with(prefix))
+                    .cloned()
+            })
         })
-    })
 }
 
 /// Whether `release` is this build (the same commit, either written shorter).
 pub fn is_this_build(release: &Release, own: &str) -> bool {
     let (a, b) = (release.commit.to_ascii_lowercase(), own.to_ascii_lowercase());
     !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
+}
+
+fn setup_version_stem(setup_name: &str) -> Option<&str> {
+    let name = setup_name.trim();
+    let stem = if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".msi") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    };
+    let lower = stem.to_ascii_lowercase();
+    SETUP_PREFIXES
+        .iter()
+        .find_map(|prefix| lower.starts_with(prefix).then(|| &stem[prefix.len()..]))
+}
+
+/// Parses `[v]dev-YYYY.MM.DD-<run>[-<sha>]` into `(year, month, day, run)`.
+fn parse_dev_build(s: &str) -> Option<(u32, u32, u32, u64)> {
+    let s = s.trim();
+    let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    if s.len() < 4 || !s[..4].eq_ignore_ascii_case("dev-") {
+        return None;
+    }
+    let rest = &s[4..];
+    let mut parts = rest.split('-');
+    let date = parts.next()?;
+    let run_s = parts.next()?;
+    if let Some(sha) = parts.next()
+        && (sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || parts.next().is_some())
+    {
+        return None;
+    }
+    let mut dparts = date.split('.');
+    let (year_s, month_s, day_s) = (dparts.next()?, dparts.next()?, dparts.next()?);
+    if dparts.next().is_some()
+        || year_s.len() != 4
+        || !year_s.bytes().all(|b| b.is_ascii_digit())
+        || month_s.is_empty()
+        || month_s.len() > 2
+        || !month_s.bytes().all(|b| b.is_ascii_digit())
+        || day_s.is_empty()
+        || day_s.len() > 2
+        || !day_s.bytes().all(|b| b.is_ascii_digit())
+        || run_s.is_empty()
+        || !run_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: u32 = year_s.parse().ok()?;
+    let month: u32 = month_s.parse().ok()?;
+    let day: u32 = day_s.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let run: u64 = run_s.parse().ok()?;
+    Some((year, month, day, run))
+}
+
+/// Parses plain `[v]X.Y.Z` semver without pre-release (`-dev`, `-rc1`) or build (`+...`) suffixes.
+fn parse_plain_semver(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim();
+    let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    if s.contains(['-', '+']) {
+        return None;
+    }
+    let mut parts = s.split('.');
+    let (maj_s, min_s, pat_s) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || maj_s.is_empty()
+        || !maj_s.bytes().all(|b| b.is_ascii_digit())
+        || min_s.is_empty()
+        || !min_s.bytes().all(|b| b.is_ascii_digit())
+        || pat_s.is_empty()
+        || !pat_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((maj_s.parse().ok()?, min_s.parse().ok()?, pat_s.parse().ok()?))
+}
+
+/// Whether `release` is strictly older than this build's `own_version`.
+pub fn is_older_than_own(release: &Release, own_version: &str) -> bool {
+    let rel_dev =
+        parse_dev_build(&release.tag).or_else(|| setup_version_stem(&release.setup_name).and_then(parse_dev_build));
+    if let (Some(rel_key), Some(own_key)) = (rel_dev, parse_dev_build(own_version)) {
+        return rel_key < own_key;
+    }
+    let rel_semver = parse_plain_semver(&release.tag).or_else(|| {
+        (!release.tag.contains(['-', '+']))
+            .then(|| setup_version_stem(&release.setup_name))
+            .flatten()
+            .and_then(|stem| {
+                let ver = match stem.rsplit_once('-') {
+                    Some((v, sha)) if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => v,
+                    _ => stem,
+                };
+                parse_plain_semver(ver)
+            })
+    });
+    if let (Some(rel_ver), Some(own_ver)) = (rel_semver, parse_plain_semver(own_version)) {
+        return rel_ver < own_ver;
+    }
+    false
+}
+
+fn state_for_release(release: Release, own_commit: Option<&str>, own_version: Option<&str>) -> State {
+    match own_commit {
+        None => State::DeveloperBuild,
+        Some(own) if is_this_build(&release, own) => State::UpToDate,
+        Some(_) if own_version.is_some_and(|v| is_older_than_own(&release, v)) => State::UpToDate,
+        Some(_) => State::Available(release),
+    }
 }
 
 /// Checks and downloads on their own threads; the window reads [`Updater::state`].
@@ -114,7 +241,10 @@ impl Updater {
 
     /// Asks GitHub for the newest release (unless a check or download is under way).
     pub fn check(&self, wake: Wake) {
-        if matches!(self.state(), State::Checking | State::Downloading { .. } | State::Started) {
+        if matches!(
+            self.state(),
+            State::Checking | State::Downloading { .. } | State::Started
+        ) {
             return;
         }
         self.set(State::Checking);
@@ -127,12 +257,10 @@ impl Updater {
                     true
                 })?;
                 let list: serde_json::Value = serde_json::from_slice(&body).context("GitHub's answer is not JSON")?;
-                let Some(release) = newest(&list) else { return Ok(State::UpToDate) };
-                Ok(match own_commit() {
-                    None => State::DeveloperBuild,
-                    Some(own) if is_this_build(&release, own) => State::UpToDate,
-                    Some(_) => State::Available(release),
-                })
+                let Some(release) = newest(&list) else {
+                    return Ok(State::UpToDate);
+                };
+                Ok(state_for_release(release, own_commit(), own_version()))
             })();
             me.set(result.unwrap_or_else(|e| State::Failed(format!("update check: {e:#}"))));
             wake();
@@ -144,7 +272,10 @@ impl Updater {
         if matches!(self.state(), State::Downloading { .. } | State::Started) {
             return;
         }
-        self.set(State::Downloading { release: release.clone(), done: 0 });
+        self.set(State::Downloading {
+            release: release.clone(),
+            done: 0,
+        });
         let me = self.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
@@ -166,7 +297,10 @@ impl Updater {
                         return false;
                     }
                     done += chunk.len() as u64;
-                    me.set(State::Downloading { release: release.clone(), done });
+                    me.set(State::Downloading {
+                        release: release.clone(),
+                        done,
+                    });
                     if last_wake.elapsed().as_millis() > 100 {
                         last_wake = std::time::Instant::now();
                         wake();
@@ -218,7 +352,9 @@ fn retry_locked<T>(waits: &[u64], mut op: impl FnMut() -> std::io::Result<T>) ->
 
 /// A file name no other launcher or earlier try uses.
 fn unique_name(prefix: &str, suffix: &str) -> String {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     format!("{prefix}-{}-{nanos}{suffix}", std::process::id())
 }
 
@@ -231,7 +367,13 @@ fn create_download(dir: &Path, name: &str) -> Result<(std::fs::File, PathBuf)> {
     let path = dir.join(name);
     match std::fs::File::create_new(&path) {
         Ok(file) => Ok((file, path)),
-        Err(e) if is_file_lock(&e) || matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists) => {
+        Err(e)
+            if is_file_lock(&e)
+                || matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                ) =>
+        {
             let path = dir.join(unique_name(name.strip_suffix(".msi").unwrap_or(name), ".msi"));
             let file = std::fs::File::create_new(&path)
                 .with_context(|| format!("cannot write the download folder {}", dir.display()))?;
@@ -357,8 +499,8 @@ mod http {
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
         WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows::core::PCWSTR;
 
@@ -382,8 +524,12 @@ mod http {
     /// GETs an https URL, handing each piece of the body to `sink` (with the body's length when
     /// the server says it); `sink` returning false stops. Fails unless the answer is 200.
     pub fn get(url: &str, accept: &str, mut sink: impl FnMut(&[u8], Option<u64>) -> bool) -> Result<()> {
-        let Some(rest) = url.strip_prefix("https://") else { bail!("not an https URL: {url}") };
-        let (host, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
+        let Some(rest) = url.strip_prefix("https://") else {
+            bail!("not an https URL: {url}")
+        };
+        let (host, path) = rest
+            .split_once('/')
+            .map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
         let (agent, host_w, path_w, get) = (wide("ReVIve-Launcher"), wide(host), wide(&path), wide("GET"));
         // SAFETY: terminated strings that outlive the calls; handles closed by `Handle`.
         unsafe {
@@ -516,6 +662,83 @@ mod tests {
         assert!(!is_this_build(&r, ""));
     }
 
+    #[test]
+    fn newer_local_dev_and_semver_builds_do_not_offer_downgrade_updates() {
+        let make_rel = |tag: &str, setup_name: &str, commit: &str| Release {
+            tag: tag.into(),
+            setup_name: setup_name.into(),
+            url: "https://x/r.msi".into(),
+            size: 100,
+            commit: commit.into(),
+        };
+
+        // 1. Newer local dev-* build (run 139 vs GitHub run 137) -> UpToDate, never downgrade.
+        let r137 = make_rel(
+            "dev-2026.12.30-137-7c544cb",
+            "ReVIve-AMD-dev-2026.12.30-137-7c544cb.msi",
+            "7c544cb",
+        );
+        assert!(is_older_than_own(&r137, "vdev-2026.12.30-139-aadd725"));
+        assert!(is_older_than_own(&r137, "dev-2026.12.30-139-aadd725"));
+        assert_eq!(
+            state_for_release(r137.clone(), Some("aadd725"), Some("vdev-2026.12.30-139-aadd725")),
+            State::UpToDate
+        );
+
+        // Fallback to setup_name when tag lacks the dev-* version string.
+        let r137_untagged = make_rel("latest", "ReVIve-AMD-dev-2026.12.30-137-7c544cb.msi", "7c544cb");
+        assert!(is_older_than_own(&r137_untagged, "vdev-2026.12.30-139-aadd725"));
+
+        // 2. Older local dev-* build (run 139 vs GitHub run 140) -> Available.
+        let r140 = make_rel(
+            "dev-2026.12.30-140-9988776",
+            "ReVIve-AMD-dev-2026.12.30-140-9988776.msi",
+            "9988776",
+        );
+        assert!(!is_older_than_own(&r140, "vdev-2026.12.30-139-aadd725"));
+        assert_eq!(
+            state_for_release(r140.clone(), Some("aadd725"), Some("vdev-2026.12.30-139-aadd725")),
+            State::Available(r140)
+        );
+
+        // Date comparison across calendar days.
+        assert!(is_older_than_own(&r137, "dev-2026.12.31-1-aadd725"));
+        assert!(!is_older_than_own(&r137, "dev-2026.12.29-999-aadd725"));
+
+        // 3. Same commit -> is_this_build == true -> UpToDate.
+        let r139 = make_rel(
+            "dev-2026.12.30-139-aadd725",
+            "ReVIve-AMD-dev-2026.12.30-139-aadd725.msi",
+            "aadd725",
+        );
+        assert!(is_this_build(&r139, "aadd725"));
+        assert!(!is_older_than_own(&r139, "vdev-2026.12.30-139-aadd725"));
+        assert_eq!(
+            state_for_release(r139, Some("aadd725"), Some("vdev-2026.12.30-139-aadd725")),
+            State::UpToDate
+        );
+
+        // 4. Plain X.Y.Z / vX.Y.Z semver releases (without -dev pre-release suffix).
+        let v120 = make_rel("v1.2.0", "ReVIve-AMD-1.2.0-1122334.msi", "1122334");
+        assert!(is_older_than_own(&v120, "1.3.0"));
+        assert!(is_older_than_own(&v120, "v1.2.1"));
+        assert!(!is_older_than_own(&v120, "v1.2.0"));
+        assert!(!is_older_than_own(&v120, "1.1.9"));
+        assert!(!is_older_than_own(&v120, "1.3.0-dev"));
+        assert_eq!(
+            state_for_release(v120.clone(), Some("abcdef0"), Some("v1.3.0")),
+            State::UpToDate
+        );
+        assert_eq!(
+            state_for_release(v120.clone(), Some("abcdef0"), Some("1.1.9")),
+            State::Available(v120)
+        );
+
+        let v120_dev = make_rel("v1.2.0-dev", "ReVIve-AMD-1.2.0-dev-1122334.msi", "1122334");
+        assert!(!is_older_than_own(&v120_dev, "1.3.0"));
+        assert!(own_version().is_some_and(|v| !v.is_empty()));
+    }
+
     /// The real API, over WinHTTP (network: run with --ignored).
     #[test]
     #[ignore]
@@ -582,7 +805,11 @@ mod tests {
             let mut tries = 0;
             let result = retry_locked(&[0, 0, 0], || {
                 tries += 1;
-                if tries <= locked_tries { Err(std::io::Error::from_raw_os_error(code)) } else { Ok(()) }
+                if tries <= locked_tries {
+                    Err(std::io::Error::from_raw_os_error(code))
+                } else {
+                    Ok(())
+                }
             });
             (result.is_ok(), tries)
         };
@@ -646,14 +873,21 @@ mod tests {
     fn a_write_denied_folder_is_named_and_unchanged() {
         let dir = Scratch::new("denied");
         let icacls = |args: &[&str]| {
-            let out = std::process::Command::new("icacls").arg(&dir.0).args(args).output().unwrap();
+            let out = std::process::Command::new("icacls")
+                .arg(&dir.0)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
         };
         icacls(&["/deny", "*S-1-1-0:(WD)"]);
         let result = check_install_folder(&dir.0);
         icacls(&["/remove:d", "*S-1-1-0"]);
         let e = format!("{:#}", result.unwrap_err());
-        assert!(e.contains("does not let ReVIve write") && e.contains(&dir.0.display().to_string()), "{e}");
+        assert!(
+            e.contains("does not let ReVIve write") && e.contains(&dir.0.display().to_string()),
+            "{e}"
+        );
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
     }
 }

@@ -24,7 +24,10 @@ impl Lower<'_> {
         if let Some(plan) = self.mesh_plan {
             let why = if self.inner.get(plan.block).copied().flatten().is_some() {
                 Some("gone region")
-            } else if !self.all_lanes(plan.block) {
+            } else if !self
+                .whole_blocks()
+                .is_some_and(|all| all.get(plan.block).copied().unwrap_or(false))
+            {
                 Some("not every lane")
             } else {
                 None
@@ -359,15 +362,27 @@ mod wave32_multi_wave_tests {
             "uniform multi-wave Wave32 mesh shader should not emit a broadcast barrier: {ops_uni:?}"
         );
 
+        // Single-wave 32-thread non-uniform counts also broadcast lane 0's counts via LDS (#373).
+        let (class_div32, ops_div32, mut dxil_div32) = lower_multi_wave_mesh(
+            32,
+            &[v_readfirstlane_b32(10, 0), 0xBE80_0300 | (11 << 16) | 9],
+        );
+        assert_eq!(class_div32, Some("exact (broadcast)"));
+        assert!(
+            ops_div32.iter().any(|op| op == "barrier"),
+            "non-uniform 32-thread Wave32 mesh shader must broadcast thread 0 counts: {ops_div32:?}"
+        );
+
         #[cfg(windows)]
         {
             let explicit = crate::emit::validator::Validator::default_path();
             if let Ok(mut v) = crate::emit::validator::Validator::load(explicit.as_deref()) {
                 v.validate(&mut dxil_div).expect("validate non-uniform broadcast mesh shader");
+                v.validate(&mut dxil_div32).expect("validate 32-thread broadcast mesh shader");
                 v.validate(&mut dxil_uni).expect("validate uniform direct mesh shader");
             }
         }
-        let _ = (&dxil_div, &dxil_uni);
+        let _ = (&dxil_div, &dxil_div32, &dxil_uni);
     }
 }
 

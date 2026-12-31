@@ -178,16 +178,23 @@ fn is_depth_only_format(fmt: u32) -> bool {
     crate::resource::DEPTH_FORMATS
         .iter()
         .any(|&(typed, _)| typed == fmt)
-        || matches!(
-            DXGI_FORMAT(fmt as i32),
-            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT
-        )
+}
+
+#[inline]
+fn is_stencil_srv_format(fmt: DXGI_FORMAT) -> bool {
+    matches!(
+        fmt,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+    )
 }
 
 fn channel_class(fmt: DXGI_FORMAT) -> Option<ChannelClass> {
     let code = crate::resource::pc_format(fmt.0 as u32);
     if is_typeless_format(code) || is_depth_only_format(code) {
         return None;
+    }
+    if is_stencil_srv_format(DXGI_FORMAT(code as i32)) {
+        return Some(ChannelClass::Uint);
     }
     match code {
         // Unsigned integer formats.
@@ -210,8 +217,14 @@ fn default_srv_format_for_typeless(
         (DXGI_FORMAT_R32G8X24_TYPELESS, ChannelClass::Float) => {
             Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
         }
+        (DXGI_FORMAT_R32G8X24_TYPELESS, ChannelClass::Uint) => {
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        }
         (DXGI_FORMAT_R24G8_TYPELESS, ChannelClass::Float) => {
             Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        }
+        (DXGI_FORMAT_R24G8_TYPELESS, ChannelClass::Uint) => {
+            Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT)
         }
         (DXGI_FORMAT_R32_TYPELESS, ChannelClass::Float) => Some(DXGI_FORMAT_R32_FLOAT),
         (DXGI_FORMAT_R16_TYPELESS, ChannelClass::Float) => Some(if is_depth_tex {
@@ -254,13 +267,19 @@ fn default_srv_format_for_typeless(
     }
 }
 
-fn depth_to_color_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
-    match fmt {
-        DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-        DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-        DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
-        other => other,
+fn depth_to_color_srv_format(fmt: DXGI_FORMAT, class: ChannelClass) -> DXGI_FORMAT {
+    match (fmt, class) {
+        (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ChannelClass::Float) => {
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        }
+        (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ChannelClass::Uint) => {
+            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        }
+        (DXGI_FORMAT_D32_FLOAT, ChannelClass::Float) => DXGI_FORMAT_R32_FLOAT,
+        (DXGI_FORMAT_D24_UNORM_S8_UINT, ChannelClass::Float) => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        (DXGI_FORMAT_D24_UNORM_S8_UINT, ChannelClass::Uint) => DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        (DXGI_FORMAT_D16_UNORM, ChannelClass::Float) => DXGI_FORMAT_R16_UNORM,
+        (other, _) => other,
     }
 }
 
@@ -295,11 +314,11 @@ fn resolve_srv_format(
         return None;
     }
     let own = own_fmt.0 as u32;
-    if is_depth_only_format(own) {
-        return None;
-    }
     let is_depth_tex = (own_flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
-    let asked = depth_to_color_srv_format(DXGI_FORMAT(crate::resource::pc_format(asked_raw) as i32));
+    let asked = depth_to_color_srv_format(
+        DXGI_FORMAT(crate::resource::pc_format(asked_raw) as i32),
+        expected_class,
+    );
     let fmt = if is_typeless_format(own) {
         if asked.0 != 0 {
             if crate::resource::family(asked.0 as u32) != crate::resource::family(own) {
@@ -309,6 +328,19 @@ fn resolve_srv_format(
         } else {
             default_srv_format_for_typeless(own_fmt, expected_class, is_depth_tex)?
         }
+    } else if is_depth_only_format(own) {
+        let target = if asked.0 != 0 {
+            asked
+        } else {
+            depth_to_color_srv_format(own_fmt, expected_class)
+        };
+        if target == own_fmt
+            || (crate::resource::family(target.0 as u32) != crate::resource::family(own)
+                && !casts.contains(&(target.0 as u32)))
+        {
+            return None;
+        }
+        target
     } else if asked.0 != 0 && (asked.0 as u32) != own && casts.contains(&(asked.0 as u32)) {
         asked
     } else if asked.0 != 0
@@ -376,6 +408,9 @@ fn resolve_uav_format(
     } else {
         strip_srgb(own_fmt)
     };
+    if is_stencil_srv_format(fmt) {
+        return None;
+    }
     let class = channel_class(fmt)?;
     typed_uav_store_supported(device, fmt).then_some((fmt, class))
 }
@@ -384,6 +419,7 @@ struct ResolvedSrv {
     resource: usize,
     copy: Arc<crate::resource::HostTexture>,
     extent: (u32, u32),
+    read_channel_y: bool,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
 }
 
@@ -481,7 +517,7 @@ fn resolve_srv_at(
             }
         }
     };
-    if mip >= u32::from(tex_desc.MipLevels) || plane != 0 {
+    if mip >= u32::from(tex_desc.MipLevels) || plane > 1 {
         return None;
     }
     let w = u32::try_from(tex_desc.Width.checked_shr(mip)?.max(1)).ok()?;
@@ -493,15 +529,23 @@ fn resolve_srv_at(
         copy.casts(),
         expected_class,
     )?;
+    let is_stencil = is_stencil_srv_format(fmt);
+    if !is_stencil && plane != 0 {
+        return None;
+    }
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: fmt,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: mapping,
+        Shader4ComponentMapping: if is_stencil {
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        } else {
+            mapping
+        },
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV {
                 MostDetailedMip: mip,
                 MipLevels: 1,
-                PlaneSlice: 0,
+                PlaneSlice: u32::from(is_stencil),
                 ResourceMinLODClamp: 0.0,
             },
         },
@@ -510,6 +554,7 @@ fn resolve_srv_at(
         resource,
         copy,
         extent: (w, h),
+        read_channel_y: is_stencil,
         desc,
     })
 }
@@ -662,10 +707,10 @@ cbuffer Constants : register(b0) {
     uint ray_w;
     uint ray_h;
     uint hit_mode;
-    uint is_half_res;
+    uint flags;
 };
 Texture2D<float>  hw_depth     : register(t0);
-Texture2D<uint>   gi_flags     : register(t1);
+Texture2D<uint4>  gi_flags     : register(t1);
 Texture2D<uint>   ray_info     : register(t2);
 Texture2D<float>  raw_hit      : register(t3);
 Texture2D<float4> raw_radiance : register(t4);
@@ -689,6 +734,11 @@ bool ray_valid(uint rinfo) {
     return (rinfo != 0xFFFFFFFFu) && ((rinfo & (1u << 29u)) == 0u);
 }
 
+uint read_gi_flags(uint2 px) {
+    uint4 v = gi_flags[px];
+    return ((flags & 2u) != 0u) ? v.y : v.x;
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -706,7 +756,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         out_hit[px] = float4(h, 0.0f, 0.0f, 0.0f);
     }
 
-    if ((gi_flags[px] & 4u) == 0u) {
+    if ((read_gi_flags(px) & 4u) == 0u) {
         out_radiance[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (hit_mode == 2u) {
             out_hit[px] = float4(-1.0f, 0.0f, 0.0f, 0.0f);
@@ -714,7 +764,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    if (is_half_res == 0u) {
+    if ((flags & 1u) == 0u) {
         uint2 rcoord = min(px, uint2(ray_w - 1u, ray_h - 1u));
         uint rinfo = ray_info[rcoord];
         if (!ray_valid(rinfo)) {
@@ -797,6 +847,7 @@ const FLAG_PACKED_FLOAT: u32 = 1 << 1;
 const FLAG_PACKED_RGB9E5: u32 = 1 << 2;
 const FLAG_PACKED_F16X4_U32X2: u32 = 1 << 3;
 const FLAG_PACKED_F16X4_U16X4: u32 = 1 << 4;
+const FLAG_GI_CHANNEL_Y: u32 = 1 << 5;
 
 const TEMPORAL_PASSTHROUGH_HLSL: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=4))"
@@ -810,7 +861,7 @@ cbuffer Constants : register(b0) {
     uint pad1;
     uint pad2;
 };
-Texture2D<uint>   gi_flags : register(t0);
+Texture2D<uint4>  gi_flags : register(t0);
 Texture2D<float4> traced   : register(t1);
 RWTexture2D<float4> out_written  : register(u0);
 RWTexture2D<float4> out_history  : register(u1);
@@ -856,7 +907,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
     float4 rad = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if ((gi_flags[px] & 4u) != 0u) {
+    uint4 gi_vec = gi_flags[px];
+    uint gi = ((flags & 32u) != 0u) ? gi_vec.y : gi_vec.x;
+    if ((gi & 4u) != 0u) {
         uint2 tcoord = (traced_w == out_w && traced_h == out_h)
             ? px
             : min((px * uint2(traced_w, traced_h)) / uint2(out_w, out_h), uint2(traced_w - 1u, traced_h - 1u));
@@ -1065,6 +1118,7 @@ struct RawScatterBind<'a> {
     ray_extent: (u32, u32),
     hit_mode: u32,
     is_half_res: bool,
+    gi_channel_y: bool,
 }
 
 fn record_raw_scatter_cmd(
@@ -1112,7 +1166,7 @@ fn record_raw_scatter_cmd(
             b.ray_extent.0,
             b.ray_extent.1,
             b.hit_mode,
-            u32::from(b.is_half_res),
+            u32::from(b.is_half_res) | (u32::from(b.gi_channel_y) << 1),
         ];
         cmd.SetDescriptorHeaps(&[Some(heap.clone())]);
         cmd.SetComputeRootSignature(&pass.root);
@@ -1298,6 +1352,21 @@ impl State {
         (global_heap, global_table): (&crate::descriptor::Heap, u64),
         (pass_heap, pass_table): (&crate::descriptor::Heap, u64),
     ) -> bool {
+        let list_key = std::ptr::from_ref(list) as usize;
+        if ffx
+            && let Some((raw_radiance, _)) =
+                resolve_tex2d_handle(pass_heap, pass_table, SPATIAL_RAW_RADIANCE_DW, false)
+        {
+            let raw_hit = resolve_tex2d_handle(pass_heap, pass_table, SPATIAL_RAW_HIT_DW, false)
+                .map_or(0, |(r, _)| r);
+            crate::native_denoiser::stash_spatial_inputs(
+                list_key,
+                crate::native_denoiser::SpatialStash {
+                    raw_radiance,
+                    raw_hit,
+                },
+            );
+        }
         let Some(host) = crate::host::host() else {
             return false;
         };
@@ -1385,7 +1454,6 @@ impl State {
             Some(_) => 1u32,
         };
 
-        let list_key = std::ptr::from_ref(list) as usize;
         let current_key = SpatialScatterKey {
             list_id: list.id(),
             indirect_epoch: list.indirect_epoch(),
@@ -1399,15 +1467,6 @@ impl State {
             out_hit: opt_hit.as_ref().map_or(0, |u| u.resource),
         };
         if self.last_spatial_scatter == Some(current_key) {
-            if ffx {
-                crate::native_denoiser::stash_spatial_inputs(
-                    list_key,
-                    crate::native_denoiser::SpatialStash {
-                        raw_radiance: raw_radiance.resource,
-                        raw_hit: raw_hit.resource,
-                    },
-                );
-            }
             self.finish_intercepted_dispatch(list, p, false);
             return true;
         }
@@ -1418,16 +1477,6 @@ impl State {
         let Some((heap, slot)) = acquire_views_slot(list, &host.device) else {
             return false;
         };
-
-        if ffx {
-            crate::native_denoiser::stash_spatial_inputs(
-                list_key,
-                crate::native_denoiser::SpatialStash {
-                    raw_radiance: raw_radiance.resource,
-                    raw_hit: raw_hit.resource,
-                },
-            );
-        }
 
         for tex in [
             &hw_depth.copy.texture,
@@ -1458,6 +1507,7 @@ impl State {
             ray_extent: ray_info.extent,
             hit_mode,
             is_half_res,
+            gi_channel_y: gi_flags.read_channel_y,
         };
         record_raw_scatter_cmd(&host.device, &list.list, &passes.raw_scatter, &heap, slot, &bind);
 
@@ -1600,6 +1650,9 @@ impl State {
             });
 
         let mut flags = 0u32;
+        if gi_flags.read_channel_y {
+            flags |= FLAG_GI_CHANNEL_Y;
+        }
         if opt_history.is_some() {
             flags |= FLAG_WRITE_HISTORY;
         }
@@ -1822,7 +1875,7 @@ mod tests {
         assert!(!is_half_res_pair((0, 540), (1920, 1080)));
         assert!(!is_half_res_pair((480, 270), (1920, 1080)));
 
-        // Typeless depth -> color SRV plane resolution.
+        // Typeless depth -> color/stencil SRV plane resolution.
         assert_eq!(
             resolve_srv_format(
                 DXGI_FORMAT_R32G8X24_TYPELESS,
@@ -1832,6 +1885,76 @@ mod tests {
                 ChannelClass::Float,
             ),
             Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R24G8_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Float,
+            ),
+            None
         );
         assert_eq!(
             resolve_srv_format(
@@ -1913,6 +2036,18 @@ mod tests {
             channel_class(DXGI_FORMAT_R16G16B16A16_UINT),
             Some(ChannelClass::Uint)
         );
+        assert_eq!(
+            channel_class(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+            Some(ChannelClass::Uint)
+        );
+        assert_eq!(
+            channel_class(DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+            Some(ChannelClass::Uint)
+        );
+        assert!(!is_depth_only_format(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32));
+        assert!(!is_depth_only_format(DXGI_FORMAT_X24_TYPELESS_G8_UINT.0 as u32));
+        assert!(is_depth_only_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32));
+        assert!(is_depth_only_format(DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32));
         // Typeless, depth-only, and signed-int formats are never classified as float or uint UAVs.
         assert_eq!(channel_class(DXGI_FORMAT_R32_TYPELESS), None);
         assert_eq!(channel_class(DXGI_FORMAT_D32_FLOAT), None);
@@ -1988,7 +2123,7 @@ mod tests {
             let event = CreateEventW(None, false, false, None).expect("fence event");
             let mut fence_val = 0u64;
 
-            let view_heap = create_view_heap(&device, VIEWS_PER_SLOT * 4).expect("view heap");
+            let view_heap = create_view_heap(&device, VIEWS_PER_SLOT * 6).expect("view heap");
 
             fn make_buffer(
                 device: &ID3D12Device,
@@ -2154,7 +2289,7 @@ mod tests {
                 (tex, upload)
             }
 
-            fn srv_2d(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+            fn srv_2d_plane(format: DXGI_FORMAT, plane_slice: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
                 D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -2162,10 +2297,15 @@ mod tests {
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                         Texture2D: D3D12_TEX2D_SRV {
                             MipLevels: 1,
+                            PlaneSlice: plane_slice,
                             ..Default::default()
                         },
                     },
                 }
+            }
+
+            fn srv_2d(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+                srv_2d_plane(format, 0)
             }
 
             fn uav_2d(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -2289,6 +2429,7 @@ mod tests {
                     ray_extent: (4, 4),
                     hit_mode: 2,
                     is_half_res: false,
+                    gi_channel_y: false,
                 },
             );
             let (rb_rad_1, pitch_rad_1) = readback_tex2d(&device, &cmd, &t_out_rad_1, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
@@ -2361,6 +2502,7 @@ mod tests {
                     ray_extent: (4, 4),
                     hit_mode: 1,
                     is_half_res: true,
+                    gi_channel_y: false,
                 },
             );
             let (rb_rad_2, pitch_rad_2) = readback_tex2d(&device, &cmd, &t_out_rad_2, 8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
@@ -2405,6 +2547,216 @@ mod tests {
             let (rb_written_3, pitch_written_3) = readback_tex2d(&device, &cmd, &t_written_3, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
             let (rb_history_3, pitch_history_3) = readback_tex2d(&device, &cmd, &t_history_3, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
             let (rb_packed_3, pitch_packed_3) = readback_tex2d(&device, &cmd, &t_packed_u_3, 4, 4, DXGI_FORMAT_R32_UINT, 4);
+
+            // =========================================================================
+            // CASE 4 & CASE 5: Planar `DXGI_FORMAT_R32G8X24_TYPELESS` Depth-Stencil
+            // Stencil-Plane `gi_flags` (`DXGI_FORMAT_X32_TYPELESS_G8X24_UINT`,
+            // `PlaneSlice = 1`, `.y` channel) on BOTH `RAW_SCATTER_HLSL` and
+            // `TEMPORAL_PASSTHROUGH_HLSL`!
+            //   - Stencil plane Formats MUST be rejected for UAVs by `resolve_uav_format`.
+            //   - Left half (`x = 0..2`) cleared to `stencil = 4` (bit 2 set -> active).
+            //   - Right half (`x = 2..4`) cleared to `stencil = 2` (bit 2 clear -> masked).
+            // =========================================================================
+            assert_eq!(
+                resolve_uav_format(
+                    &device,
+                    DXGI_FORMAT_R32G8X24_TYPELESS,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32,
+                    &[],
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_uav_format(
+                    &device,
+                    DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    0,
+                    &[],
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_uav_format(
+                    &device,
+                    DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    0,
+                    &[],
+                ),
+                None
+            );
+
+            let ds_depth_fmt = resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Float,
+            )
+            .expect("depth plane 0 SRV format");
+            let ds_stencil_fmt = resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Uint,
+            )
+            .expect("stencil plane 1 SRV format");
+            assert_eq!(ds_stencil_fmt, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT);
+            assert!(is_stencil_srv_format(ds_stencil_fmt));
+
+            let dsv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    ..Default::default()
+                })
+                .expect("DSV heap");
+            let clear_val = D3D12_CLEAR_VALUE {
+                Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                Anonymous: D3D12_CLEAR_VALUE_0 {
+                    DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                        Depth: 0.75,
+                        Stencil: 4,
+                    },
+                },
+            };
+            let mut ds_tex_opt: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4,
+                        Height: 4,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    Some(&clear_val),
+                    &mut ds_tex_opt,
+                )
+                .expect("planar R32G8X24_TYPELESS depth-stencil");
+            let ds_tex = ds_tex_opt.unwrap();
+            let dsv_handle = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateDepthStencilView(
+                &ds_tex,
+                Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                    },
+                }),
+                dsv_handle,
+            );
+            let left_rect = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 4,
+            };
+            let right_rect = windows::Win32::Foundation::RECT {
+                left: 2,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            };
+            cmd.ClearDepthStencilView(
+                dsv_handle,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                0.75,
+                4,
+                Some(&[left_rect]),
+            );
+            cmd.ClearDepthStencilView(
+                dsv_handle,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                0.75,
+                2,
+                Some(&[right_rect]),
+            );
+            transition(
+                &cmd,
+                &ds_tex,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+
+            let ray_all_valid = vec![0x8000_0001u32; 16];
+            let hit_stencil = vec![9.5f32; 16];
+            let rad_stencil = vec![[3.0f32, 6.0, 9.0, 1.0]; 16];
+            let (t_ray_4, _u12) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_UINT, 4, as_bytes_u32(&ray_all_valid));
+            let (t_hit_4, _u13) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_FLOAT, 4, as_bytes_f32(&hit_stencil));
+            let (t_rad_4, _u14) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, as_bytes_f32x4(&rad_stencil));
+            let t_out_rad_4 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let t_out_hit_4 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            record_raw_scatter_cmd(
+                &device,
+                &cmd,
+                &passes.raw_scatter,
+                &view_heap,
+                3,
+                &RawScatterBind {
+                    hw_depth: (&ds_tex, &srv_2d_plane(ds_depth_fmt, 0)),
+                    gi_flags: (&ds_tex, &srv_2d_plane(ds_stencil_fmt, 1)),
+                    ray_info: (&t_ray_4, &srv_2d(DXGI_FORMAT_R32_UINT)),
+                    raw_hit: (&t_hit_4, &srv_2d(DXGI_FORMAT_R32_FLOAT)),
+                    raw_radiance: (&t_rad_4, &srv_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_radiance: (&t_out_rad_4, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_hit: Some((&t_out_hit_4, &uav_2d(DXGI_FORMAT_R32_FLOAT))),
+                    out_extent: (4, 4),
+                    raw_extent: (4, 4),
+                    ray_extent: (4, 4),
+                    hit_mode: 2,
+                    is_half_res: false,
+                    gi_channel_y: true,
+                },
+            );
+            let (rb_rad_4, pitch_rad_4) = readback_tex2d(&device, &cmd, &t_out_rad_4, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
+            let (rb_hit_4, pitch_hit_4) = readback_tex2d(&device, &cmd, &t_out_hit_4, 4, 4, DXGI_FORMAT_R32_FLOAT, 4);
+
+            let t_written_5 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let t_history_5 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let t_packed_u_5 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32_UINT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            record_temporal_passthrough_cmd(
+                &device,
+                &cmd,
+                &passes.temporal_passthrough,
+                &view_heap,
+                4,
+                &TemporalPassthroughBind {
+                    gi_flags: (&ds_tex, &srv_2d_plane(ds_stencil_fmt, 1)),
+                    traced: (&t_rad_4, &srv_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_written: (&t_written_5, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_history: Some((&t_history_5, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT))),
+                    out_packed_f: None,
+                    out_packed_u: Some((&t_packed_u_5, &uav_2d(DXGI_FORMAT_R32_UINT))),
+                    out_extent: (4, 4),
+                    traced_extent: (4, 4),
+                    flags: FLAG_WRITE_HISTORY | FLAG_PACKED_RGB9E5 | FLAG_GI_CHANNEL_Y,
+                },
+            );
+            let (rb_written_5, pitch_written_5) = readback_tex2d(&device, &cmd, &t_written_5, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
+            let (rb_history_5, pitch_history_5) = readback_tex2d(&device, &cmd, &t_history_5, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
+            let (rb_packed_5, pitch_packed_5) = readback_tex2d(&device, &cmd, &t_packed_u_5, 4, 4, DXGI_FORMAT_R32_UINT, 4);
 
             cmd.Close().expect("close command list");
             let submitted: ID3D12CommandList = cmd.cast().unwrap();
@@ -2468,6 +2820,22 @@ mod tests {
             assert_eq!(read_u32(&rb_packed_3, pitch_packed_3, 1, 0), 0);
             assert_eq!(read_f32x4(&rb_written_3, pitch_written_3, 2, 0), [0.0, 3.0, 0.0, 1.0]);
             assert_eq!(read_f32x4(&rb_history_3, pitch_history_3, 2, 0), [0.0, 3.0, 0.0, 1.0]);
+
+            // Verify Case 4 (`RAW_SCATTER_HLSL` reading `X32_TYPELESS_G8X24_UINT` PlaneSlice=1 `.y`).
+            assert_eq!(read_f32x4(&rb_rad_4, pitch_rad_4, 0, 0), [3.0, 6.0, 9.0, 1.0]);
+            assert_eq!(read_f32x4(&rb_rad_4, pitch_rad_4, 1, 3), [3.0, 6.0, 9.0, 1.0]);
+            assert_eq!(read_f32(&rb_hit_4, pitch_hit_4, 0, 0), 9.5);
+            assert_eq!(read_f32x4(&rb_rad_4, pitch_rad_4, 2, 0), [0.0; 4], "stencil=2 bit 2 clear");
+            assert_eq!(read_f32x4(&rb_rad_4, pitch_rad_4, 3, 2), [0.0; 4], "stencil=2 bit 2 clear");
+            assert_eq!(read_f32(&rb_hit_4, pitch_hit_4, 2, 0), -1.0);
+
+            // Verify Case 5 (`TEMPORAL_PASSTHROUGH_HLSL` reading `X32_TYPELESS_G8X24_UINT` PlaneSlice=1 `.y`).
+            assert_eq!(read_f32x4(&rb_written_5, pitch_written_5, 0, 0), [3.0, 6.0, 9.0, 1.0]);
+            assert_eq!(read_f32x4(&rb_history_5, pitch_history_5, 1, 2), [3.0, 6.0, 9.0, 1.0]);
+            assert_ne!(read_u32(&rb_packed_5, pitch_packed_5, 0, 0), 0);
+            assert_eq!(read_f32x4(&rb_written_5, pitch_written_5, 2, 0), [0.0; 4]);
+            assert_eq!(read_f32x4(&rb_history_5, pitch_history_5, 3, 1), [0.0; 4]);
+            assert_eq!(read_u32(&rb_packed_5, pitch_packed_5, 2, 0), 0);
 
             // Assert zero D3D12 debug layer errors or warnings if Graphics Tools are installed.
             if let Some(iq) = &info_queue {
