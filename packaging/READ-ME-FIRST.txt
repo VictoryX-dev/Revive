@@ -1,13 +1,16 @@
 Project ReVIve AMD ({HASH}): release package
 ============================================
 
-Project ReVIve is a desktop launcher (revive.exe) plus the ReVIve runtime
-(revive-runtime.exe), a GPL-3.0-or-later compatibility layer that runs a
-compatible Xbox Series dump natively on Windows. Title code executes natively
-on the CPU, and the runtime follows the title's own memory and texture events
-rather than watching memory page by page. AMD FSR 4 / FSR 3.1 upscaling and
+Project ReVIve is a desktop launcher (revive.exe, built on Tauri 2 + WebView2)
+plus the ReVIve runtime (revive-runtime.exe), a GPL-3.0-or-later compatibility
+layer that runs a compatible Xbox Series dump natively on Windows. Title code
+executes natively on the CPU, and the runtime follows the title's own memory and
+texture events rather than watching memory page by page. AMD FSR 4 / FSR 3.1
+upscaling, live AMD FSR Ray Regeneration 1.2.1 (on RX 9000 RDNA 4 GPUs), and
 smooth FSR frame generation (presented on a dedicated swap-chain queue) use
-AMD's signed PC FidelityFX DLLs.
+AMD's signed PC FidelityFX DLLs. NVIDIA DLSS 4 (Super Resolution, Frame
+Generation, Transformer Ray Reconstruction) and Intel XeSS 3 (Super Resolution,
+XeFG, XeLL) can be installed with one click from the launcher.
 
 This package contains NO game files. You need your own complete dump (the
 folder with the title's main executable and its archives).
@@ -31,15 +34,19 @@ What you need
   recommended.
 - VRAM: Series X profile for 16 GB+ cards, Series S profile for 8-12 GB cards
   (selected automatically by the launcher).
-- About 6 GB free on C: for the pipeline cache in
-  %LOCALAPPDATA%\VictoryX\game\cache, and the game dump on an SSD.
-- Microsoft Visual C++ runtime DLLs and SDL3.dll (for Switch Pro, 8BitDo and
+- About 6 GB free on C: for the isolated pipeline and shader cache in
+  %LOCALAPPDATA%\ReVIve\cache (saves and settings live in
+  %LOCALAPPDATA%\ReVIve\data), and the game dump on an SSD.
+- Microsoft Visual C++ runtime DLLs, pinned DirectXShaderCompiler 1.8.2502
+  (dxc.exe, dxcompiler.dll, dxil.dll for ahead-of-time shader-pack compilation;
+  licence in LICENSE-DXC.txt), and SDL3.dll (for Switch Pro, 8BitDo and
   generic controllers; DualSense/DualShock 4 use ReVIve's native HID driver
-  for adaptive triggers, light bar and haptics) are included beside
+  for adaptive triggers, light bar, speaker and haptics) are included beside
   revive-runtime.exe.
 - Nothing extra for FSR: AMD's signed FidelityFX DLLs (AMD FSR SDK
-  {FFX_VERSION}) are included in the "fidelityfx" folder. They are AMD's
-  files, unchanged, under AMD's licence in
+  {FFX_VERSION}, including amd_fidelityfx_denoiser_dx12.dll for FSR Ray
+  Regeneration on RX 9000 GPUs) are included in the "fidelityfx" folder. They
+  are AMD's files, unchanged, under AMD's licence in
   fidelityfx\LICENSE-AMD-FidelityFX.md.
   Source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
 
@@ -47,25 +54,37 @@ What you need
 How to run
 ----------
 - If you installed via the .msi installer, start ReVIve from the "ReVIve"
-  Desktop or Start Menu shortcut. Installed over VictoryX, it replaces it:
-  your settings, saves and cache (%LOCALAPPDATA%\VictoryX) stay.
+  Desktop or Start Menu shortcut. Installed over an earlier VictoryX build, it
+  replaces it in place: ReVIve keeps its own isolated data, logs, backups, mods
+  and cache in %LOCALAPPDATA%\ReVIve\{data,cache,logs,backups,mods,sdk}, and on
+  first launch safely migrates earlier saves and any ReVIve-only revive-cache
+  from %LOCALAPPDATA%\VictoryX without touching shared files used by other
+  forks.
 - If you are using the portable .zip, extract all files together into a normal
   folder (do not run as administrator) and start revive.exe.
 1. On the first start, the walkthrough guides you to select your dump's main
    executable and optionally import saves/caches from an earlier install.
-2. On the Play page, pick ★ Best preset or Recommended for my PC if desired,
-   then press PLAY GAME.
-3. The first start compiles every pipeline once (a progress counter appears at
-   the top of the window while input is held): ~6-15 minutes depending on CPU
-   threads (about 6.5 minutes on a 16-thread CPU). Later starts take seconds.
-   Pipelines rebuild once after a GPU driver update or runtime shader change.
+2. On the Play or Settings page, tune settings for your PC (and optionally
+   install NVIDIA DLSS 4, Intel XeSS 3, or AMD AGS 6.3.1 with one click), then
+   press PLAY (or F5).
+3. The first start compiles every listed pipeline once (a progress counter
+   appears at the top of the window while input is held): ~6-15 minutes
+   depending on CPU threads (about 6.4 minutes on a 16-thread CPU), or you can
+   prepare pipelines offline before playing via Warm-up -> Prepare now. After
+   playing once, Warm-up -> AOT DXC Shader Pack can also compile the costliest
+   shaders ahead of time into shader-pack.bin using the bundled dxc.exe. Later
+   starts take seconds. Pipelines rebuild once after a GPU driver update or
+   runtime shader change.
 4. In game:
-   F10  ReVIve settings menu (picture, upscaler, frame generation, controls,
-        start options). Changes are saved for future sessions.
-   F9   Performance overlay (FPS, 1% / 0.1% lows, GPU, VRAM, RAM).
+   F10  ReVIve settings menu (picture, ultrawide output & HUD placement,
+        upscaler, DLSS Ray Reconstruction / FSR Ray Regeneration, frame
+        generation, controls, start options). Changes are saved for future
+        sessions.
+   F9   Performance HUD (FPS, 1% / 0.1% lows, frame-time graph, GPU, CPU, VRAM,
+        RAM; Shift+F9 cycles presets).
    Ray tracing is enabled automatically whenever the GPU supports it.
 5. Updates: the launcher checks GitHub Releases on startup and offers a
-   one-click UPDATE button whenever a newer .msi release is available.
+   one-click Install update button whenever a newer .msi release is available.
 
 
 Known issues in this build
@@ -78,9 +97,10 @@ Known issues in this build
 
 Reporting issues
 ----------------
-Use the launcher's "Fix Problems" -> "Zip logs for a report" button (it bundles
-your newest run logs and settings with your user and computer names removed),
-and include your CPU, GPU, RAM, driver version, and monitor resolution.
+Use the launcher's "Tools -> Crashes & logs -> Make a crash report" (or "Zip
+logs for a report") button — it bundles your newest run logs and settings from
+%LOCALAPPDATA%\ReVIve with your user and computer names removed — and include
+your CPU, GPU, RAM, driver version, and monitor resolution.
 
 
 Licence

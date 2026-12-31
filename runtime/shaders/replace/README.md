@@ -11,6 +11,10 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/vx
   "shader translated").
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
+- Programs without a loose `.dxil` file in `shader-replace/` can still be served from an ahead-of-time shader
+  pack (`shader-pack.bin`, magic `VICPACK1`, written by `revive-runtime.exe compile-shader-pack` and loaded via
+  `REVIVE_SHADER_PACK` in `crates/vx-gpu/src/shader_replace/pack.rs`); a file in `shader-replace/` always wins
+  over the pack.
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
 ## Descriptor heap layouts
@@ -34,8 +38,10 @@ interface and nothing else. So:
 - A program the translator refuses has no translation to take the interface from. Its replacement brings an
   `.interface` file, and the interface is made from the console layout and that file (below, "A program that
   does not translate"); without one the log says "shader replacement not used".
-- A replacement cannot bind something the translation does not, with one addition: the host structures a ray
-  query traces, which a declaration beside the replacement adds (below, "Ray tracing").
+- A replacement cannot bind something the translation does not, with two additions declared by sidecar files
+  beside the replacement: the host structures a ray query traces (`.views`, below, "Ray tracing"), and
+  promoted SM 6.6 root/table descriptors (`.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`, below, "Promoted SM 6.6
+  binding sidecars").
 - What the layer knows of the program's memory writes comes from the console code: write only where the
   console program writes.
 - No root signature in the HLSL (`[RootSignature(...)]`): a container with an `RTS0` part is refused.
@@ -166,6 +172,62 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters ("Ray tracing") |
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
+
+### Promoted SM 6.6 binding sidecars: `.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`
+
+When `REVIVE_PROMOTE_BINDINGS` is active (on by default), a replacement can bypass `t252`/`t253` indirection
+and bind promoted root CBVs, promoted root raw SRVs, and 1-DWORD descriptor-table SRVs/UAVs directly in SM 6.6,
+matching the translator's unified ABI planner. Because `PSV0` records only host registers (`b128+`, `t128+`,
+`space2`) and not which guest table entry fills each slot, every promoted register bound by `<hash>.<stage>.dxil`
+must be declared in sidecar files beside `<hash>.<stage>.hlsl` (`apps/victory/build.rs` copies them to
+`target/shader-replace/`, and `heap-2097152/` and `nvidia-od/` variants inherit them automatically):
+
+- **`<hash>.<stage>.cbvs`** (native root CBVs in `space1`, `b128+` / `PROMOTED_CBV_BASE = 128`):
+  one line per promoted CBV (`#` begins a comment), `<b_reg> <table_root_slot> <entry_index>` (decimal):
+  ```text
+  # b_reg  table_root_slot  entry
+  128 2 0
+  129 1 5
+  ```
+- **`<hash>.<stage>.srvs`** (native root raw `ByteAddressBuffer` SRVs in `space1`, `t128..t143` /
+  `PROMOTED_SRV_BASE = 128..144`, below `SLOT_RTAS = 248`):
+  requires one `shift <user_data_dword>` line (`< 32`, naming the `Other(267)` / `USER_PROMOTED_SRV_SHIFTS`
+  user-data dword that packs 2-bit 4-byte alignment biases starting at bit `2 * (t_reg - 128)`), plus one line
+  per promoted root SRV, `<t_reg> <table_root_slot> <entry_index> <max_bytes>` (`16..=65536`):
+  ```text
+  shift 15
+  128 0 50 552
+  129 0 55 1736
+  ```
+- **`<hash>.<stage>.tsrvs`** (Tier-3 1-DWORD descriptor-table SRVs in `space2` / `PROMOTED_TABLE_SRV_SPACE = 2`):
+  optional `shift <user_data_dword>` line (required when any entry uses `raw`, and must match `.srvs` when both
+  files declare `shift`; raw table-SRV 2-bit biases grow downward from bit 30, sharing bit pair
+  `2 * (15 - t_reg)` with `t<128 + (15 - t_reg)> space1`, so `raw` requires `t_reg < 16` and cannot collide
+  with that root SRV), followed by `<t_reg> <table_root_slot> <entry_index> <shape>` where `<shape>` is one of
+  `raw`, `buf`, `bufu`, `tex1d`, `tex1du`, `tex2d`, `tex2du`, `tex3d`, `tex3du`, `texcube`, `tex1darray`,
+  `tex2darray`, `tex2darrayu`:
+  ```text
+  0 0 86 raw
+  1 0 98 tex2d
+  2 0 158 tex2darray
+  ```
+  For pixel replacements whose contiguous `t0..t<N-1> space2` tables would exceed the pixel root-DWORD cap as
+  separate 1-DWORD tables, `shader_replace.rs` (`fit_pixel_sidecar_tables` / `lighting_layout`) bundles them
+  into a single descriptor range automatically.
+- **`<hash>.<stage>.tuavs`** (1-DWORD descriptor-table typed UAVs in `space2`, compute and pixel stages only,
+  at most 16 entries):
+  `<u_reg> <table_root_slot> <entry_index> <shape>` where `<shape>` is one of `buf`, `tex1d`, `tex1du`,
+  `tex2d`, `tex2du`, `tex3d`, `tex3du`, `tex1darray`, `tex2darray`, `tex2darrayu`:
+  ```text
+  0 1 11 tex2d
+  1 1 12 tex2d
+  ```
+
+Validation (`File::validate_sidecars` in `shader_replace.rs`): any promoted register present in `PSV0` without a
+matching sidecar entry (or, in bundled `shader-replace/`, any sidecar register absent from `PSV0` or differing
+from the compile-time `PROMOTIONS` table) refuses the replacement cleanly and falls back to the translator. When
+`REVIVE_PROMOTE_BINDINGS=0` disables binding promotion globally, replacements with promoted sidecars are skipped
+automatically in favour of the unpromoted translation.
 
 ### Immediate samplers: `s<n>, space0`
 
@@ -318,7 +380,15 @@ the reason above: do not.
 | `903776ba469c8bac.mesh`, `fe660f2d6d57de76.mesh` | plants' G-buffer, rigid and skinned | `gbuf_foliage_mesh_common.hlsli` |
 | `64ea0f3428db6a24.pixel`, `6539386abadf88c7.pixel` | prop foliage G-buffer | (each its own file) |
 
-Why, for all eight:
+> **Update (`64ea0f3428db6a24.pixel` & `6539386abadf88c7.pixel`):** Unlike the external unpromoted NVIDIA-only
+> files reviewed below, ReVIve now ships its own cross-vendor 100%-promoted SM 6.6 replacements for
+> `64ea0f3428db6a24.pixel` and `6539386abadf88c7.pixel` (`prop_foliage_gbuffer.hlsli`, alongside
+> `43e24028d4a1faef.pixel`, `2edbd011d7110758.pixel`, and `9f14b72117e2abec.pixel`) with explicit
+> `.cbvs`/`.srvs`/`.tsrvs` sidecars in `PROMOTIONS` and no card-specific `USER_ZERO` dword assumptions, and
+> removed those three pixel shaders from `RETIRED`. The six mesh programs below remain uncarried (and
+> `a6a6702e5c2a8ba9.mesh` remains in `RETIRED`).
+
+Why those external files were not carried as written:
 
 - Each reads the host's zero at user-data dword 17 (`ud[4].y`) and adds it to its rows. Here the zero is
   declared on NVIDIA only; on AMD and Intel the replaced program's interface is 16 dwords ("The host's dwords
@@ -341,9 +411,10 @@ constants), which leaves the other three reasons and brings back the constant ro
 
 ## Compiling
 
-The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations
-and `.interface` files there (`apps/victory/build.rs`, which says when a file is compiled and with which
-dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
+The program's build compiles this folder into `target/shader-replace/` and copies the `.views`, `.interface`,
+and promoted binding (`.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`) declarations there (`apps/victory/build.rs`, which
+says when a file is compiled and with which dxc and flags), so `cargo build` of the program is enough and a
+file that fails fails the build. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
 reflection stripped). A container compiled without

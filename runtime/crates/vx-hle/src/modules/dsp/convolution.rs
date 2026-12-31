@@ -122,9 +122,7 @@ unsafe fn cmul_first_avx512(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn cmul_acc_avx512(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
-    use std::arch::x86_64::{
-        _mm512_fmadd_ps, _mm512_fnmadd_ps, _mm512_load_ps, _mm512_store_ps,
-    };
+    use std::arch::x86_64::{_mm512_fmadd_ps, _mm512_fnmadd_ps, _mm512_load_ps, _mm512_store_ps};
     const _: () = assert!(HALF_BINS.is_multiple_of(16));
     let mut b = 0;
     while b < HALF_BINS {
@@ -668,6 +666,7 @@ mod tests {
             let mut ref_out = vec![0.0f32; BLOCK_SIZE];
             let mut out = vec![0.0f32; BLOCK_SIZE];
 
+            let mut worst = 0.0f32;
             for block in 0..blocks {
                 match block {
                     0 => {
@@ -710,12 +709,15 @@ mod tests {
                     .zip(out.iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
+                assert!(out.iter().all(|v| v.is_finite()));
+                worst = worst.max(max_err);
                 let peak = ref_out.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
                 assert!(
-                    max_err / peak < 1e-4,
+                    max_err < 1e-5 && max_err / peak < 1e-4,
                     "{num_partitions} partitions: {max_err} against {peak} (block {block})"
                 );
             }
+            eprintln!("{num_partitions} partitions max absolute error {worst:e}");
         }
     }
 
@@ -735,7 +737,7 @@ mod tests {
             let err_re = (re[i] * inv_n - orig_re[i]).abs();
             let err_im = (im[i] * inv_n - orig_im[i]).abs();
             assert!(
-                err_re < 1e-4 && err_im < 1e-4,
+                err_re < 1e-5 && err_im < 1e-5,
                 "ref_fft roundtrip mismatch at {i}: {err_re}, {err_im}"
             );
         }
@@ -789,7 +791,7 @@ mod tests {
                 let gain = 0.5 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
                 let expected = x_re[BLOCK_SIZE + i] * IFFT_SCALE * gain;
                 assert!(
-                    (sample - expected).abs() < 1e-4,
+                    (sample - expected).abs() < 1e-5,
                     "step {step} sample {i}: got {sample}, expected {expected}"
                 );
             }
@@ -843,7 +845,7 @@ mod tests {
                 .fold(0.0f32, f32::max);
             let peak = ref_out.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
             assert!(
-                max_err / peak < 1e-4,
+                max_err < 1e-5 && max_err / peak < 1e-4,
                 "NaN recovery mismatch (partitions={num_partitions}): {max_err} against {peak}"
             );
         }
@@ -871,7 +873,7 @@ mod tests {
             let ir = make_random_ir(num_partitions, 0xBEEF_0000 + num_partitions as u64);
             let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
             let mut ref_conv = ReferenceConvolution::new(&ir);
-            let mut scalar_conv = ConvolutionState::from_desc(&desc).unwrap();
+            let mut real_conv = ConvolutionState::from_desc(&desc).unwrap();
 
             let iters = match num_partitions {
                 1 => 20_000,
@@ -881,11 +883,11 @@ mod tests {
 
             for _ in 0..200 {
                 ref_conv.process(&input, &mut output, gains);
-                scalar_conv.process(&input, &mut output, gains);
+                real_conv.process(&input, &mut output, gains);
             }
 
             let mut ref_rounds = [0.0f64; ROUNDS];
-            let mut scalar_rounds = [0.0f64; ROUNDS];
+            let mut real_rounds = [0.0f64; ROUNDS];
 
             for round in 0..ROUNDS {
                 let t0 = std::time::Instant::now();
@@ -897,25 +899,25 @@ mod tests {
 
                 let t1 = std::time::Instant::now();
                 for _ in 0..iters {
-                    scalar_conv.process(std::hint::black_box(&input), &mut output, gains);
+                    real_conv.process(std::hint::black_box(&input), &mut output, gains);
                     std::hint::black_box(output[0]);
                 }
-                let scalar_us = t1.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+                let real_us = t1.elapsed().as_secs_f64() * 1e6 / (iters as f64);
 
                 ref_rounds[round] = ref_us;
-                scalar_rounds[round] = scalar_us;
+                real_rounds[round] = real_us;
                 eprintln!(
-                    "partitions={num_partitions:2} round {}/{ROUNDS}: main_ref={ref_us:6.2} us/blk, scalar_r2c={scalar_us:6.2} us/blk ({:.2}x)",
+                    "partitions={num_partitions:2} round {}/{ROUNDS}: main_ref={ref_us:6.2} us/blk, real_r2c={real_us:6.2} us/blk ({:.2}x)",
                     round + 1,
-                    ref_us / scalar_us
+                    ref_us / real_us
                 );
             }
 
             let ref_med = median5(ref_rounds);
-            let scalar_med = median5(scalar_rounds);
+            let real_med = median5(real_rounds);
             eprintln!(
-                "partitions={num_partitions:2} median ({ROUNDS} alternating rounds): main_ref={ref_med:6.2} us/blk, scalar_r2c={scalar_med:6.2} us/blk (speedup={:.2}x)",
-                ref_med / scalar_med
+                "partitions={num_partitions:2} median ({ROUNDS} alternating rounds): main_ref={ref_med:6.2} us/blk, real_r2c={real_med:6.2} us/blk (speedup={:.2}x)",
+                ref_med / real_med
             );
         }
     }

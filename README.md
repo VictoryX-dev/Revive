@@ -44,7 +44,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 > - **Launch bar:** **PLAY / CLOSE GAME** (F5). When the game can't start, it says why in plain words and offers **Fix it**.
 > - **Your game's own artwork:** the Play page shows the game's banner and icon, and a blurred, darkened copy behind the page. They are read at run time from your own game folder (`MicrosoftGame.Config`); ReVIve ships no game art.
 > - **Key bindings:** a graphical editor for `controls.ini`, with an on-screen keyboard and mouse. Click a slot and press a key or mouse button. Conflicts can be swapped or kept, and there are Classic PC / Modern PC / Custom profiles. A **Mouse & sensitivity** tab has look and aiming speed, invert, mouse camera mode, keyboard driving and a live preview.
-> - **Also in the launcher:** mods on/off and drag & drop to add one, automatic save backups before every launch, settings export/import, run history and a log viewer, and a crash report zip.
+> - **Also in the launcher:** Warm-up offline pipeline preparation (`prepare-pipelines`) and one-click **AOT DXC Shader Pack** (`shader-pack.bin`) builder, one-click SHA-256-verified vendor SDK & DXC `1.8.2502` installers (`Settings → Upscaling & frames` / `Warm-up`: NVIDIA DLSS 4, Intel XeSS 3, AMD FidelityFX 2.4.0, AMD AGS 6.3.1, Microsoft D3D12 Agility SDK 1.620.2, SDL3 3.4.22, DXC 1.8.2502), one-click NVIDIA `2048 MiB` shader heap + isolated unlimited DXCache setup (`--isolate-dxcache`), mods on/off and drag & drop (`%LOCALAPPDATA%\ReVIve\mods`), automatic save backups before every launch (`%LOCALAPPDATA%\ReVIve\backups`), settings export/import, run history and a log viewer (`%LOCALAPPDATA%\ReVIve\logs`), and an anonymized crash report zip.
 > - **Looks:** a slate canvas, Alizarin Cherry accents and frosted glass panels, with the emblem in the sidebar. Animations pause while the game runs, so the launcher costs nothing in game.
 > - **Older installs:** a `victoryx.exe` left in the install folder now opens the new launcher too.
 > - **Requirement:** the launcher needs the Microsoft Edge WebView2 runtime. It is built into Windows 11; if it is missing, the launcher says so and links to Microsoft's download page.
@@ -58,7 +58,13 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 > **Fewer streaming hitches:** 🟢 texture and buffer uploads on the copy queue no longer wait behind the host queues' work by default (`REVIVE_PIECES_COPY_UNORDERED=0` restores the ordering). In A/B runs on the reference system this gave 8–12% higher average frame rates and cut the total hitch time of the benchmark route from about 3.6 s to 0.6 s.
 
-> **VictoryX is now Project ReVIve:** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. Your saves and settings stay shared in `%LOCALAPPDATA%\VictoryX\game\data`, ReVIve isolates its shader and pipeline cache to `%LOCALAPPDATA%\VictoryX\game\revive-cache` so other forks never contaminate it, every `REVIVE_*` switch keeps working, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
+> **Native ray-traced reflection denoisers, XeSS 3, ultrawide & AOT DXC shader packs:**
+> - 🟢 **AMD FSR Ray Regeneration 1.2.1:** Native `amd_fidelityfx_denoiser_dx12.dll` (FidelityFX SDK 2.4.0, `ray_regeneration` / `REVIVE_FSR_RR`) on AMD Radeon RX 9000 (RDNA 4) GPUs, bypassing the console spatial/temporal reflection pre-blur with 1-spp specular passthrough (`REVIVE_RR_BYPASS_DENOISER`) while preserving water and translucent reflections — verified live in gameplay on RX 9070 XT at 2560×1440 FSR Quality (60 FPS).
+> - 🔵 **NVIDIA DLSS 4 Transformer Ray Reconstruction:** Native `nvngx_dlssd.dll` (**Preset E** by default on `v310+`, `ray_reconstruction` / `REVIVE_RR`) with synthesized virtual reflected-point `SpecularMvec` (`RG16_FLOAT`) and tracked specular hit distances across all reflection trace variants.
+> - **Upscalers & frame generation:** AMD FSR 4 (RX 9000) / FSR 3.1 + FSR FG, NVIDIA DLSS SR + DLSS FG (2×–6× with MFG unlocker), Intel **XeSS 3** Super Resolution + **XeFG** (2×–4×) + **XeLL** (`REVIVE_XESS_PATH`), DittoSR, MVFG, camera-cut temporal resets (`REVIVE_CAMERA_CUT_RESET`), and **ultrawide output unlock** (`2560x1080`, `3440x1440`, `3840x1600`, `3840x1080`, `5120x1440`, `5120x2160`, `7680x2160`) with centered/edge HUD placement & scale and live EV exposure offset.
+> - 🔵 **AOT DXC Shader Pack (`VICPACK1` / `shader-pack.bin`):** Structured SM 6.6 HLSL ahead-of-time transpiler across `cs_6_6`, `ps_6_6`, `vs_6_6`, and `ms_6_6` (`revive-runtime.exe compile-shader-pack`, `REVIVE_SHADER_PACK`) with LZ4 + BLAKE3 verification, Warm-up one-click compilation, and bundled/one-click pinned DXC `1.8.2502` (`dxc.exe` + `dxcompiler.dll` + `dxil.dll`), alongside 100%-promoted SM 6.6 console-exact HLSL replacements (`.cbvs`/`.srvs`/`.tsrvs`/`.tuavs` sidecars).
+
+> **VictoryX is now Project ReVIve (isolated `%LOCALAPPDATA%\ReVIve` folders):** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. User data and caches now live in isolated **`%LOCALAPPDATA%\ReVIve\data`** (`REVIVE_DATA_DIR`), **`%LOCALAPPDATA%\ReVIve\cache`** (`REVIVE_CACHE_DIR`), **`%LOCALAPPDATA%\ReVIve\logs`**, **`%LOCALAPPDATA%\ReVIve\backups`**, **`%LOCALAPPDATA%\ReVIve\mods`**, and **`%LOCALAPPDATA%\ReVIve\sdk\{dlss,xess,fidelityfx,ags,dxc}`** folders so other forks never overwrite `settings.ini` or contaminate caches. On first startup, ReVIve performs a safe one-way migration from `%LOCALAPPDATA%\VictoryX` (moving any ReVIve-only `revive-cache`, copying `saves\` & `storage\`, upgrading `launcher.toml`, and automatically backing up unstamped foreign/copied `settings.ini` files to `settings.before-revive.bak` before seeding clean per-GPU defaults stamped `; Project ReVIve settings (schema = 1)`). Legacy `VICTORYX_*` environment variables fall back automatically to `REVIVE_*`, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
 
 > **New performance HUD (F9):** the in-game panel rebuilt in the same black-and-red look, with presets (minimal, compact, standard, detailed, benchmark, custom; Shift+F9 cycles them), nine screen positions with offset and scale, themes, a frame-time bar graph that marks hitches, hitches per minute, frame-pacing quality, memory changes over the last minute and warning badges (VRAM near budget, pipelines compiling). Every option is in F10 and in the launcher's Game settings.
 
@@ -67,9 +73,11 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 > **Standard Windows Installer (`.msi`) & automatic builds:** Releases now ship as a native Windows Installer (**`ReVIve-AMD-….msi`**) alongside a portable ZIP. Every merge to `main` publishes a `dev-…` pre-release automatically on [Releases](https://github.com/VictoryX-dev/Revive/releases), and the launcher's **Update** button downloads and installs newer `.msi` builds in place.
 
 > **Under-the-hood runtime upgrades:**
-> - **Packed LZ4 pipeline blob cache:** Cached PSO blobs are LZ4-compressed (`VICBLOB2`) and stored in an append-only data/index pack container (`pack.rs`), cutting cache size and warm-up I/O.
-> - **Windows 11 `IoRing` DirectStorage & `libdeflate`:** Concurrent archive reads use Windows 11 `IoRing` (with `OVERLAPPED` fallback) and SIMD `libdeflate` decompression and CRC-32.
-> - **Low-overhead GPU & CPU hot paths:** 3-level 64 KiB page-indexed metadata tables (`watch`/`titleviews`), `WaitOnAddress` atomic waits, stack-allocated `SmallVec` range/barrier lists, `x86-64-v3` (AVX2/FMA/BMI2) codegen, AVX-512BW fast paths, `FxHashMap`, `XXH3-128` transient checksums, and texture-streaming pacing improvements.
+> - **Subrender Dynamic LPT scheduler & recording workers:** Expands recording threads (`5 → 6..8`, `REVIVE_SUBRENDER_WORKERS`) with a Dynamic LPT render-phase scheduler, 4-way Phase 1 Lighting split, and 2-way Phase 11 split (`REVIVE_PHASE_SPLIT`).
+> - **Native SIMD engine hooks & Intel CPU fast paths:** Bit-exact AVX-512 / AVX2 software occlusion tile rasterizer (`REVIVE_OCCLUSION_RASTER`), unmasked SIMD batch-list sentinel fills (`REVIVE_BATCH_LIST_FILL`), native large-object `CLZERO` clearing on non-`CLZERO` CPUs (`REVIVE_NATIVE_CLEARING`), atomic SSE4a `insertq` native SSE2 JIT thunks (`REVIVE_PATCH_INSERTQ`), atomic `MONITORX`/`MWAITX` in-place patching (`REVIVE_PATCH_MWAITX`), AVX2 texture tiling/detiling & DSP convolution (`REVIVE_INTEL_SIMD`), and `WaitOnAddress` render-fence parking (`REVIVE_FENCE_POLL_SLEEP`).
+> - **Resizable BAR, D3D12 coalescing & VRAM stability:** Direct CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer objects (`REVIVE_REBAR_OBJECTS` with AVX2 64-byte dirty-line diffing on `>= 11 GiB` discrete GPUs) + opt-in NVIDIA NVAPI CVV (`REVIVE_CVV`), monotonic queue-wait deduplication & prelude folding (`REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS`), hardware depth-twin predication & full-overwrite elision (`REVIVE_TWIN_PREDICATE`, `REVIVE_TWIN_OVERWRITE_SKIP`), split placed alias-pool heaps (`REVIVE_ALIAS_HEAP_MAX_MB`), adaptive distance-band VRAM mip streaming (`REVIVE_VRAM_ADAPTIVE`), cross-block VGPR rematerialization (`REVIVE_CROSS_BLOCK_REMAT`), and native **AMD AGS 6.3.1** device creation (`REVIVE_AMD_AGS`).
+> - **Packed LZ4 pipeline blob cache & AOT shader packs:** Cached PSO blobs are LZ4-compressed (`VICBLOB2`) in an append-only data/index pack container (`blobs/pack.rs`), paired with offline `prepare-pipelines` and `VICPACK1` AOT DXC shader packs (`shader-pack.bin`).
+> - **Registered Windows 11 `IoRing` DirectStorage & `libdeflate`:** Concurrent archive reads use registered 8 MiB `IoRing` worker buffers (`REVIVE_DSTORAGE_IORING_REG`, `OVERLAPPED` fallback), a 2-hit `ZLIB` inflate cache admission filter (`REVIVE_INFLATE_ADMISSION`), and SIMD `libdeflate` decompression and CRC-32.
 > - **Input:** keyboard and mouse with a graphical key-binding editor in the launcher, and DualSense adaptive triggers, light bar and haptics coexisting cleanly with `SDL3.dll` for Switch Pro, 8BitDo and generic gamepads.
 
 ### How we label claims
@@ -92,7 +100,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | **GPU** | Direct3D 12 with **Shader Model 6.6** and **mesh shaders** (DXR 1.1 for ray tracing) |
 | **RAM** | 16 GB minimum (with SSD page file enabled); **32 GB** recommended |
 | **VRAM** | 16 GB+ for Series X profile; 8–12 GB for Series S profile (auto-selected by the launcher) |
-| **Storage** | Game dump on an SSD + ~6 GB free on `C:` for `%LOCALAPPDATA%\VictoryX\game\revive-cache` |
+| **Storage** | Game dump on an SSD + ~6 GB free on `C:` for `%LOCALAPPDATA%\ReVIve\cache` (saves & settings live in `%LOCALAPPDATA%\ReVIve\data`) |
 | **Launcher** | Microsoft Edge WebView2 runtime (built into Windows 11; on Windows 10 the launcher links to the download if it is missing) |
 
 ### Install steps
@@ -105,7 +113,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 ### Automatic updates & uninstall
 
 - **In-launcher updates:** On startup, the launcher checks GitHub Releases for a newer `.msi` build. When one is available, **Install update** appears in the top bar and in the sidebar status panel: one click downloads the `.msi`, closes the launcher, runs Windows Installer in place (preserving your chosen install folder, settings, saves and shader cache), and reopens ReVIve automatically.
-- **Clean uninstall:** Open **Windows Settings → Apps → Installed apps → ReVIve → Uninstall** (or run `msiexec /x`). Program files and shortcuts are removed cleanly; your saves, settings, logs and shader cache in `%LOCALAPPDATA%\VictoryX` are kept for future installs unless you delete that folder yourself.
+- **Clean uninstall:** Open **Windows Settings → Apps → Installed apps → ReVIve → Uninstall** (or run `msiexec /x`). Program files and shortcuts are removed cleanly; your saves, settings, logs and shader cache in `%LOCALAPPDATA%\ReVIve` are kept for future installs unless you delete that folder yourself.
 
 > **Note:** Saves from builds before `2026.12.06-r4` do not load in the current runtime core.
 
@@ -116,16 +124,17 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | Native x86-64 execution | 🟢 Functional in tested workloads (`x86-64-v3`, AVX-512BW fast paths) |
 | Direct3D 12 translation | 🟢 Functional, hardware ray tracing (DXR 1.1) included |
 | Xbox Series X & Series S profiles | 🟢 Both run; launcher selects profile and stream budget by VRAM |
-| Pipeline compilation & cache | 🟢 Every pipeline warmed at start-up; packed LZ4 blob container (`VICBLOB2`), zero in-world compile stalls |
-| Upscaling & frame generation | 🟢 AMD FSR 4 (RX 9000) / FSR 3.1, smooth FSR frame generation on a dedicated present queue; NVIDIA DLSS on NVIDIA GPUs (DLLs not included) |
-| Storage & decompression | 🟢 Windows 11 `IoRing` async DirectStorage (`OVERLAPPED` fallback) + SIMD `libdeflate` |
+| Pipeline compilation & cache | 🟢 Start-up & offline (`prepare-pipelines`) warm-up, packed LZ4 blob container (`VICBLOB2`), zero in-world compile stalls; 🔵 AOT DXC shader pack (`VICPACK1` / `shader-pack.bin`) & 100%-promoted SM 6.6 HLSL replacements |
+| Upscaling, denoisers & frame generation | 🟢 AMD FSR 4 (RX 9000) / FSR 3.1, live **AMD FSR Ray Regeneration 1.2.1** (RX 9000), smooth FG on a dedicated present queue; 🔵 NVIDIA DLSS SR/FG & **DLSS 4 Transformer Ray Reconstruction** (Preset E), Intel **XeSS 3 + XeFG (2×–4×) + XeLL**, DittoSR, MVFG (one-click SHA-256 SDK installers) |
+| Engine hooks, ReBAR & GPU optimization | 🔵 Subrender Dynamic LPT scheduler (`6..8` workers, 4-way Lighting & 2-way Phase 11 splits), ReBAR `GPU_UPLOAD` (`REVIVE_REBAR_OBJECTS`) & NVAPI CVV, AVX-512/AVX2 occlusion rasterizer, depth-twin predication/overwrite elision, AMD AGS 6.3.1, ultrawide unlock (`2560x1080`–`7680x2160`) |
+| Storage & decompression | 🟢 Windows 11 `IoRing` async DirectStorage (`OVERLAPPED` fallback) + SIMD `libdeflate`; 🔵 registered 8 MiB `IoRing` buffers & 2-hit inflate cache admission |
 | Installer & updates | 🟢 Native Windows Installer (`.msi`) with shortcuts, Apps integration, `msiexec` CLI support and in-launcher GitHub updates |
-| Desktop launcher | 🟢 Web launcher (`revive.exe`): your game's artwork, PLAY / CLOSE GAME with Fix it, Quality and Performance profiles, Set up for this PC, graphical key bindings, mods, save backups, Fix problems, anonymized report zip, full game settings |
-| In-game UI (F10 & F9) | 🟢 F10 settings menu and F9 performance overlay |
-| Input | 🟢 Remappable keyboard & mouse, DualSense/DualShock 4 (USB & Bluetooth, adaptive triggers, light bar, haptics), Xbox & SDL3 gamepads |
-| Traversal frame pacing | 🟡 Improved significantly; short hitches remain when streaming into unloaded areas |
-| Intel CPUs | 🟡 Console AMD-only instructions emulated (`console_insn.rs` / `crash.rs`); wider validation needed |
-| NVIDIA & Intel GPUs | ⚪ Wider hardware validation needed |
+| Desktop launcher | 🟢 Web launcher (`revive.exe`): Nordic Slate & Cherry UI, your game's artwork, PLAY / CLOSE GAME with Fix it, Warm-up offline preparation & AOT shader pack builder, one-click vendor SDK & DXC 1.8.2502 installers, graphical key bindings, isolated `%LOCALAPPDATA%\ReVIve` data/cache & `settings.ini` guard |
+| In-game UI (F10 & F9) | 🟢 F10 settings menu and customizable F9 performance HUD |
+| Input | 🟢 Remappable keyboard & mouse, DualSense/DualShock 4 (USB & Bluetooth, adaptive triggers, light bar, speaker & haptics), Xbox & SDL3 gamepads |
+| Traversal frame pacing | 🟡 Improved significantly (`REVIVE_PIECES_COPY_UNORDERED`, adaptive VRAM mip streaming); short hitches remain when streaming into unloaded areas |
+| Intel CPUs | 🟡 Native `CLZERO` clearing, atomic SSE4a `insertq` native SSE2 thunks, in-place `MWAITX` patching, AVX2 tiling/DSP SIMD, and Arrow Lake hybrid P+E scheduling implemented; wider gameplay validation needed |
+| NVIDIA & Intel GPUs | ⚪ NVIDIA 2048 MiB shader heap + isolated DXCache (`nv-profile`), `SPLIT_MAD`, `CLAMP_INDIRECT`, DLSS 4 RR, and XeSS 3 / XeFG implemented; wider hardware gameplay validation needed |
 
 ## Performance
 
@@ -157,7 +166,8 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 - **Progress vs earlier builds (same scenes, same settings):** `38.4 FPS` in r6 vs `36.1 FPS` in r5 (longest driving/flying frames down from 100–275 ms to 40–90 ms), `35.2 FPS` in r4, and **7–19 FPS** on the pre-r4 runtime core.
 - **Smooth frame generation (post-r8 development builds, FSR FG 2×, 7-scene benchmark):** dedicated swap-chain present queue raised 1% lows from **~20 FPS to 28–33 FPS standing**, **17 → 26–29 FPS driving**, and **18 → 37–43 FPS in the city**.
-- **First-start pipeline compile:** **6.4 minutes** from an empty cache (~76,000 pipelines) on the 16-thread reference system (down from 14.7 minutes before parallel start-up warming).
+- **Live AMD FSR Ray Regeneration 1.2.1 (`REVIVE_FSR_RR=1`, post-r8 development builds):** verified live in gameplay on the reference RX 9070 XT at 2560×1440 FSR Quality (60 FPS) with 1-spp reflection passthrough bypassing console spatial/temporal pre-blur while preserving water and translucent reflections.
+- **First-start pipeline compile:** **6.4 minutes** from an empty cache (~76,000 pipelines) on the 16-thread reference system (down from 14.7 minutes before parallel start-up warming), or prepared ahead of launch via **Warm-up → Prepare now** (`revive-runtime.exe prepare-pipelines`).
 
 ### Picture presets at 2560×1440 (warm runs, mean of the seven scenes, FG off baseline)
 
@@ -181,14 +191,14 @@ The launcher's **★ Best preset** selects FSR Ultra Quality (DLSS on NVIDIA), s
 
 ```mermaid
 flowchart TD
-    L["revive.exe (Desktop Launcher)"] --> A["Compatible x86-64 Title Code"]
-    A --> B["vx-loader (Map, Bind, TLS, Hooks, Crash Handler, CPU Insn Emulation)"]
-    B --> C["vx-hle (Console OS, Memory, Files, IoRing DirectStorage, Input/SDL3, Audio, F10 Menu)"]
-    C --> D["vx-gpu (D3D12.X Translation)"]
-    D --> E["Title Memory Events: Heap Feed, Texture Events, Pager, 3-Level Page Tables"]
-    D --> F["Pipelines: Packed LZ4 Blob Cache, Start-up Warming"]
-    D --> G["Ray Tracing, FSR/DLSS, Dedicated Present Queue FG, F9 Overlay"]
-    D --> H["vx-shader (Console Shaders → Host DXIL) + Replacement Shaders"]
+    L["revive.exe (Web-UI Desktop Launcher, Tauri 2 + WebView2)"] --> A["Compatible x86-64 Title Code"]
+    A --> B["vx-loader (Map, Bind, TLS, Subrender LPT Hooks, SIMD Hooks, Intel Thunks/Patchers)"]
+    B --> C["vx-hle (Console OS, Memory, Files, Registered IoRing DirectStorage, Input/SDL3, Audio, F10 Menu)"]
+    C --> D["vx-gpu (D3D12.X Translation & AMD AGS 6.3.1)"]
+    D --> E["Title Memory Events: Heap Feed, ReBAR GPU_UPLOAD / CVV, Texture Events, Pager, 3-Level Page Tables"]
+    D --> F["Pipelines: Packed LZ4 Blob Cache, Offline Prep & VICPACK1 AOT DXC Shader Pack"]
+    D --> G["Ray Tracing, FSR 4/3.1 + Ray Regeneration, DLSS 4 + Ray Reconstruction, XeSS 3/XeFG, Present Queue FG, F9 HUD"]
+    D --> H["vx-shader (Console Shaders → Host DXIL & SM 6.6 HLSL AOT) + Promoted SM 6.6 Replacement Shaders"]
     E --> I["Host Direct3D 12 Device"]
     F --> I
     G --> I
@@ -198,7 +208,7 @@ flowchart TD
 
 No game files are ever stored in this repository. The runtime refuses to write game-derived data inside the source tree (`runtime/crates/vx-core/src/policy.rs`), and CI scans every change for restricted content ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
 
-The codebase is split into two independent Cargo workspaces plus the WiX MSI project:
+The codebase is split into three independent Cargo workspaces plus the WiX MSI project:
 - **`runtime/`**: ten `vx-*` library crates and the `victory` front end (`revive-runtime.exe`), plus `shaders/replace/`, `locales/`, and `runtime/docs/`.
 - **`launcher-web/`**: the desktop launcher the releases ship as `revive.exe` (Tauri 2, WebView2). It compiles `launcher/`'s logic modules; see [launcher-web/CONTRACT.md](launcher-web/CONTRACT.md).
 - **`launcher/`**: the launcher logic both front ends share, and the egui front end (`eframe`/`egui`), kept as a fallback and no longer shipped.
@@ -218,8 +228,10 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for full details.
 - [x] Redesigned black/red/white launcher: game poster, Best preset, Recommended for my PC, Fix Problems, report zip
 - [x] Native Windows Installer (`.msi`) and automatic in-launcher GitHub updates
 - [x] Automated development pre-releases on every merge to `main`
-- [x] Web-UI launcher shipped as `revive.exe` (Tauri 2): Nordic Slate & Cherry design, your game's own artwork, graphical key bindings
-- [x] Modern F9 performance HUD and F10 menu look
+- [x] Web-UI launcher shipped as `revive.exe` (Tauri 2): Nordic Slate & Cherry design, your game's own artwork, graphical key bindings, isolated `%LOCALAPPDATA%\ReVIve` folders, one-click vendor SDK & DXC 1.8.2502 installers
+- [x] Modern F9 performance HUD, F10 menu look, and ultrawide output unlock (`2560x1080`–`7680x2160`)
+- [x] Live AMD FSR Ray Regeneration 1.2.1 (RDNA 4), NVIDIA DLSS 4 Transformer Ray Reconstruction, and Intel XeSS 3 / XeFG / XeLL
+- [x] Offline pipeline preparation (`prepare-pipelines`), AOT DXC shader pack (`VICPACK1` / `shader-pack.bin`), 100%-promoted SM 6.6 HLSL replacements, Subrender Dynamic LPT scheduler (`6..8` workers), ReBAR `GPU_UPLOAD`, and native SIMD/Intel CPU fast paths
 - [ ] Fewer traversal streaming hitches (copy-queue ordering off by default is a first step)
 - [ ] Validation on NVIDIA GPUs and Intel CPUs
 - [ ] Automated GPU hardware regression fixtures
@@ -316,7 +328,7 @@ Run local CI checks before opening a pull request:
 - **Development builds (`dev-…`)** are built and published automatically on [Releases](https://github.com/VictoryX-dev/Revive/releases) for every merge to `main` after CI passes, carrying the `.msi` installer, portable `.zip`, diagnostic `.zip`, and SHA-256 checksums.
 - **Stable releases (`vX.Y.Z`)** remain under manual maintainer approval after verification.
 - Each release ships a **`ReVIve-AMD-….msi`** (standard per-user Windows Installer with Desktop/Start Menu shortcuts, Windows Apps integration, and in-launcher self-updates) and a portable **`.zip`**.
-- Release packages include AMD FidelityFX SDK 2.4.0 DLLs, Microsoft D3D12 Agility SDK 1.620.2, SDL3 3.4.22, the Visual C++ runtime, and the compiled replacement shaders (built with pinned DXC 1.8.2502), together with their licences, notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and exact source archive (`source-<commit>.zip`). Third-party binaries are never committed to Git.
+- Release packages include AMD FidelityFX SDK 2.4.0 DLLs (upscaler, frame generation, loader, and Ray Regeneration denoiser), Microsoft D3D12 Agility SDK 1.620.2, SDL3 3.4.22, pinned Microsoft DirectXShaderCompiler 1.8.2502 (`dxc.exe`, `dxcompiler.dll`, `dxil.dll`), the Visual C++ runtime, and the compiled replacement shaders (with promoted SM 6.6 binding sidecars), together with their licences, notices ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and exact source archive (`source-<commit>.zip`). Optional vendor SDKs not bundled in the installer (NVIDIA DLSS 4, Intel XeSS 3, AMD AGS 6.3.1) can be installed with one click in the launcher (SHA-256 verified). Third-party binaries are never committed to Git.
 
 ## Acknowledgements
 

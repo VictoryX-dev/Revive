@@ -41,7 +41,7 @@ need pipelines that were absent from the recording.
 
 ## 2. The benchmark harness (`REVIVE_BENCH`)
 
-The harness is described in full in [runtime/docs/benchmark-harness.md](../runtime/docs/benchmark-harness.md). With `REVIVE_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`) the runtime:
+The harness is described in full in [runtime/docs/benchmark-harness.md](../runtime/docs/benchmark-harness.md). With `REVIVE_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`, `builtin:spikes`) the runtime:
 
 1. waits for the player to be in the world (pressing through the menus; time while pipelines are still being made is not counted), then lets the camera settle;
 2. locks time of day and weather;
@@ -56,7 +56,7 @@ BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_m
 
 `frames` counts the title's own frames (with frame generation, generated frames are not counted). `avg_fps` is 1000 / mean frame time; `low1_fps` and `low01_fps` are 1000 / mean of the slowest 1% and 0.1%; percentiles are nearest-rank.
 
-- **Bookmarks:** `REVIVE_BENCH_COORDS=1` logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on **Ctrl+F11**.
+- **Bookmarks:** `REVIVE_BENCH_COORDS=1` logs the player's position every 5 s and appends a `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on **Ctrl+F11** (`vx-hle/src/bench.rs` keeps this shared bookmark path so spot lists work interchangeably across forks, while ReVIve's runtime data and cache stay isolated in `%LOCALAPPDATA%\ReVIve\{data,cache}`).
 - **Ray tracing on and off:** `REVIVE_RT=0` turns host ray tracing off for comparison.
 - **No cap:** the launcher sets `REVIVE_FRAME_RATE=60` by default; add `REVIVE_FRAME_RATE=1000` as a test switch for uncapped numbers.
 - With both harness variables unset, nothing of the harness runs and the title is not patched for it.
@@ -83,7 +83,7 @@ alone.
 
 ## 3. The reference result
 
-🟢 **Confirmed in gameplay**, build `2026.12.08-r6` (mean of two runs): Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on, no frame generation, uncapped. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **38.4 FPS average** (`2026.12.07-r5`: 36.1; `2026.12.06-r4`: 35.2). On post-r8 builds with FSR frame generation 2× and the dedicated swap-chain present queue (`REVIVE_PRESENT_QUEUE`), 1% lows across the seven scenes improved from ~20 FPS to 28–43 FPS. The full tables are in [README.md](../README.md#performance).
+🟢 **Confirmed in gameplay**, build `2026.12.08-r6` (mean of two runs): Ryzen 7 7800X3D, RX 9070 XT 16 GB, 32 GB RAM, Windows 11, Series X profile, 3840×2160 output, FSR 4 Quality, ray tracing on, no frame generation, uncapped. Seven fixed scenes (standing, shooting, driving, flying), started through the launcher: **38.4 FPS average** (`2026.12.07-r5`: 36.1; `2026.12.06-r4`: 35.2). On post-r8 builds with FSR frame generation 2× and the dedicated swap-chain present queue (`REVIVE_PRESENT_QUEUE`), 1% lows across the seven scenes improved from ~20 FPS to 28–43 FPS, and native **AMD FSR Ray Regeneration 1.2.1** (`REVIVE_FSR_RR=1`) has been verified live in gameplay on the RX 9070 XT at 2560×1440 FSR Quality (60 FPS). The full tables are in [README.md](../README.md#performance).
 
 The pre-r4 legacy core ran the same scenes at 7–19 FPS with ray tracing and 13–22 FPS without.
 

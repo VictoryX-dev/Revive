@@ -35,10 +35,12 @@ Built with Rust 2024 edition, `eframe`/`egui` 0.37 (glow renderer), `windows` 0.
 | `state.json` | Launch count and cached runtime `--version` checks. |
 | `logs\run-*.log` | Per-run command line, environment, live output, and exit code. |
 | `backups\` | Automatic pre-launch and manual save backups (`saves-<UTC stamp>-<why>`). |
-| `data\` | `REVIVE_DATA_DIR`: saves, storage, ReVIve-stamped `settings.ini`, and `menu_style.ini`. |
-| `cache\` | `REVIVE_CACHE_DIR`: compiled shaders and packed LZ4 pipeline blobs. |
+| `mods\` | `.dll` / `.asi` mods managed by the launcher's Mods page (isolated from legacy forks unless `REVIVE_LEGACY_MODS=1`). |
+| `sdk\` | Fallback install folders (`sdk\{dlss,xess,fidelityfx,ags,dxc}`) for one-click SHA-256-verified vendor SDKs and pinned DXC `1.8.2502`. |
+| `data\` | `REVIVE_DATA_DIR`: saves, storage, ReVIve-stamped `settings.ini` (`; Project ReVIve settings (schema = 1)`), and `menu_style.ini`. |
+| `cache\` | `REVIVE_CACHE_DIR`: compiled shaders, packed LZ4 pipeline blobs (`VICBLOB2`), and optional AOT DXC shader pack (`shader-pack.bin` / `VICPACK1`). |
 
-On first startup, ReVIve performs a safe one-time migration from `%LOCALAPPDATA%\VictoryX`: moving any ReVIve-only `VictoryX\game\revive-cache` to `ReVIve\cache` (never touching shared `VictoryX\game\cache`), upgrading `VictoryX\launcher.toml` (`VICTORYX_*` variables upgraded to `REVIVE_*`, legacy `VictoryX` data/cache overrides cleared), and copying game saves (`saves\` and `storage\`) without bringing over foreign `settings.ini` overrides.
+On first startup, ReVIve performs a safe one-time migration from `%LOCALAPPDATA%\VictoryX`: moving any ReVIve-only `VictoryX\game\revive-cache` to `ReVIve\cache` (never touching shared `VictoryX\game\cache`), upgrading `VictoryX\launcher.toml` (`VICTORYX_*` variables upgraded to `REVIVE_*`, legacy `VictoryX` data/cache overrides cleared), copying game saves (`saves\` and `storage\`) without bringing over foreign `settings.ini` overrides, and backing up any unstamped copied `settings.ini` once to `settings.before-revive.bak` before cleaning it to console parity for the active GPU.
 
 ## Pages
 
@@ -68,7 +70,7 @@ Every inherited `REVIVE_*` and legacy `VICTORYX_*` environment variable is clear
 | :--- | :--- |
 | `REVIVE_CACHE_DIR`, `REVIVE_DATA_DIR` | `%LOCALAPPDATA%\ReVIve\{cache,data}` (or custom folder) |
 | `REVIVE_FRAME_RATE` | `60` by default (`30`, `40`, `120`, `240`, or unset to leave to F10) |
-| `REVIVE_FSR_PATH` / `REVIVE_DLSS_PATH` | `fidelityfx\` / `dlss\` beside `revive-runtime.exe` when present |
+| `REVIVE_FSR_PATH` / `REVIVE_DLSS_PATH` / `REVIVE_XESS_PATH` | `fidelityfx\` / `dlss\` / `xess\` beside `revive-runtime.exe` (or `%LOCALAPPDATA%\ReVIve\sdk\…`) when present |
 | `REVIVE_DS_TRIGGERS` | `1` by default (`0` or left to F10) |
 | `REVIVE_PROMPTS` | `auto` (`xbox`, `playstation`, `keys`, or left to F10) |
 | `REVIVE_TRAINER` | `1` by default |

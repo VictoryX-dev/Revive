@@ -43,7 +43,6 @@ const SCATTER_FLAG_PACKED_F16X4_U16X4: u32 = 1 << 6;
 const RING_INITIAL_SLOTS: usize = 8;
 const RING_MAX_SLOTS: usize = 48;
 const MAX_STASH_ENTRIES: usize = 32;
-const MAX_FRESH_GBUFFER_FRAMES: u64 = 4;
 
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const LEGACY_NON_PIXEL_SRV: u32 = 0x40;
@@ -1821,6 +1820,24 @@ pub(super) fn record_ffx_reflections(
     list: &HostList,
     inputs: &TemporalInputs,
 ) -> Result<(), &'static str> {
+    record_pass(list, inputs, None)
+}
+
+impl TemporalInputs {
+    pub(crate) fn record_with_guides(
+        &self,
+        list: &HostList,
+        guides: crate::rr::gbuffer::DenoiseInputs,
+    ) -> Result<(), &'static str> {
+        record_pass(list, self, Some(guides))
+    }
+}
+
+fn record_pass(
+    list: &HostList,
+    inputs: &TemporalInputs,
+    direct: Option<crate::rr::gbuffer::DenoiseInputs>,
+) -> Result<(), &'static str> {
     // Always consume any stashed spatial inputs for `inputs.list_key` up front so
     // an early fallback return never leaks a stale stash into a later recording.
     let stashed = take_spatial_inputs(inputs.list_key);
@@ -1959,21 +1976,11 @@ pub(super) fn record_ffx_reflections(
     };
 
     // Look up G-buffer guides (`rt1`: normals + gloss, `rt2`: specular F0) and camera matrices.
-    let Some(gbuf) = crate::rr::gbuffer::latest_for(render) else {
-        return Err(note_fallback(
-            "G-buffer guides not yet captured for render size",
-        ));
-    };
-    let now_frame = crate::queue::presented() + 1;
-    if now_frame.saturating_sub(MAX_FRESH_GBUFFER_FRAMES) > gbuf.frame {
-        return Err(note_fallback("G-buffer guides are stale"));
-    }
-    let (Some(gbuf_normals_tex), Some(gbuf_specular_tex)) = (
-        gbuf.textures.get(1).and_then(Option::as_ref).cloned(),
-        gbuf.textures.get(2).and_then(Option::as_ref).cloned(),
-    ) else {
-        return Err(note_fallback("G-buffer normal or specular target missing"));
-    };
+    let guides =
+        crate::rr::gbuffer::DenoiseInputs::for_render(direct, render).map_err(note_fallback)?;
+    let (n, gbuf_normals_tex) = guides.normals;
+    let (s, gbuf_specular_tex) = guides.specular;
+    let (gbuf_n_this, gbuf_s_this) = (n as This, s as This);
     // SAFETY: live `HostTexture` resources captured by `rr::gbuffer`.
     let (gbuf_n_desc, gbuf_s_desc) = unsafe {
         (
@@ -1990,8 +1997,6 @@ pub(super) fn record_ffx_reflections(
             "G-buffer guide dimensions smaller than render size",
         ));
     }
-    let gbuf_n_this = gbuf.slots.get(1).copied().unwrap_or(0) as This;
-    let gbuf_s_this = gbuf.slots.get(2).copied().unwrap_or(0) as This;
     let (Some(gbuf_n_fmt), Some(gbuf_s_fmt)) = (
         resolve_float_srv_format(std::ptr::null_mut(), gbuf_n_desc.Format, true),
         resolve_float_srv_format(std::ptr::null_mut(), gbuf_s_desc.Format, true),
@@ -1999,7 +2004,6 @@ pub(super) fn record_ffx_reflections(
         return Err(note_fallback("G-buffer guide format unsupported for SRV"));
     };
 
-    crate::rr::note_view(render);
     let Some(cam) = crate::rr::latest_camera_view(render) else {
         return Err(note_fallback("camera view not yet captured"));
     };
@@ -2819,6 +2823,20 @@ mod tests {
             srv_state,
             &rt2_bytes,
         );
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            // This dispatch has no preceding OM binding. A direct pair must
+            // survive independently of the global cache and the Present clock.
+            use crate::rr::gbuffer::DenoiseInputs;
+            let direct = DenoiseInputs {
+                size: render,
+                normals: (1, Arc::new(HostTexture::for_test(gbuf_n.clone()))),
+                specular: (2, Arc::new(HostTexture::for_test(gbuf_s.clone()))),
+            };
+            let pair = DenoiseInputs::for_render(Some(direct), render).unwrap();
+            assert_eq!(pair.normals.1.texture, gbuf_n);
+            assert_eq!(pair.specular.1.texture, gbuf_s);
+        }
         let raw_rad = gpu.upload_tex2d(
             render,
             DXGI_FORMAT_R16G16B16A16_FLOAT,

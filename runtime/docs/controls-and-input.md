@@ -105,10 +105,11 @@ Enhanced `revive-runtime.exe` includes **native HID support** over **both USB an
 
 Without extra files, `revive-runtime.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
 
-`revive-runtime.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there; the package does not ship it.
+`revive-runtime.exe` reads those through **SDL3**'s gamepad API, loading `SDL3.dll` at startup when present. Official ReVIve release packages (`.msi` and `.zip`) bundle `SDL3.dll` (`3.4.22`) beside `revive-runtime.exe`, and the launcher also offers a one-click SHA-256-verified SDL3 download for unbundled developer builds.
 
-1. Download the official Windows build from the [SDL releases](https://github.com/libsdl-org/SDL/releases): `SDL3-<version>-win32-x64.zip` (ReVIve is built against SDL 3.4's headers; take a 3.4.x or newer release).
-2. Extract **`SDL3.dll`** only, into **`ReVIve\bin\`** (next to `revive-runtime.exe`). To keep it somewhere else, set `$env:REVIVE_SDL_PATH` in `ReVIve\bin\launch.ps1` to that folder.
+If you built from source without `SDL3.dll` beside `revive-runtime.exe`:
+1. Use **Tools → Advanced** in `revive.exe` to click **Install SDL3**, or download the official Windows build from [SDL releases](https://github.com/libsdl-org/SDL/releases): `SDL3-<version>-win32-x64.zip` (ReVIve is built against SDL 3.4's headers; take a 3.4.x or newer release).
+2. Place **`SDL3.dll`** next to `revive-runtime.exe` (or set `$env:REVIVE_SDL_PATH` to another folder).
 3. Start the game as usual. `ReVIve\logs\play.log` says which reader is in use:
    - without the DLL: `host pads: from XInput, which sees no DualShock 4 or DualSense: SDL3.dll not loaded from …`
    - with it, when a pad connects: `host pads: connected: <pad name>`
@@ -140,7 +141,6 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 Enhanced `revive-runtime.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 
-1. Create a **`mods`** folder inside your `ReVIve\` folder (`ReVIve\mods\`).
-2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `ReVIve\mods\`.
-3. **Z-ROX Controller Hold (`REVIVE_TRAINER=1`):** When `REVIVE_TRAINER=1` is set, `revive-runtime.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
-4. Set `$env:REVIVE_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+1. Add `.dll` or `.asi` mods through the launcher's **Mods** page (drag & drop or file picker, which installs them into isolated **`%LOCALAPPDATA%\ReVIve\mods`** and lets you toggle each on or off), or drop them into a **`mods\`** folder beside `revive-runtime.exe` (set `REVIVE_LEGACY_MODS=1` only if you also want the legacy `%LOCALAPPDATA%\VictoryX\mods` folder scanned).
+2. **Z-ROX Controller Hold (`REVIVE_TRAINER=1`):** When `REVIVE_TRAINER=1` is set (default on via `revive.exe`), `revive-runtime.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
+3. Set `$env:REVIVE_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.

@@ -21,7 +21,7 @@ ReVIve publishes **independently authored runtime source code and synthetic test
 - Game or title executables, archives, textures, meshes, audio or save files.
 - Console firmware, encryption keys or proprietary console SDK headers, libraries or documentation text.
 - Precompiled shader or pipeline caches, or binary dumps derived from proprietary titles.
-- Third-party DLLs (FidelityFX, D3D12 Agility SDK, Visual C++ runtime, SDL3, DLSS): never tracked in Git. Release packages carry the first four with their notices.
+- Third-party binaries (FidelityFX, D3D12 Agility SDK, Visual C++ runtime, SDL3, DirectXShaderCompiler `dxc.exe` / `dxcompiler.dll` / `dxil.dll`, DLSS, XeSS, AMD AGS): never tracked in Git. Release packages carry the first five with their notices, and the launcher downloads optional vendor SDKs on explicit user click with SHA-256 verification.
 - Personal machine paths, credentials or tokens.
 
 `scripts/check-restricted.ps1` enforces this on every pull request (committed binaries and archives, keys and secrets, user-profile paths, restricted names); run it before you push. At runtime, `vx-core` refuses to write game-derived data inside the source tree.
@@ -60,7 +60,7 @@ ReVIve publishes **independently authored runtime source code and synthetic test
 4. Run the checks described in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md):
    - `scripts\ci.ps1 -Step fmt` and `scripts\ci.ps1 -Step clippy`
    - `scripts\ci.ps1 -Step test` and `scripts\ci.ps1 -Step test-diagnostics` (or `cargo test` in `runtime/`)
-   - `scripts\ci.ps1 -Step launcher` (or `cargo test` in `launcher/`) if you touched the launcher
+   - `scripts\ci.ps1 -Step launcher` (or `cargo test --locked` in `launcher/` and `launcher-web/`) if you touched either launcher or `runtime/crates/vx-game/src/settings.rs`
    - `scripts\check-restricted.ps1`
 5. If you add or rename a `REVIVE_*` variable, document it in [runtime/docs/environment-variables.md](runtime/docs/environment-variables.md); if the launcher sets it, add it to `SWITCHES` in `launcher/src/profile.rs` and to [docs/RUNTIME_SWITCHES.md](docs/RUNTIME_SWITCHES.md).
 6. If your change claims a performance improvement, follow [docs/BENCHMARKING.md](docs/BENCHMARKING.md) and report hardware, build, settings, workload and the harness's `BENCH_FRAMES` lines.

@@ -547,6 +547,12 @@ pub(crate) fn twin_predicate() -> bool {
     )
 }
 
+/// Keep a UAV exit and its writeback together until the next command.
+pub(crate) fn twin_defer_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| vx_core::switch::on_unless_off("REVIVE_TWIN_DEFER_OUT"))
+}
+
 /// `REVIVE_TWIN_OVERWRITE_SKIP` (on by default; `0`, `off`, `false` or `no` disables):
 /// defers `depth -> twin` (`twin_in`) copies until first use and elides them
 /// when the depth subresource remained undefined since a non-zeroed
@@ -595,18 +601,16 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the depth twins' frame line (`crate::host`, every 5 s, release
-/// builds too), since its last line: [`TRIM_COPIES_IN`] .. [`TRIM_UNDEFINED_SKIPPED`].
-pub(crate) static TRIM_LINE: [std::sync::atomic::AtomicU64; 11] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// builds too), since its last line: [`TRIM_COPIES_IN`] .. [`TRIM_STENCIL_SKIPPED`].
+pub(crate) static TRIM_LINE: [std::sync::atomic::AtomicU64; 15] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 /// Twin copies recorded into twins (behind a barrier into unordered access).
 pub(crate) const TRIM_COPIES_IN: usize = 0;
 /// Twin copies recorded into depth textures.
 pub(crate) const TRIM_COPIES_OUT: usize = 1;
 /// Depth planes drawn from their twins.
 pub(crate) const TRIM_PLANE_PASSES: usize = 2;
-/// Copies back into a depth texture with a depth plane whose twin no
-/// unordered access view asked for: its plane drawn from a twin nothing
-/// wrote (`REVIVE_TWIN_TRIM=0`), or not drawn as no twin was made.
+/// Planar exits where no unordered access view has asked for the depth twin.
 pub(crate) const TRIM_PLANE_UNASKED: usize = 3;
 /// Copies back into a depth texture right behind the copy the other way of
 /// the same texture, twin and range, with only barriers recorded between
@@ -624,6 +628,10 @@ pub(crate) const TRIM_PRED_SKIPPED: usize = 8;
 pub(crate) const TRIM_OVERWRITE_SKIPPED: usize = 9;
 /// Copies into a twin elided because the subresource remained undefined since a prior discard (`REVIVE_TWIN_OVERWRITE_SKIP`).
 pub(crate) const TRIM_UNDEFINED_SKIPPED: usize = 10;
+pub(crate) const TRIM_OUT_DISCARDED: usize = 11;
+pub(crate) const TRIM_OUT_RESUMED: usize = 12;
+pub(crate) const TRIM_DEPTH_SKIPPED: usize = 13;
+pub(crate) const TRIM_STENCIL_SKIPPED: usize = 14;
 
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
@@ -3296,6 +3304,26 @@ pub(crate) extern "system" fn create_at_address(
         evented_from_creation(object as This, Creation::Address);
     }
     made
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_depth_twin(format: u32, run: impl FnOnce(This)) {
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 16,
+        height: 16,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 6,
+    };
+    let mut resource =
+        new_address_resource(0, desc, crate::barriers::LAYOUT_COMMON, std::ptr::null());
+    run(std::ptr::from_mut(&mut *resource).cast());
 }
 
 fn new_address_resource(address: u64, desc: ResourceDesc, layout: u32, clear: *const c_void) -> Box<Resource> {

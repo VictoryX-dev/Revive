@@ -3778,6 +3778,11 @@ pub(crate) struct HostList {
     /// Deferred `depth -> twin` (`twin_in`) copies waiting for the first
     /// consuming command (`REVIVE_TWIN_OVERWRITE_SKIP`).
     pending_twin_in: Mutex<Vec<crate::twin_overwrite::PendingTwinIn>>,
+    // The exit batch stays *behind* its writebacks, even on a late flush.
+    pending_twin_out: Mutex<Option<(Vec<PendingTwinOut>, crate::barriers::Batch)>>,
+    has_pending_twin_out: std::sync::atomic::AtomicBool,
+    planar_twins: Mutex<FastMap<usize, crate::twin_overwrite::PlaneWrites>>,
+    has_planar_twins: std::sync::atomic::AtomicBool,
     has_pending_twin_in: std::sync::atomic::AtomicBool,
     /// Depth subresources known to hold undefined bytes since a non-zeroed
     /// `LAYOUT_UNDEFINED` / `BARRIER_FLAG_DISCARD` barrier on this list.
@@ -4955,6 +4960,16 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
         .collect()
 }
 
+/// A prepared writeback in front of one still-unrecorded title batch.
+/// The depth texture is still in COMMON, and the twin is authoritative.
+pub(crate) struct PendingTwinOut {
+    pub(crate) depth: std::sync::Arc<crate::resource::HostTexture>,
+    pub(crate) twin: std::sync::Arc<crate::resource::Twin>,
+    pub(crate) sub: [u32; 6],
+    pub(crate) end_sync: bool,
+    planes: crate::twin_overwrite::PlaneWrites,
+}
+
 /// A twin copy as a list recorded it ([`HostList::twin_in`],
 /// [`HostList::twin_out`]): the depth texture and twin (by address: the
 /// list holds both until its reset, `HostList::stated` and
@@ -5236,8 +5251,23 @@ fn twin_trim_line(frames: f64) {
         pred_skipped,
         overwrite_skipped,
         undef_skipped,
-    ]: [u64; 11] = std::array::from_fn(|i| TRIM_LINE[i].swap(0, Ordering::Relaxed));
-    if copies_in + copies_out + repeats + synced + pred_skipped + overwrite_skipped + undef_skipped == 0
+        out_discarded,
+        out_resumed,
+        depth_skipped,
+        stencil_skipped,
+    ]: [u64; 15] = std::array::from_fn(|i| TRIM_LINE[i].swap(0, Ordering::Relaxed));
+    if copies_in
+        + copies_out
+        + repeats
+        + synced
+        + pred_skipped
+        + overwrite_skipped
+        + undef_skipped
+        + out_discarded
+        + out_resumed
+        + depth_skipped
+        + stencil_skipped
+        == 0
         || frames <= 0.0
     {
         return;
@@ -5245,11 +5275,12 @@ fn twin_trim_line(frames: f64) {
     let per = |n: u64| n as f64 / frames;
     tracing::info!(
         "depth twins per frame: {:.2} copies into twins, {:.2} into depth textures, {:.2} depth planes drawn from \
-         their twins, {:.2} copies back into a depth plane no view asked a twin for, {:.2} exact copies back with only \
+         their twins, {:.2} planar exits without a depth UAV, {:.2} exact copies back with only \
          barriers since the copy the other way ({:.2} of them not recorded; REVIVE_TWIN_TRIM {}), {:.2} copies into a \
          twin that still matched ({:.2} of them not recorded; REVIVE_TWIN_SYNC {}), {:.2} predicated away at \
          submission (REVIVE_TWIN_PREDICATE {}), {:.2} elided by full-overwrite dispatch + {:.2} undefined-discard \
-         (REVIVE_TWIN_OVERWRITE_SKIP {})",
+         (REVIVE_TWIN_OVERWRITE_SKIP {}), {:.2} discarded writebacks, {:.2} UAV re-entries without either copy, \
+         {:.2} plane draws and {:.2} stencil writebacks skipped (REVIVE_TWIN_DEFER_OUT {})",
         per(copies_in),
         per(copies_out),
         per(passes),
@@ -5265,6 +5296,15 @@ fn twin_trim_line(frames: f64) {
         per(overwrite_skipped),
         per(undef_skipped),
         if twin_overwrite_skip() { "on" } else { "off" },
+        per(out_discarded),
+        per(out_resumed),
+        per(depth_skipped),
+        per(stencil_skipped),
+        if crate::resource::twin_defer_out() {
+            "on"
+        } else {
+            "off"
+        },
     );
 }
 
@@ -9671,6 +9711,10 @@ impl Host {
                 has_twin_pred: std::sync::atomic::AtomicBool::new(false),
                 twin_pred_submitted: std::sync::atomic::AtomicBool::new(false),
                 pending_twin_in: Mutex::default(),
+                pending_twin_out: Mutex::default(),
+                has_pending_twin_out: std::sync::atomic::AtomicBool::new(false),
+                planar_twins: Mutex::default(),
+                has_planar_twins: std::sync::atomic::AtomicBool::new(false),
                 has_pending_twin_in: std::sync::atomic::AtomicBool::new(false),
                 twin_undefined: Mutex::default(),
                 has_twin_undefined: std::sync::atomic::AtomicBool::new(false),
@@ -15075,6 +15119,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_pending_twin_outs();
         // Any deferred `twin_in` still pending must run before the list closes
         // so later lists on the queue see up-to-date twin contents.
         self.flush_pending_twin_ins();
@@ -15896,6 +15941,13 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        if twin.has_plane() && crate::resource::twin_defer_out() {
+            if sub == crate::barriers::WHOLE {
+                self.begin_planar_twin(depth.id(), Default::default());
+            } else {
+                self.forget_planar_twins();
+            }
+        }
         // Ahead of the flush, which ends what a copy recorded before holds.
         let skipped = self.twin_repeat_skips(depth, twin, sub, true) || self.twin_sync_skips(depth, twin, sub);
         if skipped {
@@ -15974,34 +16026,88 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
-        use crate::resource::{TRIM_LINE, TRIM_PLANE_UNASKED};
+        if let Some(p) = self.prepare_twin_out(depth, twin, sub) {
+            self.record_twin_out(p);
+        }
+    }
+
+    pub(crate) fn prepare_twin_out(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) -> Option<PendingTwinOut> {
+        let planes = if twin.has_plane() && self.tracks_planar_twins() {
+            let mut active = self.planar_twins.lock().unwrap_or_else(|e| e.into_inner());
+            let known = active.remove(&depth.id());
+            self.has_planar_twins
+                .store(!active.is_empty(), Ordering::Relaxed);
+            known.filter(|_| sub == crate::barriers::WHOLE)
+        } else {
+            None
+        }
+        .unwrap_or(crate::twin_overwrite::PlaneWrites::BOTH);
         // If a deferred `twin_in` of the exact same range is still pending with
         // no work in between, neither side was modified: cancel both copies
         // (without marking `TwinSync`, since `depth` and `twin` were not synced).
         if self.take_barrier_only_pending_twin_in(depth, twin, sub) {
-            return;
+            return None;
         }
         self.flush_pending_twin_ins_for(depth.id(), sub);
         self.twin_clear_undefined(depth, sub);
         // Ahead of the flush, which ends what a copy recorded before holds.
         if self.twin_repeat_skips(depth, twin, sub, false) {
             self.twin_synced(depth, twin, sub);
-            return;
+            return None;
         }
+        Some(PendingTwinOut {
+            depth: depth.clone(),
+            twin: twin.clone(),
+            sub,
+            planes,
+            end_sync: false,
+        })
+    }
+
+    fn record_twin_out(&self, pending: PendingTwinOut) {
+        use crate::resource::{TRIM_LINE, TRIM_PLANE_UNASKED};
+        let PendingTwinOut {
+            ref depth,
+            ref twin,
+            sub,
+            planes,
+            end_sync,
+        } = pending;
         let keep_repeats = self.twin_repeat_live.load(Ordering::Relaxed);
         self.flush_title_barriers();
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if self.twin_copy(depth, twin, sub, false).is_none() {
-            self.twin_depth_written(depth, sub);
-            return;
+        if planes.stencil {
+            if self.twin_copy(depth, twin, sub, false).is_none() {
+                self.twin_depth_written(depth, sub);
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        } else {
+            self.holds_twin(twin);
+            TRIM_LINE[crate::resource::TRIM_STENCIL_SKIPPED].fetch_add(1, Ordering::Relaxed);
+            self.uses_changed.fetch_add(1, Ordering::Relaxed);
+            // A depth-only draw is still a write, even without the stencil copy.
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let key = std::sync::Arc::as_ptr(depth) as usize;
+            let n = named.entry(key).or_insert_with(|| Named::of(depth));
+            self.texture_written(key, &mut n.contents);
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         if twin.has_plane() && !twin.plane_asked() {
             TRIM_LINE[TRIM_PLANE_UNASKED].fetch_add(1, Ordering::Relaxed);
+        } else if !planes.depth {
+            TRIM_LINE[crate::resource::TRIM_DEPTH_SKIPPED].fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(plane) = twin.plane() {
+        if planes.depth
+            && twin.plane_asked()
+            && let Some(plane) = twin.plane()
+        {
             crate::query::outside(self, || {
                 let [write, back] = crate::barriers::depth_written(depth);
                 crate::barriers::record_textures7(&self.list7, &[write]);
@@ -16014,8 +16120,111 @@ impl HostList {
         }
         // Behind the pass, which writes the depth plane alone: the colour
         // twin (or the stencil plane's) and what was copied from it match.
-        self.twin_copied_preserving(TwinCopy::of(depth, twin, sub, false), keep_repeats);
-        self.twin_synced(depth, twin, sub);
+        if planes.stencil {
+            self.twin_copied_preserving(TwinCopy::of(depth, twin, sub, false), keep_repeats);
+            self.twin_synced(depth, twin, sub);
+        }
+        // COMMON ends synchronization even when its exit batch was held.
+        // Never publish stencil equality from a depth-only writeback.
+        if end_sync || !planes.stencil {
+            self.twin_depth_written(depth, sub);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tracks_planar_twins(&self) -> bool {
+        self.has_planar_twins.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn begin_planar_twin(
+        &self,
+        depth: usize,
+        planes: crate::twin_overwrite::PlaneWrites,
+    ) {
+        self.planar_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(depth, planes);
+        self.has_planar_twins.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn observe_planar_twins(&self, views: &[crate::twin_overwrite::BoundView]) {
+        if self.tracks_planar_twins() {
+            for (&depth, writes) in self
+                .planar_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+            {
+                writes.observe(depth, views);
+            }
+        }
+    }
+
+    pub(crate) fn forget_planar_twins(&self) {
+        if self.tracks_planar_twins() {
+            self.planar_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.has_planar_twins.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn defer_twin_outs(&self, outs: Vec<PendingTwinOut>, batch: crate::barriers::Batch) {
+        debug_assert!(!self.has_pending_twin_out.load(Ordering::Relaxed));
+        *self
+            .pending_twin_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((outs, batch));
+        self.has_pending_twin_out.store(true, Ordering::Release);
+    }
+
+    /// Take the whole group before recording. Twin copies and plane passes
+    /// themselves call flush_title_barriers, and must not see the exit yet.
+    pub(crate) fn resolve_pending_twin_outs(
+        &self,
+        mut next: impl FnMut(&PendingTwinOut) -> crate::barriers::TwinExit,
+    ) {
+        use crate::barriers::TwinExit;
+        if !self.has_pending_twin_out.load(Ordering::Acquire) {
+            return;
+        }
+        let pending = self
+            .pending_twin_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.has_pending_twin_out.store(false, Ordering::Release);
+        let Some((outs, batch)) = pending else { return };
+        for p in outs {
+            let action = next(&p);
+            if action == TwinExit::Flush {
+                self.record_twin_out(p);
+            } else {
+                use crate::resource::{TRIM_LINE, TRIM_OUT_DISCARDED, TRIM_OUT_RESUMED};
+                let index = if action == TwinExit::Resume {
+                    TRIM_OUT_RESUMED
+                } else {
+                    TRIM_OUT_DISCARDED
+                };
+                TRIM_LINE[index].fetch_add(1, Ordering::Relaxed);
+                if action == TwinExit::Resume && p.twin.has_plane() {
+                    self.begin_planar_twin(p.depth.id(), p.planes);
+                }
+                self.holds_twin(&p.twin);
+                self.twin_depth_written(&p.depth, p.sub);
+                self.twin_repeat_clear();
+            }
+        }
+        batch.record(&self.list7);
+    }
+
+    #[inline]
+    pub(crate) fn flush_pending_twin_outs(&self) {
+        if self.has_pending_twin_out.load(Ordering::Acquire) {
+            self.resolve_pending_twin_outs(|_| crate::barriers::TwinExit::Flush);
+        }
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -16315,6 +16524,7 @@ impl HostList {
     /// Queues finalized title barriers for coalescing with adjacent title
     /// barrier calls until the next GPU action or list close.
     pub(crate) fn queue_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        self.flush_pending_twin_outs();
         if globals.is_empty() && textures.is_empty() {
             return;
         }
@@ -16340,8 +16550,8 @@ impl HostList {
     /// ([`HostList::twin_repeat_clear`]).
     #[inline]
     pub(crate) fn flush_pending_barriers(&self) {
-        self.twin_repeat_clear();
         self.flush_title_barriers();
+        self.twin_repeat_clear();
     }
 
     /// [`HostList::flush_pending_barriers`] where only barriers or a twin
@@ -16349,6 +16559,7 @@ impl HostList {
     /// before it is still taken as holding ([`TwinRepeat`]).
     #[inline]
     pub(crate) fn flush_title_barriers(&self) {
+        self.flush_pending_twin_outs();
         if self.work.load(Ordering::Relaxed) != LIST_COMMANDS {
             self.work.store(LIST_COMMANDS, Ordering::Relaxed);
         }
@@ -16460,6 +16671,8 @@ impl HostList {
     }
 
     pub(crate) fn twin_aliasing_barrier(&self) {
+        self.flush_pending_twin_outs();
+        self.forget_planar_twins();
         self.flush_pending_twin_ins();
         self.twin_repeat_clear();
         self.twin_sync_clear();
@@ -16482,6 +16695,13 @@ impl HostList {
     }
 
     fn twin_overwrite_clear(&self) {
+        self.forget_planar_twins();
+        if self.has_pending_twin_out.swap(false, Ordering::AcqRel) {
+            self.pending_twin_out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
         if self.has_pending_twin_in.swap(false, Ordering::AcqRel) {
             self.pending_twin_in.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -16673,7 +16893,7 @@ impl HostList {
         }
     }
 
-    /// Cancels deferred `twin_in` entries whose range is discarded (`to == LAYOUT_UNDEFINED`).
+    /// Cancels deferred `twin_in` entries fully covered by a discard.
     pub(crate) fn cancel_pending_twin_in_for_discard(&self, depth_id: usize, sub: [u32; 6]) {
         use crate::resource::{TRIM_LINE, TRIM_UNDEFINED_SKIPPED};
         if !self.has_pending_twin_ins() {
@@ -16951,6 +17171,8 @@ impl HostList {
     /// recorded before it is taken as still holding ([`TwinRepeat`]).
     #[inline]
     pub(crate) fn mark_work(&self) {
+        // Only direct dispatches classify every possible planar UAV.
+        self.forget_planar_twins();
         self.flush_pending_twin_ins();
         self.mark_work_no_twin_flush();
     }
@@ -23959,6 +24181,10 @@ pub(crate) mod pix_test_support {
             has_twin_pred: std::sync::atomic::AtomicBool::new(false),
             twin_pred_submitted: std::sync::atomic::AtomicBool::new(false),
             pending_twin_in: Mutex::default(),
+            pending_twin_out: Mutex::default(),
+            has_pending_twin_out: std::sync::atomic::AtomicBool::new(false),
+            planar_twins: Mutex::default(),
+            has_planar_twins: std::sync::atomic::AtomicBool::new(false),
             has_pending_twin_in: std::sync::atomic::AtomicBool::new(false),
             twin_undefined: Mutex::default(),
             has_twin_undefined: std::sync::atomic::AtomicBool::new(false),
@@ -27798,7 +28024,7 @@ mod hardware_twin_elision_tests {
                         [8, 8, 1],
                         &bound_uav,
                         false,
-                        false,
+                        crate::twin_overwrite::unverified_replacement(true, true),
                     );
                     assert_eq!(decision, DispatchDecision::Elide);
                     if !elide {
@@ -27854,6 +28080,372 @@ mod hardware_twin_elision_tests {
         assert_eq!(pixel_f32(&optimized[3].0[0], 55, 10), 0.875);
         assert_eq!(pixel_f32(&optimized[3].0[0], 56, 10), 0.75);
         assert_eq!(pixel_f32(&optimized[3].0[0], 63, 63), 0.75);
+    }
+
+    /// Execute a real typed UAV store. Keep the staging heap and PSO alive
+    /// through the list, as the draw path does for a bound pipeline.
+    fn store_twin(list: &HostList, texture: &ID3D12Resource, stencil: bool, half: bool) {
+        let device = &host().unwrap().device;
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let root = root_signature_from_params(
+            device,
+            &[D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }],
+        )
+        .unwrap();
+        let (kind, value, format) = if stencil {
+            ("uint", "167u", DXGI_FORMAT_R8_UINT)
+        } else {
+            (
+                "float",
+                if half { "0.875" } else { "0.75" },
+                DXGI_FORMAT_R32_FLOAT,
+            )
+        };
+        let code = compile(&format!(
+            "RWTexture2D<{kind}> dest : register(u0); [numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {{ dest[id.xy] = {value}; }}"
+        ), windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: all resources belong to this device. The two dispatches
+        // cover either the full 16x16 texture or just its left half.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            device.CreateUnorderedAccessView(
+                texture,
+                None,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                }),
+                heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            list.keep(&root);
+            list.keep(&pso);
+            list.keep(&heap);
+            list.mark_work_no_twin_flush();
+            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list
+                .SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            list.list.Dispatch(if half { 1 } else { 2 }, 2, 1);
+        }
+    }
+
+    /// Synchronously read all bytes of one plane in COMMON, excluding row padding.
+    fn read_twin_plane(texture: &ID3D12Resource, plane: u32) -> Vec<u8> {
+        let host = host().unwrap();
+        let list = host.new_list().unwrap();
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut size) = (0, 0, 0);
+        // SAFETY: D3D12 supplies the copy footprint and allocation size.
+        // execute waits for the copy before the readback buffer is mapped.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &texture.GetDesc(),
+                plane,
+                1,
+                0,
+                Some(&mut footprint),
+                Some(&mut rows),
+                Some(&mut row_bytes),
+                Some(&mut size),
+            );
+            let rb = host.read_back_buffer(Pool::ReadBack, size).unwrap();
+            list.mark_work();
+            list.list.CopyTextureRegion(
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&rb),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: footprint,
+                    },
+                },
+                0,
+                0,
+                0,
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: plane,
+                    },
+                },
+                None,
+            );
+            list.close();
+            host.execute(&[&list]);
+            let mut mapped = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut mapped)).unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), size as usize);
+            let mut result = Vec::new();
+            for y in 0..rows {
+                let start = (y * footprint.Footprint.RowPitch) as usize;
+                result.extend_from_slice(&bytes[start..start + row_bytes as usize]);
+            }
+            rb.Unmap(0, None);
+            assert_eq!(host.log_messages(), None);
+            result
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the runtime D3D12 host and enhanced barriers"]
+    fn hardware_twin_deferred_exit_reentry_discard_and_planar_windows() {
+        use crate::barriers::{
+            LAYOUT_COMMON as COMMON, LAYOUT_SHADER_RESOURCE as SRV, LAYOUT_UNDEFINED as UNDEFINED,
+            LAYOUT_UNORDERED_ACCESS as UAV, test_depth_transition,
+        };
+        let host = host().expect("D3D12 host");
+        let enabled = crate::resource::twin_defer_out();
+        eprintln!("D3D12 debug queue available: {}", host.messages.is_some());
+        crate::resource::with_test_depth_twin(40, |resource| {
+            let (depth, twin) = crate::resource::host_side(resource).unwrap();
+            let twin = twin.unwrap();
+            for intermediate in [SRV, COMMON] {
+                eprintln!("D32 intermediate {intermediate}");
+                let list = host.new_list().unwrap();
+                let barrier =
+                    |from, to| test_depth_transition(&list, resource as usize, [from, to], false);
+                barrier(COMMON, UAV);
+                list.flush_pending_twin_ins();
+                store_twin(&list, &twin.colour.texture, false, false);
+                barrier(UAV, intermediate);
+                assert_eq!(list.has_pending_twin_out.load(Ordering::Acquire), enabled);
+                barrier(intermediate, UAV);
+                assert!(!list.has_pending_twin_out.load(Ordering::Acquire));
+                if enabled {
+                    assert!(!list.has_pending_twin_ins());
+                    assert!(
+                        !list
+                            .twin_pred
+                            .lock()
+                            .unwrap()
+                            .events
+                            .iter()
+                            .any(|e| matches!(e, TwinPredEvent::TwinOut { .. }))
+                    );
+                    assert!(!list.twin_sync.lock().unwrap().holds(
+                        depth.id(),
+                        twin.colour.id(),
+                        &[0]
+                    ));
+                }
+                list.flush_pending_twin_ins();
+                store_twin(&list, &twin.colour.texture, false, true);
+                barrier(UAV, COMMON);
+                list.close();
+                assert!(!list.has_pending_twin_out.load(Ordering::Acquire));
+                assert_eq!(host.log_messages(), None);
+                host.execute(&[&list]);
+                let bytes = read_twin_plane(&depth.texture, 0);
+                assert_eq!(bytes.len(), 16 * 16 * 4);
+                for (i, pixel) in bytes.chunks_exact(4).enumerate() {
+                    let expected: f32 = if i % 16 < 8 { 0.875 } else { 0.75 };
+                    assert_eq!(pixel, expected.to_le_bytes());
+                }
+            }
+            // The first real SRV use must materialize the writeback even
+            // if its read is served by the list's last-use cache.
+            {
+                let list = host.new_list().unwrap();
+                let barrier =
+                    |from, to| test_depth_transition(&list, resource as usize, [from, to], false);
+                barrier(COMMON, UAV);
+                list.flush_pending_twin_ins();
+                store_twin(&list, &twin.colour.texture, false, false);
+                barrier(UAV, SRV);
+                list.uses(resource, &depth, 0x40 | 0x80);
+                assert!(!list.has_pending_twin_out.load(Ordering::Acquire));
+                assert!(
+                    list.twin_sync
+                        .lock()
+                        .unwrap()
+                        .holds(depth.id(), twin.colour.id(), &[0])
+                );
+                barrier(SRV, COMMON);
+                list.close();
+                host.execute(&[&list]);
+                assert_eq!(
+                    read_twin_plane(&depth.texture, 0),
+                    0.75f32.to_le_bytes().repeat(256)
+                );
+            }
+            for discard in [false, true] {
+                eprintln!("D32 discard {discard}");
+                let list = host.new_list().unwrap();
+                let barrier =
+                    |from, to| test_depth_transition(&list, resource as usize, [from, to], false);
+                barrier(COMMON, UAV);
+                list.flush_pending_twin_ins();
+                store_twin(&list, &twin.colour.texture, false, false);
+                barrier(UAV, SRV);
+                if !discard {
+                    barrier(SRV, UNDEFINED);
+                }
+                test_depth_transition(&list, resource as usize, [UNDEFINED, 4], discard);
+                list.mark_work();
+                let dsv = host.dsv(
+                    &depth.texture,
+                    Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                        Format: DXGI_FORMAT_D32_FLOAT,
+                        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    }),
+                );
+                // SAFETY: the barrier above established DEPTH_STENCIL_WRITE.
+                unsafe {
+                    list.list
+                        .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25, 0, None)
+                };
+                barrier(4, COMMON);
+                list.close();
+                if enabled {
+                    assert!(
+                        !list
+                            .twin_pred
+                            .lock()
+                            .unwrap()
+                            .events
+                            .iter()
+                            .any(|e| matches!(e, TwinPredEvent::TwinOut { .. }))
+                    );
+                }
+                host.execute(&[&list]);
+                assert_eq!(
+                    read_twin_plane(&depth.texture, 0),
+                    0.25f32.to_le_bytes().repeat(256)
+                );
+            }
+        });
+
+        if !enabled {
+            return;
+        }
+        crate::resource::with_test_depth_twin(45, |resource| {
+            let (depth, twin) = crate::resource::host_side(resource).unwrap();
+            let twin = twin.unwrap();
+            // Allocate once, then leave stale plane data across later windows.
+            let plane = crate::resource::twin_plane_resource(resource).unwrap();
+            let clear = |d: f32, s: u8| {
+                let list = host.new_list().unwrap();
+                test_depth_transition(&list, resource as usize, [COMMON, 4], false);
+                list.mark_work();
+                let dsv = host.dsv(
+                    &depth.texture,
+                    Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                        Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+                        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    }),
+                );
+                // SAFETY: this live D24S8 view covers both writable planes.
+                unsafe {
+                    list.list.ClearDepthStencilView(
+                        dsv,
+                        D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                        d,
+                        s,
+                        None,
+                    )
+                };
+                test_depth_transition(&list, resource as usize, [4, COMMON], false);
+                list.close();
+                host.execute(&[&list]);
+            };
+            for (write_depth, write_stencil) in [(true, false), (false, true), (true, true)] {
+                eprintln!("D24S8 depth {write_depth}, stencil {write_stencil}");
+                clear(
+                    if write_depth { 0.75 } else { 0.25 },
+                    if write_stencil { 167 } else { 53 },
+                );
+                let expected = [0, 1].map(|i| read_twin_plane(&depth.texture, i));
+                clear(0.25, 53);
+                let list = host.new_list().unwrap();
+                test_depth_transition(&list, resource as usize, [COMMON, UAV], false);
+                list.flush_pending_twin_ins();
+                for (write, target, stencil) in [
+                    (write_depth, plane, false),
+                    (write_stencil, &twin.colour.texture, true),
+                ] {
+                    if !write {
+                        continue;
+                    }
+                    list.observe_planar_twins(&[BoundView {
+                        table_slot: 0,
+                        table_entry: 0,
+                        is_uav: true,
+                        is_placed: false,
+                        depth_id: depth.id(),
+                        desc: Some([
+                            if stencil { 47 } else { 46 },
+                            4,
+                            0,
+                            u32::from(stencil),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ]),
+                    }]);
+                    store_twin(&list, target, stencil, false);
+                }
+                test_depth_transition(&list, resource as usize, [UAV, COMMON], false);
+                list.close();
+                assert_eq!(list.pass_state_left(), write_depth);
+                if crate::resource::twin_predicate() {
+                    let wrote_stencil = list
+                        .twin_pred
+                        .lock()
+                        .unwrap()
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, TwinPredEvent::TwinOut { .. }));
+                    assert_eq!(wrote_stencil, write_stencil);
+                }
+                assert_eq!(host.log_messages(), None);
+                host.execute(&[&list]);
+                for i in [0, 1] {
+                    let actual = read_twin_plane(&depth.texture, i);
+                    assert!(!actual.is_empty());
+                    assert_eq!(
+                        actual, expected[i as usize],
+                        "plane {i}, depth={write_depth}, stencil={write_stencil}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]

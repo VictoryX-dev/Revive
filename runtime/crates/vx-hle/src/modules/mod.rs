@@ -17,6 +17,7 @@ pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
+pub mod httpclient;
 pub mod kernel;
 pub mod lifecycle;
 pub mod media;
@@ -27,6 +28,7 @@ pub mod storage;
 pub mod theme;
 pub mod vmem;
 pub mod waits;
+pub mod wasapi_fix;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -50,7 +52,7 @@ pub(crate) fn all() -> Vec<HleModule> {
 /// (`crate::hostheap`) and forwards to `xmem`'s reservation tracking when
 /// `REVIVE_TITLE_MEMORY=title` is active.
 pub(crate) fn all_with(_title_memory: bool) -> Vec<HleModule> {
-    vec![
+    let mut modules = vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
@@ -69,7 +71,13 @@ pub(crate) fn all_with(_title_memory: bool) -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
-    ]
+    ];
+    // The loader consults HleModule::serves before mapping a bundled DLL.
+    // Leave the DLL entirely unclaimed when using the guest implementation.
+    if vx_core::switch::on_unless_off("REVIVE_HLE_HTTPCLIENT") {
+        modules.push(httpclient::module());
+    }
+    modules
 }
 
 /// `REVIVE_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`

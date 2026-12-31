@@ -2504,6 +2504,7 @@ pub(crate) fn released(at: usize, len: usize) {
     }
     let (from, to) = (at as u64, at as u64 + len as u64);
     // A keyed build not yet run that reads these bytes may read another resource's.
+    packed_cache::released(from, to);
     content_released(from, to);
     let ended_here: Vec<(u64, Displaced)> = {
         let mut m = map();
@@ -5195,6 +5196,8 @@ struct Job {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
+    /// Repeated immutable packed inputs, in geometry order.
+    packed: Vec<(usize, packed_cache::Span)>,
     /// Bottom level: its decoded indices kept for its updates ([`Kept`]): an update's taken from
     /// the structure it updates in place of [`decodes`](Job::decodes), a full build's made by it.
     kept: Option<Arc<Kept>>,
@@ -5812,6 +5815,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
+        packed: Vec::new(),
         kept: None,
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -5868,7 +5872,10 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies, static_geoms.is_some()) {
             Ok((g, decode, positions, transform, static_geom, seen)) => {
-                if let Some((source, triangles, swap, ib_bytes)) = decode {
+                if let Some((source, triangles, swap, ib_bytes, packed)) = decode {
+                    if let Some(span) = packed {
+                        job.packed.push((job.geometries.len(), span));
+                    }
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
@@ -6274,7 +6281,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool, u32)>,
+        Option<((u64, u64), u32, bool, u32, Option<packed_cache::Span>)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Option<StaticGeomSig>,
@@ -6358,7 +6365,7 @@ fn geometry(
         }
         // 53 ([`describe`] takes no other)
         _ => {
-            let len = crate::bvh::packed_indices(ib);
+            let (len, read_len, packed) = packed_cache::span(ib);
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
@@ -6366,18 +6373,22 @@ fn geometry(
                 .ok()
                 .filter(|&n| n <= u32::MAX - 16)
                 .ok_or(Refusal::Unreadable)?;
-            let read_len = crate::pieces::clamp_packed_len(ib, len);
             let gpu = copy_of(ib, read_len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
             if sig_ok {
-                ib_token = crate::pieces::immutable_token(ib, read_len);
+                ib_token = packed
+                    .map(|p| p.token)
+                    .or_else(|| crate::pieces::immutable_token(ib, read_len));
                 sig_ok = ib_token.is_some();
                 ib_bytes_sig = ib_bytes;
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
+            (
+                0,
+                Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes, packed)),
+            )
         }
     };
     let static_geom = sig_ok.then(|| StaticGeomSig {
@@ -6992,6 +7003,12 @@ fn record_jobs(
         l.keep(&kept.resource);
         C[C_DECODES_KEPT].fetch_add(kept.at.len() as u64, Ordering::Relaxed);
     }
+    // Content keys and geometry signatures above describe the original
+    // packed inputs. Substitute only after all reuse decisions, before
+    // sizing scratch or deciding whether a decode barrier is needed.
+    for job in &mut jobs {
+        packed_cache::place(l, job);
+    }
     // A full build of a bottom level that takes updates decodes its indices into a buffer of
     // their own, kept with the structure for those updates; the rest of the call's decoded
     // indices ([`decoded_indices`]) and positions (12 bytes a vertex) go in one buffer for the
@@ -7486,7 +7503,7 @@ fn record_jobs(
                         index_format: t.IndexFormat.0 as u32,
                         indices: t.IndexCount,
                         transform: t.Transform3x4 != 0,
-                        packed: job.decodes.iter().any(|x| x.0 == g),
+                        packed: job.sources[g].index_format == 53,
                         quantised: job.positions.iter().any(|x| x.0 == g),
                         opaque: d.Flags.0 & 1 != 0,
                         source: job.sources[g],
@@ -8475,6 +8492,467 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
             None
+        }
+    }
+}
+
+/// Immutable streamed format-53 inputs only. The system address indexes
+/// pager releases, never identity. A fresh piece token is required on every
+/// lookup, including after a refill or a GPU write at the same address.
+mod packed_cache {
+    use super::*;
+    use crate::pieces::{self, PieceToken};
+    use std::mem::size_of_val;
+
+    const MAX_ENTRIES: usize = 8192;
+    const MAX_BYTES: usize = 32 << 20;
+    const MAX_SPAN: u64 = 2 << 20;
+    const MAX_TRIANGLES: u32 = 65536;
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| vx_core::switch::on_unless_off("REVIVE_RT_PACKED_INDEX_CACHE"))
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct Span {
+        system: u64,
+        pub token: PieceToken,
+        pub estimate: u64,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Layout {
+        triangles: u32,
+        vertices: u32,
+        swap: bool,
+    }
+
+    struct Entry {
+        span: Span,
+        serial: u64,
+        flat: Option<(Layout, Arc<[u16]>)>,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        by_system: BTreeMap<u64, Entry>,
+        fifo: BTreeSet<(u64, u64)>,
+        serial: u64,
+        bytes: usize,
+    }
+
+    impl Cache {
+        fn remove(&mut self, system: u64) {
+            if let Some(entry) = self.by_system.remove(&system) {
+                self.fifo.remove(&(entry.serial, system));
+                if let Some((_, data)) = entry.flat {
+                    self.bytes -= size_of_val(&*data);
+                }
+            }
+        }
+
+        fn trim(&mut self) {
+            while self.bytes > MAX_BYTES || self.by_system.len() > MAX_ENTRIES {
+                let Some(&(_, system)) = self.fifo.first() else {
+                    break;
+                };
+                self.remove(system);
+            }
+        }
+
+        fn insert(&mut self, span: Span) {
+            if self
+                .by_system
+                .get(&span.system)
+                .is_some_and(|e| e.span == span)
+            {
+                return;
+            }
+            self.remove(span.system);
+            self.serial = self.serial.wrapping_add(1);
+            self.fifo.insert((self.serial, span.system));
+            self.by_system.insert(
+                span.system,
+                Entry {
+                    span,
+                    serial: self.serial,
+                    flat: None,
+                },
+            );
+            self.trim();
+        }
+
+        fn release(&mut self, from: u64, to: u64) {
+            // Include spans starting before the freed pages, even if several overlap.
+            let remove: Vec<_> = self
+                .by_system
+                .range(from.saturating_sub(MAX_SPAN)..to)
+                .filter(|(at, entry)| at.saturating_add(entry.span.token.len) > from)
+                .map(|(&at, _)| at)
+                .collect();
+            for system in remove {
+                self.remove(system);
+            }
+        }
+    }
+
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    fn cache() -> std::sync::MutexGuard<'static, Cache> {
+        CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn released(from: u64, to: u64) {
+        if let Some(cache) = CACHE.get() {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(from, to);
+        }
+    }
+
+    /// The span is useful even for jobs skipped by the standing BLAS cache.
+    /// Only promote repeated spans to flat indices, after those skips.
+    pub(super) fn span(ib: u64) -> (u64, u64, Option<Span>) {
+        if enabled()
+            && let Some(header) = pieces::immutable_token(ib, 12)
+            && let Some(system) = pieces::token_system(header)
+        {
+            if let Some(entry) = cache().by_system.get(&system)
+                && entry.span.token
+                    == (PieceToken {
+                        len: entry.span.token.len,
+                        ..header
+                    })
+            {
+                return (entry.span.estimate, entry.span.token.len, Some(entry.span));
+            }
+            let (estimate, complete) = crate::bvh::packed_span_at(system);
+            let len = pieces::clamp_packed_len(ib, estimate);
+            let token = PieceToken { len, ..header };
+            if complete && len <= MAX_SPAN {
+                let mut c = cache();
+                if pieces::token_still_valid(token) {
+                    c.insert(Span {
+                        system,
+                        token,
+                        estimate,
+                    });
+                }
+            }
+            return (estimate, len, None);
+        }
+        let estimate = crate::bvh::packed_indices(ib);
+        (estimate, pieces::clamp_packed_len(ib, estimate), None)
+    }
+
+    /// Same triangle order, winding and inactive triangles as DECODE. Never
+    /// read the conservative tail beyond the piece. A missing referenced
+    /// halfword leaves the entire geometry on the original GPU path.
+    fn decode(bytes: &[u8], layout: Layout) -> Option<Arc<[u16]>> {
+        let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        let blocks = (word(0)? & 0x1ffff) as usize;
+        let words = word(4)? as usize;
+        let first = 12 + blocks * 16;
+        let indices = first.checked_add(words.checked_mul(4)?)?;
+        let stream = bytes.get(indices..)?;
+        let mut flat = vec![0u16; layout.triangles.div_ceil(2) as usize * 6];
+        for (i, dst) in flat
+            .chunks_exact_mut(3)
+            .take(words.min(layout.triangles as usize))
+            .enumerate()
+        {
+            let tri = word(first + 4 * i)?;
+            let id = (tri >> 21) as usize;
+            if id >= blocks {
+                continue;
+            }
+            let rec = 12 + id * 16;
+            let base = ((word(rec)? << 2) & 0x10000) | (word(rec + 4)? & 0xffff);
+            let index = |shift: u32| {
+                let off = 2 * (base + ((tri >> shift) & 127)) as usize;
+                Some(u16::from_le_bytes(
+                    stream.get(off..off + 2)?.try_into().ok()?,
+                ))
+            };
+            let mut corners = [index(0)?, index(7)?, index(14)?];
+            if corners.iter().any(|&v| u32::from(v) >= layout.vertices) {
+                continue;
+            }
+            if layout.swap {
+                corners.swap(0, 2);
+            }
+            dst.copy_from_slice(&corners);
+        }
+        Some(flat.into())
+    }
+
+    fn flat(span: Span, layout: Layout) -> Option<Arc<[u16]>> {
+        if !(1..=MAX_TRIANGLES).contains(&layout.triangles)
+            || !pieces::token_still_valid(span.token)
+        {
+            return None;
+        }
+        {
+            let c = cache();
+            let entry = c.by_system.get(&span.system)?;
+            if entry.span != span {
+                return None;
+            }
+            if let Some((saved, data)) = &entry.flat {
+                return (*saved == layout).then(|| data.clone());
+            }
+        }
+        let mut bytes = vec![0; span.token.len as usize];
+        if !crate::host::read_title(span.system as *const u8, &mut bytes) {
+            return None;
+        }
+        let data = decode(&bytes, layout)?;
+        let mut c = cache();
+        let entry = c.by_system.get_mut(&span.system)?;
+        if entry.span != span || !pieces::token_still_valid(span.token) {
+            return None;
+        }
+        if entry.flat.is_none() {
+            entry.flat = Some((layout, data.clone()));
+            c.bytes += size_of_val(&*data);
+            c.trim();
+        }
+        Some(data)
+    }
+
+    pub(super) fn place(list: &HostList, job: &mut Job) {
+        if job.packed.is_empty()
+            || job.decodes.is_empty()
+            || job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0
+        {
+            return;
+        }
+        let mut cursor = 0;
+        job.decodes.retain(|&(g, _, triangles, swap, _)| {
+            let Some(&span) = next_indexed(&job.packed, &mut cursor, g) else {
+                return true;
+            };
+            // SAFETY: only triangle geometry descriptions have decode entries.
+            let vertices = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
+            let Some(data) = flat(
+                span,
+                Layout {
+                    triangles,
+                    vertices,
+                    swap,
+                },
+            ) else {
+                return true;
+            };
+            let len = size_of_val(&*data);
+            let Some((gpu, dst)) = list.scratch(len as u64) else {
+                return true;
+            };
+            // SAFETY: a private list-owned mapped upload slice of len bytes.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dst, len) };
+            job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
+            false
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use pieces::test_support::TestPiecesScope;
+
+        fn fixture(blocks: usize, words: usize) -> Vec<u8> {
+            let mut bytes = vec![0; 12 + blocks * 16];
+            bytes[..4].copy_from_slice(&(blocks as u32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&(words as u32).to_le_bytes());
+            for i in 0..words {
+                let t = (((i % blocks) as u32) << 21) | 2 | (1 << 7);
+                bytes.extend_from_slice(&t.to_le_bytes());
+            }
+            for i in 0..130u16 {
+                bytes.extend_from_slice(&(i + 11).to_le_bytes());
+            }
+            bytes
+        }
+
+        #[test]
+        fn decode_preserves_primitive_order_swap_and_degenerate_rules() {
+            let mut bytes = fixture(2, 3);
+            // Block one starts at index four. The last triangle references an invalid block.
+            bytes[32] = 4;
+            bytes[52..56].copy_from_slice(&(2u32 << 21).to_le_bytes());
+            let layout = Layout {
+                triangles: 3,
+                vertices: 18,
+                swap: false,
+            };
+            assert_eq!(
+                &*decode(&bytes, layout).unwrap(),
+                &[13, 12, 11, 17, 16, 15, 0, 0, 0, 0, 0, 0]
+            );
+            let narrow = Layout {
+                triangles: 4,
+                vertices: 17,
+                swap: true,
+            };
+            assert_eq!(
+                &*decode(&bytes, narrow).unwrap(),
+                &[11, 12, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            );
+            assert!(decode(&bytes[..60], layout).is_none());
+            bytes[13] = 0x40;
+            assert!(decode(&bytes, layout).is_none());
+            bytes.resize(56 + 2 * 65536, 0);
+            bytes.extend_from_slice(&[1, 0, 2, 0, 3, 0]);
+            assert_eq!(&decode(&bytes, layout).unwrap()[..3], &[3, 2, 1]);
+        }
+
+        #[test]
+        fn immutable_span_and_flat_indices_follow_fill_release_and_reuse() {
+            let mut scope = TestPiecesScope::new();
+            let mut bytes = fixture(2, 5);
+            bytes.truncate(bytes.len() - 230);
+            let sys = bytes.as_ptr() as usize;
+            let ib = scope.add_placed(0x4104, sys, bytes.len());
+            let layout = Layout {
+                triangles: 5,
+                vertices: 20,
+                swap: false,
+            };
+            let (estimate, len, first) = span(ib);
+            assert!(first.is_none());
+            assert_eq!(estimate, crate::bvh::packed_indices(ib));
+            assert_eq!(len, bytes.len() as u64);
+            if !enabled() {
+                assert!(span(ib).2.is_none());
+                return;
+            }
+            let hit = span(ib).2.unwrap();
+            let old = flat(hit, layout).unwrap();
+            assert!(Arc::ptr_eq(&old, &flat(hit, layout).unwrap()));
+            assert!(
+                flat(
+                    hit,
+                    Layout {
+                        swap: true,
+                        ..layout
+                    }
+                )
+                .is_none()
+            );
+            assert!(
+                flat(
+                    hit,
+                    Layout {
+                        vertices: 12,
+                        ..layout
+                    }
+                )
+                .is_none()
+            );
+            bytes[64] = 8;
+            pieces::filled(sys, bytes.len());
+            assert!(flat(hit, layout).is_none());
+            assert!(span(ib).2.is_none());
+            let next = span(ib).2.unwrap();
+            assert_eq!(&flat(next, layout).unwrap()[..3], &[13, 12, 8]);
+            released(sys as u64 + 1, sys as u64 + 2);
+            assert!(!cache().by_system.contains_key(&(sys as u64)));
+            assert!(span(ib).2.is_none());
+            pieces::released(sys, bytes.len());
+            assert!(flat(next, layout).is_none());
+            let new_ib = scope.add_placed(0x4104, sys, bytes.len());
+            assert!(span(new_ib).2.is_none());
+            let new_hit = span(new_ib).2.unwrap();
+            assert_ne!(new_hit.token.piece_id, next.token.piece_id);
+            pieces::gpu_written(new_ib, 4);
+            assert!(flat(new_hit, layout).is_none());
+            released(sys as u64, (sys + bytes.len()) as u64);
+        }
+
+        #[test]
+        fn eviction_limits_entries_and_decoded_bytes() {
+            let mut c = Cache::default();
+            let token = PieceToken {
+                piece_id: 1,
+                fill_gen: 1,
+                sub_offset: 0,
+                len: 256,
+            };
+            for system in 0..=MAX_ENTRIES as u64 {
+                c.insert(Span {
+                    system,
+                    token,
+                    estimate: 256,
+                });
+            }
+            assert_eq!(c.fifo.len(), MAX_ENTRIES);
+            assert!(!c.by_system.contains_key(&0));
+            let layout = Layout {
+                triangles: 1,
+                vertices: 4,
+                swap: false,
+            };
+            let data: Arc<[u16]> = vec![0; 1024 * 64].into();
+            for entry in c.by_system.values_mut().take(257) {
+                entry.flat = Some((layout, data.clone()));
+                c.bytes += size_of_val(&*data);
+            }
+            c.trim();
+            assert_eq!(c.bytes, MAX_BYTES);
+            c.release(0, u64::MAX);
+            assert!(c.fifo.is_empty() && c.by_system.is_empty() && c.bytes == 0);
+        }
+
+        #[test]
+        #[ignore = "release microbenchmark of immutable packed piece lookups"]
+        fn benchmark_packed_cache() {
+            use std::{hint::black_box, time::Instant};
+            let mut scope = TestPiecesScope::new();
+            for (blocks, triangles) in [(8, 512), (128, 8192), (512, 32768)] {
+                let bytes = fixture(blocks, triangles);
+                let sys = bytes.as_ptr() as usize;
+                let ib = scope.add_placed(0x4105, sys, bytes.len());
+                let layout = Layout {
+                    triangles: triangles as u32,
+                    vertices: 512,
+                    swap: false,
+                };
+                let timed = |count, run: &mut dyn FnMut()| {
+                    let start = Instant::now();
+                    for _ in 0..count {
+                        run();
+                    }
+                    start.elapsed().as_secs_f64() * 1e9 / f64::from(count)
+                };
+                let _ = span(ib);
+                let hit = span(ib).2.unwrap();
+                let _ = flat(hit, layout).unwrap();
+                let mut upload = vec![0u16; triangles * 3];
+                let walk = timed(50000, &mut || {
+                    let n = crate::bvh::packed_indices(black_box(ib));
+                    let len = pieces::clamp_packed_len(ib, n);
+                    black_box(pieces::immutable_token(ib, len));
+                });
+                let cached = timed(50000, &mut || {
+                    black_box(span(black_box(ib)));
+                });
+                let unpack = timed(500, &mut || {
+                    black_box(decode(black_box(&bytes), layout).unwrap());
+                });
+                let reuse = timed(5000, &mut || {
+                    let data = flat(hit, layout).unwrap();
+                    black_box(&mut upload).copy_from_slice(&data);
+                });
+                eprintln!(
+                    "{blocks} blocks {triangles} triangles ns/op: walk {walk:.1} span {cached:.1} decode {unpack:.1} flat+copy {reuse:.1}"
+                );
+                released(sys as u64, (sys + bytes.len()) as u64);
+            }
         }
     }
 }
@@ -13709,6 +14187,7 @@ mod static_piece_reuse_tests {
             count: 1,
             geometries: vec![D3D12_RAYTRACING_GEOMETRY_DESC::default()],
             decodes: Vec::new(),
+            packed: Vec::new(),
             kept: None,
             positions: Vec::new(),
             transforms: Vec::new(),

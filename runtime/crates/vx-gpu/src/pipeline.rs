@@ -75,7 +75,7 @@ pub(crate) struct Shader {
     lists: OnceLock<Option<Translated>>,
     /// Lazily computed static full-overwrite proof for compute shaders
     /// (`crate::twin_overwrite`, `REVIVE_TWIN_OVERWRITE_SKIP`).
-    overwrite: OnceLock<crate::twin_overwrite::ComputeOverwriteProfile>,
+    overwrite: OnceLock<(crate::twin_overwrite::ComputeOverwriteProfile, bool)>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -237,9 +237,20 @@ impl Shader {
 
     /// Lazily computed static full-overwrite profile for compute shaders
     /// (`REVIVE_TWIN_OVERWRITE_SKIP`).
-    pub(crate) fn overwrite_profile(&self) -> &crate::twin_overwrite::ComputeOverwriteProfile {
-        self.overwrite
-            .get_or_init(|| crate::twin_overwrite::analyze_container(self.stage, &self.container))
+    /// Cache provenance with the proof. A VICPACK1 entry is compiled from
+    /// the translator's HLSL. Loose files win over pack entries and can
+    /// have different control flow even with identical binding sidecars.
+    pub(crate) fn overwrite_profile(
+        &self,
+    ) -> &(crate::twin_overwrite::ComputeOverwriteProfile, bool) {
+        self.overwrite.get_or_init(|| {
+            let packed = self.translated().is_some_and(|t| t.replaced)
+                && crate::shader_replace::is_packed(&self.hash, self.stage);
+            (
+                crate::twin_overwrite::analyze_container(self.stage, &self.container),
+                packed,
+            )
+        })
     }
 
     /// A copy ([`Shader::unkept`]) is let go: its translation is no longer
@@ -387,7 +398,6 @@ impl Shader {
     /// stages and for a program whose quad mask variant does not translate (said
     /// once: its draws with a quad sample mask are drawn whole).
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
-        const _: fn(&str, &str) -> bool = crate::shader_replace::is_packed;
         timed(
             &self.quad,
             || {

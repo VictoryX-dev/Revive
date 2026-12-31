@@ -9,7 +9,7 @@ an input poll one more (`vx_hle::bench::pad_state`).
 
 ## What a run does
 
-With `REVIVE_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`):
+With `REVIVE_BENCH=<path.toml>` (or `builtin:smoke`, `builtin:cruise`, `builtin:spikes`):
 
 1. Waits for the player to be in the world, pressing `A` through the menus
    with synthetic GameInput presses (no window focus needed), then waits
@@ -53,7 +53,10 @@ The log goes to stderr (as every ReVIve log line; `REVIVE_LOG` filters it).
 
 Logs the player's position every 5 s (`BENCH_COORDS`) and appends a
 `[[spot]]` to `%LOCALAPPDATA%\VictoryX\bench_bookmarks.toml` on **Ctrl+F11**
-(ReVIve: Ctrl+F9; ReVIve's F9 toggles its performance panel).
+(ReVIve's F9 toggles its performance HUD; `vx-hle/src/bench.rs` intentionally
+keeps `bench_bookmarks.toml` under `%LOCALAPPDATA%\VictoryX\` so bookmark files
+stay shared across forks while ReVIve's saves, settings, and caches live in
+`%LOCALAPPDATA%\ReVIve\{data,cache}`).
 
 ## How it reaches the game
 
@@ -77,7 +80,7 @@ Logs the player's position every 5 s (`BENCH_COORDS`) and appends a
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `REVIVE_BENCH` | `<path.toml>`, `builtin:smoke`, `builtin:cruise` | unset (off) | Runs the automated benchmark (and the bookmark watcher), then ends the process. |
+| `REVIVE_BENCH` | `<path.toml>`, `builtin:smoke`, `builtin:cruise`, `builtin:spikes` | unset (off) | Runs the automated benchmark (and the bookmark watcher), then ends the process. |
 | `REVIVE_BENCH_COORDS` | `1` | unset (off) | The coordinate log and the Ctrl+F11 bookmarks only. |
 | `REVIVE_BENCH_CSV` | `<file.csv>` or folder | unset (off) | Records per-frame measurements and wait samples. Exclude [partial recordings](../../docs/BENCHMARKING.md#recognizing-incomplete-recordings) from scoring. |
 | `REVIVE_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below tier 1.1, for measurements with and without it. |

@@ -52,7 +52,7 @@
 | `ReVIve-AMD-{{STEM}}.zip` | Release build (portable archive) |
 | `ReVIve-AMD-diagnostic-{{STEM}}.zip` | Diagnostics build (more logging and debugging switches; slower) |
 
-Coming from VictoryX: the `.msi` installs over it and replaces it, shortcuts included (the launcher is now `revive.exe`, the runtime `revive-runtime.exe`). Settings, saves and the pipeline cache in `%LOCALAPPDATA%\VictoryX` stay where they are.
+Coming from an earlier VictoryX install: the `.msi` installs over it and replaces it, shortcuts included (the launcher is `revive.exe`, the runtime `revive-runtime.exe`). User data, logs, backups, mods, and the shader/pipeline cache now live in isolated `%LOCALAPPDATA%\ReVIve\{data,cache,logs,backups,mods,sdk}` folders; on first launch ReVIve safely migrates earlier saves and any ReVIve-only `revive-cache` from `%LOCALAPPDATA%\VictoryX` without touching shared files used by other forks.
 
 {{THIRD_PARTY}}
 

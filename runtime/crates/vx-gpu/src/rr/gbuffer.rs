@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use smallvec::SmallVec;
 
-use super::Map;
+use super::{GuideStamp, Map};
 use crate::object::This;
 use crate::resource::HostTexture;
 
@@ -31,11 +31,72 @@ struct Slot {
 
 #[derive(Clone)]
 pub(crate) struct Bound {
-    pub frame: u64,
-    #[allow(dead_code)]
+    pub(super) stamp: GuideStamp,
     pub slots: SmallVec<[usize; 8]>,
     pub textures: SmallVec<[Option<Arc<HostTexture>>; 8]>,
     pub size: [u32; 2],
+}
+
+/// A pair resolved from the dispatch's global table. Keep the actual host
+/// resources together through recording, even when another worker rebinds RTVs.
+pub(crate) struct DenoiseInputs {
+    pub size: [u32; 2],
+    pub normals: (usize, Arc<HostTexture>),
+    pub specular: (usize, Arc<HostTexture>),
+}
+
+pub(crate) fn direct_enabled() -> bool {
+    static DEFAULT: OnceLock<Map> = OnceLock::new();
+    super::map()
+        == Some(Ok(
+            DEFAULT.get_or_init(|| Map::parse(super::BUILT_IN).unwrap())
+        ))
+}
+
+impl DenoiseInputs {
+    pub(crate) fn for_render(direct: Option<Self>, render: [u32; 2]) -> Result<Self, &'static str> {
+        if let Some(pair) = direct.filter(|pair| pair.size == render) {
+            return Ok(pair);
+        }
+        let bound = latest_for(render).ok_or("G-buffer guides not yet captured for render size")?;
+        if !bound.fresh(super::MAX_FRESH_FRAMES) {
+            return Err("G-buffer guides are stale");
+        }
+        let slot = |i: usize| {
+            let resource = *bound.slots.get(i)?;
+            let texture = bound.textures.get(i)?.as_ref()?.clone();
+            Some((resource, texture))
+        };
+        Ok(Self {
+            size: render,
+            normals: slot(1).ok_or("G-buffer normal target missing")?,
+            specular: slot(2).ok_or("G-buffer specular target missing")?,
+        })
+    }
+
+    /// DLSS also needs albedo. Only publish a complete set for the built-in
+    /// mapping. Custom mappings continue to require their configured RTV pass.
+    pub(crate) fn record_with_albedo(self, albedo: (usize, Arc<HostTexture>)) {
+        let mut cache = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+        cache.record(Bound {
+            stamp: GuideStamp::now(),
+            slots: smallvec::smallvec![albedo.0, self.normals.0, self.specular.0],
+            textures: smallvec::smallvec![
+                Some(albedo.1),
+                Some(self.normals.1),
+                Some(self.specular.1)
+            ],
+            size: self.size,
+        });
+    }
+}
+
+impl Bound {
+    /// Read Present after acquiring the snapshot. Sampling it before taking
+    /// the cache lock could reject a just-published binding as "future".
+    pub(super) fn fresh(&self, limit: u64) -> bool {
+        self.stamp.fresh_at(GuideStamp::now(), limit)
+    }
 }
 
 const MAX_CACHED_SIZES: usize = 8;
@@ -48,19 +109,21 @@ struct SizeCache {
 impl SizeCache {
     fn record(&mut self, bound: Bound) {
         if let Some(existing) = self.entries.iter_mut().find(|e| e.size == bound.size) {
-            *existing = bound;
+            if bound.stamp >= existing.stamp {
+                *existing = bound;
+            }
             return;
         }
         if self.entries.len() >= MAX_CACHED_SIZES
-            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.frame)
+            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.stamp)
         {
             self.entries.swap_remove(oldest);
         }
         self.entries.push(bound);
     }
 
-    fn reset(&mut self, keep_frame: Option<u64>) {
-        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+    fn reset(&mut self, cut: Option<GuideStamp>) {
+        self.entries.retain(|bound| bound.stamp.keep(cut));
     }
 
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
@@ -68,13 +131,13 @@ impl SizeCache {
     }
 
     fn latest(&self) -> Option<Bound> {
-        self.entries.iter().max_by_key(|b| b.frame).cloned()
+        self.entries.iter().max_by_key(|b| b.stamp).cloned()
     }
 }
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
 
-pub(super) fn reset(keep_frame: Option<u64>) {
+pub(super) fn reset(keep_frame: Option<GuideStamp>) {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
 }
 
@@ -316,7 +379,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             textures.push(None);
         }
     }
-    let frame = crate::queue::presented() + 1;
+    let stamp = GuideStamp::now();
     static LOGGED: AtomicBool = AtomicBool::new(false);
     let probing = want_probe.is_some();
     let key = should_format_pass_key(LOGGED.load(Relaxed), probing).then(|| {
@@ -335,15 +398,25 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
                 .collect();
             tracing::info!(pass = %key, ?size, slots = ?slot_desc, "Ray Reconstruction: G-buffer pass matched");
         }
-        LATEST.lock().unwrap_or_else(|e| e.into_inner()).record(Bound {
-            frame,
-            slots: resolved.iter().map(|s| s.resource).collect(),
-            textures,
-            size,
-        });
+        LATEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(Bound {
+                stamp,
+                slots: resolved.iter().map(|s| s.resource).collect(),
+                textures,
+                size,
+            });
     }
     if let (Some(frames), Some(key)) = (want_probe, &key) {
-        record_probe(frame, &resolved, depth_resource, depth_format, key, frames);
+        record_probe(
+            stamp.present,
+            &resolved,
+            depth_resource,
+            depth_format,
+            key,
+            frames,
+        );
     }
 }
 
@@ -353,7 +426,10 @@ mod tests {
 
     fn bound_entry(frame: u64, slots: &[usize], size: [u32; 2]) -> Bound {
         Bound {
-            frame,
+            stamp: GuideStamp {
+                origin: 0,
+                present: frame,
+            },
             slots: SmallVec::from_slice(slots),
             textures: SmallVec::from_elem(None, slots.len()),
             size,
@@ -447,9 +523,12 @@ mod tests {
         let aux = [1280, 720];
         cache.record(bound_entry(12, &[1], main));
         cache.record(bound_entry(13, &[2], aux));
-        cache.reset(Some(13));
+        cache.reset(Some(GuideStamp {
+            origin: 0,
+            present: 13,
+        }));
         assert!(cache.latest_for(main).is_none());
-        assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
+        assert_eq!(cache.latest_for(aux).unwrap().stamp.present, 13);
         cache.reset(None);
         assert!(cache.latest().is_none());
     }
@@ -461,7 +540,7 @@ mod tests {
         cache.record(bound_entry(100, &[9, 8, 7], [1024, 1024]));
         let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
         assert_eq!(main.slots.as_slice(), &[1, 2, 3]);
-        assert_eq!(main.frame, 100);
+        assert_eq!(main.stamp.present, 100);
         assert!(!main.slots.spilled());
     }
 
@@ -474,12 +553,21 @@ mod tests {
     }
 
     #[test]
+    fn delayed_worker_cannot_displace_newer_guides() {
+        let mut cache = SizeCache::default();
+        let size = [1712, 960];
+        cache.record(bound_entry(21, &[1, 2, 3], size));
+        cache.record(bound_entry(20, &[4, 5, 6], size));
+        assert_eq!(cache.latest_for(size).unwrap().slots.as_slice(), &[1, 2, 3]);
+    }
+
+    #[test]
     fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
         let mut cache = SizeCache::default();
         cache.record(bound_entry(10, &[1], [2560, 1440]));
         cache.record(bound_entry(11, &[2], [2560, 1440]));
         let updated = cache.latest_for([2560, 1440]).unwrap();
-        assert_eq!(updated.frame, 11);
+        assert_eq!(updated.stamp.present, 11);
         assert_eq!(updated.slots.as_slice(), &[2]);
 
         for i in 1..=MAX_CACHED_SIZES {

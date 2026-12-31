@@ -11,7 +11,12 @@ same choice. Port each egui page's behaviour from `launcher/src/app/*.rs`.
 `revive.exe` (`scripts/package.ps1` builds `launcher-web/`); the egui launcher in `launcher/` stays
 in the source as a fallback, built and tested by CI, not shipped. The page needs Microsoft's Edge
 WebView2 Runtime: `src/window.rs` checks for it at the start and, when it is missing, says so with
-Microsoft's download page (nothing is bundled or downloaded by the launcher).
+Microsoft's download page (WebView2 itself is never bundled or auto-downloaded). Optional vendor
+SDKs (NVIDIA DLSS 4, Intel XeSS 3, AMD FidelityFX 2.4.0, AMD AGS 6.3.1, Microsoft D3D12 Agility SDK
+1.620.2, SDL3 3.4.22) and pinned Microsoft DirectXShaderCompiler `1.8.2502` are downloaded only on
+explicit user click (`src/sdk_install.rs`, `src/preparation.rs`), verified against pinned FIPS 180-4
+SHA-256 digests before atomic installation into `<runtime_dir>\<subdir>` or
+`%LOCALAPPDATA%\ReVIve\sdk\{dlss,xess,fidelityfx,ags,dxc}`.
 
 ## Design system: Nordic Slate & Cherry
 
@@ -47,10 +52,12 @@ black, no pure white for text, no `#FF0000`/`#FF1A27`):
 launcher-web/
   Cargo.toml, build.rs, tauri.conf.json, capabilities/default.json
   src/main.rs            the CLI (cli.rs: --play, --print-profile, --launch) and the shared modules
-  src/window.rs          the frameless window
-  src/core.rs            Core: the state behind the page (LauncherApp of launcher/src/app.rs without drawing)
+  src/window.rs          the frameless window and WebView2 presence check
+  src/core.rs            Core: the state behind the page (isolated %LOCALAPPDATA%\ReVIve paths, migration, settings.ini schema-1 guard)
+  src/preparation.rs     offline `prepare-pipelines`, `compile-shader-pack` (`shader-pack.bin` / `VICPACK1`), and one-click DXC 1.8.2502 installer
+  src/sdk_install.rs     one-click SHA-256-verified vendor SDK downloader (DLSS 4, XeSS 3, FidelityFX 2.4.0, AMD AGS 6.3.1, Agility SDK 1.620.2, SDL3 3.4.22)
   src/commands/mod.rs    App, with(), the invoke_handler list
-  src/commands/<page>.rs one module per page: shell, play, settings, warmup, mods, tools, help
+  src/commands/<page>.rs one module per page: shell, play, settings, warmup (+ preflight/recording), mods (+ mods_trash), keys (+ keys_file), tools, help
   frontend/              built into the exe (tauri.conf.json frontendDist)
     index.html, css/base.css (tokens, components), css/shell.css (shell)
     js/main.js (shell, router, keys), js/api.js, js/ui.js, js/fx.js, js/morph.js, js/palette.js, js/icons.js
@@ -63,6 +70,13 @@ launcher-web/
 ```
 
 Pages: `play`, `warmup`, `mods`, `settings`, `keys`, `tools`, `help` (sidebar order, keys 1-7).
+
+Isolated user data lives under `%LOCALAPPDATA%\ReVIve\{data,cache,logs,backups,mods,sdk}` (with safe
+first-launch migration of saves and ReVIve-only `revive-cache` from `%LOCALAPPDATA%\VictoryX`, per-GPU
+`; Project ReVIve settings (schema = 1)` seeding, and automatic one-time `settings.before-revive.bak`
+backup + sanitization of unstamped copied `settings.ini` files). Warm-up drives both
+`revive-runtime.exe prepare-pipelines` and `revive-runtime.exe compile-shader-pack` (plus one-click
+NVIDIA `2048 MiB` shader heap + `--isolate-dxcache` setup).
 
 ## Ownership
 

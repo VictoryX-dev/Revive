@@ -50,7 +50,12 @@ static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut vx_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let regs = unsafe { &*regs };
+    if vx_hle::modules::wasapi_fix::is_lifecycle_transition(regs.rax, regs.ret) {
+        tracing::debug!("audio: lifecycle output transition");
+        return;
+    }
+    let on = regs.rdx & 0xFF != 0;
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
     if on && !was {
         tracing::warn!(

@@ -4784,6 +4784,7 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        list.flush_pending_twin_outs();
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -5433,6 +5434,9 @@ impl State {
         let _memo = crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
+        // Resolve before touching any cached bindings. A deferred depth
+        // pass replaces the heaps, targets and pipeline on the host list.
+        list.flush_pending_twin_outs();
         if list.pass_state_left() {
             self.set_again(list);
         }
@@ -6979,6 +6983,18 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // The proof reads descriptor records after bind. A persistent
+        // table rewritten in between cannot describe what we bound.
+        let twin_tables = (list.has_pending_twin_ins() || list.tracks_planar_twins()).then(|| {
+            p.stages
+                .iter()
+                .flat_map(|stage| &stage.plan.tables)
+                .filter_map(|t| {
+                    snapshot_table_slot(self.roots_ref(true), &self.table_slots[1], t.slot)
+                })
+                .filter(|s| s.persistent)
+                .collect::<smallvec::SmallVec<[_; 4]>>()
+        });
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -7012,8 +7028,11 @@ impl State {
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
-        if list.has_pending_twin_ins() {
-            self.resolve_pending_twin_ins(list, p, [x, y, z]);
+        if let Some(tables) = twin_tables {
+            self.resolve_pending_twin_ins(list, p, [x, y, z], &tables);
+        } else if list.has_pending_twin_ins() || list.tracks_planar_twins() {
+            list.forget_planar_twins();
+            list.flush_pending_twin_ins();
         }
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
@@ -7062,37 +7081,77 @@ impl State {
 
     /// Evaluates deferred `twin_in` copies on `list` against the compute
     /// dispatch `p` of `groups` thread groups about to run (`REVIVE_TWIN_OVERWRITE_SKIP`).
-    fn resolve_pending_twin_ins(&self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) {
+    fn resolve_pending_twin_ins(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        groups: [u32; 3],
+        tables: &[PromotedTableSnapshot],
+    ) {
         use crate::descriptor::View;
         use crate::twin_overwrite::{BoundView, evaluate_pending_for_dispatch};
-        let Some(stage) = p.stages.first() else {
+        let unknown = || {
+            list.forget_planar_twins();
             list.flush_pending_twin_ins();
-            return;
         };
-        if groups[0] > crate::indirect::PART {
-            list.flush_pending_twin_ins();
-            return;
+        let [stage] = p.stages.as_slice() else {
+            return unknown();
+        };
+        let translated = stage.translated();
+        let host = &translated.host;
+        let (profile, packed) = stage.shader.overwrite_profile();
+        let unverified =
+            crate::twin_overwrite::unverified_replacement(translated.replaced, *packed);
+        let has_indexed = !host.root_indexed_views.is_empty()
+            || stage.plan.tables.iter().any(|t| !t.indexed.is_empty());
+        if groups[0] > crate::indirect::PART
+            || profile.has_dynamic_heap
+            || has_indexed
+            || unverified
+        {
+            return unknown();
         }
-        let replaced = stage.translated().replaced;
-        let has_indexed = stage.plan.tables.iter().any(|t| !t.indexed.is_empty());
-        let profile = stage.shader.overwrite_profile();
-        if profile.has_dynamic_heap || has_indexed || replaced {
-            list.flush_pending_twin_ins();
-            return;
+        // Plan::of retains the original table entries, including promoted
+        // texture views. Check the source coordinates of *all* promotions
+        // (also those bound as bundles) before relying on that invariant.
+        for (promotions, expected) in [
+            (&host.promoted_table_srvs, ResourceType::Srv),
+            (&host.promoted_table_uavs, ResourceType::Uav),
+        ] {
+            for &(_, slot, entry, _) in promotions {
+                if !stage
+                    .plan
+                    .tables
+                    .iter()
+                    .any(|t| t.slot == slot && t.named.get(entry as usize) == Some(&Some(expected)))
+                {
+                    return unknown();
+                }
+            }
         }
         let roots = self.roots_ref(true);
         let mut bound_views: Vec<BoundView> = Vec::new();
         for table_plan in &stage.plan.tables {
-            let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
-                continue;
-            };
+            let _guard = tables
+                .iter()
+                .find(|t| t.slot == table_plan.slot)
+                .and_then(|t| crate::list::table_reading(t.persistent_idx));
             for (entry, kind_opt) in table_plan.named.iter().enumerate() {
                 let Some(kind) = kind_opt else { continue };
                 if !matches!(kind, ResourceType::Srv | ResourceType::Uav) {
                     continue;
                 }
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                    return unknown();
+                };
+                if !self
+                    .heap_of(table)
+                    .is_some_and(|heap| (entry as u32) < entries_in(heap, table))
+                {
+                    return unknown();
+                }
                 let Some(view) = crate::descriptor::view(table + (entry as u64) * 32) else {
-                    continue;
+                    return unknown();
                 };
                 match view {
                     View::Shader(res, desc) => {
@@ -7108,7 +7167,21 @@ impl State {
                         }
                     }
                     View::Unordered(res, _, desc) => {
+                        if *kind != ResourceType::Uav {
+                            return unknown();
+                        }
                         if let Some((copy, _)) = (res != 0).then(|| crate::resource::host_side(res as This)).flatten() {
+                            // A promoted view with the wrong shape can bind a null
+                            // descriptor. It cannot prove a write to the real twin.
+                            if host.promoted_table_uavs.iter().any(|&(_, slot, n, shape)| {
+                                slot == table_plan.slot
+                                    && n == entry as u32
+                                    && desc.is_none_or(|d| {
+                                        !matches!((shape & 0x3f, d[1]), (2, 4) | (7, 5))
+                                    })
+                            }) {
+                                return unknown();
+                            }
                             bound_views.push(BoundView {
                                 table_slot: table_plan.slot,
                                 table_entry: entry as u32,
@@ -7133,6 +7206,10 @@ impl State {
                 }
             }
         }
+        if !persistent_tables_unchanged(tables) {
+            return unknown();
+        }
+        list.observe_planar_twins(&bound_views);
         list.resolve_pending_twin_ins(|pending| {
             // SAFETY: `pending.depth.texture` is a live `ID3D12Resource`.
             let desc = unsafe { pending.depth.texture.GetDesc() };
@@ -7148,7 +7225,7 @@ impl State {
                 groups,
                 &bound_views,
                 has_indexed,
-                replaced,
+                unverified,
             )
         });
     }

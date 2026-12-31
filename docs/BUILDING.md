@@ -64,7 +64,7 @@ For fast local gameplay testing: `scripts\dev-build.ps1` builds with `--profile 
 
 The runtime requires its compiled replacement shaders (`runtime/shaders/replace/*.hlsl`; see that folder's `README.md` for the binding contract):
 
-- **In a build tree:** `cargo build` invokes `apps/victory/build.rs`, compiling each shader into `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection and debug info stripped), plus `heap-2097152\` variants for shaders including `view_heap_layout.hlsli` and `nvidia-od\` variants where required, and copies `.views`/`.interface` files beside them. `revive-runtime.exe` automatically checks `shader-replace\` beside itself and up to two parent folders (finding `target\shader-replace`).
+- **In a build tree:** `cargo build` invokes `apps/victory/build.rs`, compiling each shader into `runtime\target\shader-replace\<hash>.<stage>.dxil` (validated, reflection and debug info stripped), plus `heap-2097152\` variants for shaders including `view_heap_layout.hlsli` and `nvidia-od\` variants where required, and copies `.views`, `.interface`, and promoted SM 6.6 binding sidecars (`.cbvs`, `.srvs`, `.tsrvs`, `.tuavs`) beside them. `revive-runtime.exe` automatically checks `shader-replace\` beside itself and up to two parent folders (finding `target\shader-replace`).
 - **In a package:** `shader-replace\` sits beside `revive-runtime.exe` (or override with `REVIVE_SHADER_REPLACE=<folder>`).
 - **Build kind (`rt-counts.txt`):** a few replacements count their ray-tracing position reads only in the diagnostics build (`REVIVE_RT_COUNTS`), so `build.rs` writes `diagnostics` or `release` into `shader-replace\rt-counts.txt`. `package.ps1` warns when it does not match the package; a diagnostics runtime given a `release` folder says in its report that those reads are not counted. `build-release.ps1 -DiagnosticShaderReplaceDir` (or `REVIVE_SHADER_REPLACE_DIAGNOSTIC`) gives the Diagnostic package a folder of its own kind.
 - **Pinned release DXC:** Official packages compile replacement shaders with pinned **DXC 1.8.2502** (fetched and SHA-256-verified by `scripts/fetch-third-party.ps1`), because other DXC versions previously emitted containers that caused GPU hangs.
@@ -86,15 +86,17 @@ The runtime requires its compiled replacement shaders (`runtime/shaders/replace/
     -WithFidelityFx -FidelityFxDir "<FidelityFX SDK DLLs>" `
     -WithAgilitySdk -AgilitySdkDir "<unpacked Microsoft.Direct3D.D3D12>" `
     -WithSdl -SdlDir "<unpacked SDL3 win32-x64>" `
+    -WithDxc -DxcDir "<pinned DXC 1.8.2502>" `
     -WithMsvcRuntime
 ```
 
 | Parameter | What it adds |
 | :--- | :--- |
-| `-ShaderReplaceDir` (or `REVIVE_SHADER_REPLACE`) | `shader-replace\` (verified: one `.dxil` per source in both heap layouts) |
-| `-WithFidelityFx -FidelityFxDir` | `fidelityfx\`: AMD's four signed DX12 DLLs and `LICENSE-AMD-FidelityFX.md` |
+| `-ShaderReplaceDir` (or `REVIVE_SHADER_REPLACE`) | `shader-replace\` (verified: one `.dxil` per source in both heap layouts, plus sidecars and `rt-counts.txt`) |
+| `-WithFidelityFx -FidelityFxDir` | `fidelityfx\`: AMD's four signed DX12 DLLs (`loader`, `upscaler`, `framegeneration`, `denoiser`) and `LICENSE-AMD-FidelityFX.md` |
 | `-WithAgilitySdk -AgilitySdkDir` | `D3D12\D3D12Core.dll` and Microsoft's licence; exported `D3D12SDKVersion` must match `apps/victory/src/agility.rs` |
 | `-WithSdl -SdlDir` | `SDL3.dll` and `LICENSE-SDL3.txt` (zlib licence) |
+| `-WithDxc -DxcDir` | `dxc.exe`, `dxcompiler.dll`, `dxil.dll`, and `LICENSE-DXC.txt` (SHA-256 and Microsoft Authenticode verified against `packaging/third-party.txt` for pinned DXC `1.8.2502`) |
 | `-WithMsvcRuntime [-MsvcRuntimeDir]` | `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` from Visual Studio's redistributable folder |
 | `-NoMsi` | Skip building `<Name>.msi` (used for Diagnostic packages) |
 | `-SkipLauncherBuild` | Reuse an already-built `revive.exe` (used on the Diagnostic pass of `-Configuration Both`) |
@@ -127,6 +129,6 @@ Stable releases (`vMAJOR.MINOR.PATCH`) are triggered manually via `workflow_disp
 
 ---
 
-## First start
+## First start & offline warm-up
 
-A new build, empty cache folder, or graphics driver update compiles every pipeline once at the menu while input is held (~6.5 minutes on the 16-thread reference system; longer on fewer cores). Subsequent starts take seconds. Caches live under `%LOCALAPPDATA%\VictoryX\game\cache`.
+A new build, empty cache folder, or graphics driver update compiles every listed pipeline once at the menu while input is held (~6.4 minutes on the 16-thread reference system; longer on fewer cores), or can be warmed ahead of starting the game via **Warm-up → Prepare now** (`revive-runtime.exe prepare-pipelines <game-exe>`). After playing once to record `created-shaders.bin`, **Warm-up → AOT DXC Shader Pack** (`revive-runtime.exe compile-shader-pack`) can also compile the costliest shaders ahead of time into `shader-pack.bin` (`VICPACK1`) using the bundled `dxc.exe` `1.8.2502`. Subsequent starts take seconds. Isolated caches live under `%LOCALAPPDATA%\ReVIve\cache` (`REVIVE_CACHE_DIR`), and user saves/settings live under `%LOCALAPPDATA%\ReVIve\data` (`REVIVE_DATA_DIR`).

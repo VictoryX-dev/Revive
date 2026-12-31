@@ -43,8 +43,44 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(Arc<HostTexture>, u64)>> = Mutex::new(None);
-static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
+static HIT: Mutex<Option<(Arc<HostTexture>, GuideStamp)>> = Mutex::new(None);
+static VIEW: Mutex<Option<(View, GuideStamp)>> = Mutex::new(None);
+
+/// Recording workers follow the title's origin event. Submission can finish
+/// the preceding Present between any two workers, including during a cut.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct GuideStamp {
+    origin: u64,
+    present: u64,
+}
+
+impl GuideStamp {
+    fn now() -> Self {
+        Self {
+            origin: crate::frame::current(),
+            present: crate::queue::presented() + 1,
+        }
+    }
+
+    fn fresh_at(self, now: Self, limit: u64) -> bool {
+        let age = now.present.saturating_sub(self.present);
+        if self.origin == 0 || now.origin == 0 {
+            return age <= limit;
+        }
+        // Keep a Present backstop even if the origin clock stops advancing.
+        now.origin.saturating_sub(self.origin) <= limit && age <= limit + 1
+    }
+
+    fn keep(self, cut: Option<Self>) -> bool {
+        cut.is_some_and(|now| {
+            if self.origin == 0 || now.origin == 0 {
+                self.present == now.present
+            } else {
+                self.origin == now.origin && self.present.abs_diff(now.present) <= 1
+            }
+        })
+    }
+}
 static PREV_WORLD_TO_CLIP: Mutex<Option<([[f32; 4]; 4], [u32; 2])>> = Mutex::new(None);
 
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset` values valid for DLSS Ray Reconstruction (`nvsdk_ngx_defs_dlssd.h`).
@@ -502,15 +538,7 @@ impl View {
         if !(fov > 0.01 && fov < 3.1) || render[0] == 0 || render[1] == 0 {
             return None;
         }
-        let (w, h) = (render[0] as f32, render[1] as f32);
-        let aspect = w / h;
-        let grid = 16.0f32;
-        let min_aspect = ((w - grid).max(1.0) / (h + grid)).min(0.99 * aspect);
-        let max_aspect = ((w + grid) / (h - grid).max(1.0)).max(1.01 * aspect);
-        if !camera.aspect.is_finite()
-            || !(0.1..=10.0).contains(&camera.aspect)
-            || !(min_aspect..=max_aspect).contains(&camera.aspect)
-        {
+        if !camera_aspect_fits(camera.aspect, render) {
             return None;
         }
         let near = camera.near.min(camera.far);
@@ -541,6 +569,15 @@ impl View {
     }
 }
 
+fn camera_aspect_fits(camera_aspect: f32, render: [u32; 2]) -> bool {
+    let (w, h) = (render[0] as f32, render[1] as f32);
+    let aspect = w / h;
+    let grid = 16.0f32;
+    let min_aspect = ((w - grid).max(1.0) / (h + grid)).min(0.99 * aspect);
+    let max_aspect = ((w + grid) / (h - grid).max(1.0)).max(1.01 * aspect);
+    (0.1..=10.0).contains(&camera_aspect) && (min_aspect..=max_aspect).contains(&camera_aspect)
+}
+
 /// Latest validated camera view for `render` (`[width, height]`), refreshing from
 /// `crate::dlssfg::title_camera` when called on the upscaler dispatch thread.
 #[allow(dead_code)]
@@ -548,10 +585,7 @@ pub(crate) fn latest_camera_view(render: [u32; 2]) -> Option<CameraView> {
     if render[0] == 0 || render[1] == 0 {
         return None;
     }
-    note_view(render);
-    let now = crate::queue::presented() + 1;
-    let limit = fresh_frames();
-    let v = view(&(now.saturating_sub(limit)..=now))?;
+    let v = view(render)?;
     Some(CameraView {
         world_to_view: v.world_to_view,
         cam_pos: cam_pos_from_world_to_view(&v.world_to_view),
@@ -567,12 +601,14 @@ pub(crate) fn latest_camera_view(render: [u32; 2]) -> Option<CameraView> {
 /// guide a constant N·V. Read here, where frame generation reads it, since the
 /// title picks the record by the drawing thread's flags.
 pub(crate) fn note_view(render: [u32; 2]) {
+    let _ = capture_view(render);
+}
+
+fn capture_view(render: [u32; 2]) -> Option<View> {
     if camera_off() {
-        return;
+        return None;
     }
-    let Some(camera) = crate::dlssfg::title_camera() else {
-        return;
-    };
+    let camera = crate::dlssfg::title_camera()?;
     let Some(view) = View::of_camera(&camera, render) else {
         static REFUSED: AtomicBool = AtomicBool::new(false);
         if !REFUSED.swap(true, Relaxed) {
@@ -583,13 +619,15 @@ pub(crate) fn note_view(render: [u32; 2]) {
                 "Ray Reconstruction: the title's camera is not one of this render size; no camera matrix this frame (said once)"
             );
         }
-        return;
+        return None;
     };
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
         tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
     }
-    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+    let mut cached = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    *cached = Some((view, GuideStamp::now()));
+    Some(view)
 }
 
 /// Where the title keeps its reflections' specular hit distance: all six
@@ -652,7 +690,7 @@ pub(crate) fn note_hit_distance(resource: usize) {
             "Ray Reconstruction: captured the reflections' specular hit distance"
         );
     }
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((tex, crate::queue::presented() + 1));
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((tex, GuideStamp::now()));
 }
 
 /// Hit-distance formats the convert pass reads (`convert::hit_srv_format`):
@@ -703,7 +741,13 @@ pub(crate) fn guide_facts(render: [u32; 2]) -> Result<crate::native_denoiser::pl
             }
         })
         .collect();
-    Ok(GBufferFacts { pass_key, size: bound.size, frame: bound.frame, now: crate::queue::presented() + 1, slots })
+    Ok(GBufferFacts {
+        pass_key,
+        size: bound.size,
+        frame: bound.stamp.present,
+        now: crate::queue::presented() + 1,
+        slots,
+    })
 }
 
 fn turned_off(cell: &OnceLock<bool>, var: &str) -> bool {
@@ -725,14 +769,17 @@ fn hit_off() -> bool {
     turned_off(&OFF, "REVIVE_RR_HIT")
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+fn view(render: [u32; 2]) -> Option<View> {
     if camera_off() {
         return None;
     }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh.contains(&frame) {
-        return None;
-    }
+    // Consume this worker's validated viewport directly. Another worker can
+    // publish a different camera between capture and a second cache lookup.
+    let mut v = capture_view(render).or_else(|| {
+        let (v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+        (frame.fresh_at(GuideStamp::now(), fresh_frames()) && camera_aspect_fits(v.aspect, render))
+            .then_some(v)
+    })?;
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -770,9 +817,19 @@ pub(crate) fn creation_failed() {
 }
 
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
-    gbuffer::reset(keep_frame);
-    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
-    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let cut = keep_frame.map(|present| GuideStamp {
+        origin: crate::frame::current(),
+        present,
+    });
+    gbuffer::reset(cut);
+    let _ = HIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|(_, stamp)| !stamp.keep(cut));
+    let _ = VIEW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|(_, stamp)| !stamp.keep(cut));
     *PREV_WORLD_TO_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -868,7 +925,6 @@ pub(crate) fn prepare_guides(
     if flags & FFX_HDR == 0 {
         return fallback("colour input is not HDR");
     }
-    let now = crate::queue::presented() + 1;
     let bound = if let Some(bound) = gbuffer::latest_for(render) {
         bound
     } else if let Some(other) = gbuffer::latest() {
@@ -880,8 +936,7 @@ pub(crate) fn prepare_guides(
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
     let limit = fresh_frames();
-    let fresh = now.saturating_sub(limit)..=now;
-    if !fresh.contains(&bound.frame) {
+    if !bound.fresh(limit) {
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
@@ -893,7 +948,7 @@ pub(crate) fn prepare_guides(
     if !hit_off() && map.converts() {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((res, frame)) = noted
-            && fresh.contains(&frame)
+            && frame.fresh_at(GuideStamp::now(), limit)
             && res.shape() == [1, 1, 1]
             // SAFETY: a live D3D12 texture the `HostTexture` owns.
             && hit_format_taken(unsafe { res.texture.GetDesc() }.Format.0 as u32)
@@ -926,8 +981,7 @@ pub(crate) fn prepare_guides(
             .ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_host_texture(list, host_tex, name, &mut held, render)
     };
-    note_view(render);
-    let view = view(&fresh);
+    let view = view(render);
     let frustum_aspect = crate::dlss::effective_frustum_aspect(view.map(|v| v.aspect), render);
     let vtc = crate::dlss::view_to_clip(planes, fov, frustum_aspect, depth_inverted).or_else(|| {
         view.and_then(|v| v.planes.and_then(|p| crate::dlss::view_to_clip(p, v.fov, frustum_aspect, depth_inverted)))
@@ -1079,6 +1133,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn present_crossing_during_recording_preserves_same_origin_only_on_a_cut() {
+        let recorded = GuideStamp {
+            origin: 120,
+            present: 118,
+        };
+        let lighting = GuideStamp {
+            origin: 120,
+            present: 119,
+        };
+        assert!(recorded.keep(Some(lighting)));
+        assert!(recorded.fresh_at(lighting, 0));
+        assert!(!recorded.keep(None));
+        assert!(!recorded.keep(Some(GuideStamp {
+            origin: 121,
+            ..recorded
+        })));
+        assert!(recorded.fresh_at(
+            GuideStamp {
+                origin: 124,
+                present: 123
+            },
+            4
+        ));
+        assert!(!recorded.fresh_at(
+            GuideStamp {
+                origin: 125,
+                present: 123
+            },
+            4
+        ));
+        assert!(!recorded.fresh_at(
+            GuideStamp {
+                present: 124,
+                ..recorded
+            },
+            4
+        ));
+        assert!(!recorded.fresh_at(
+            GuideStamp {
+                origin: 0,
+                present: 123
+            },
+            4
+        ));
+    }
+
+    #[test]
     fn fade_override_can_only_shorten_the_guide_lifetime() {
         for value in ["", "invalid", "-1", "4", "30", "600"] {
             assert_eq!(guide_age_limit(value), 4);
@@ -1216,10 +1317,12 @@ mod tests {
         let at = [100.0_f32, -250.0, 42.5];
         let render = [2560, 1440];
         let v = View::of_camera(&camera(at, 60.0, 16.0 / 9.0), render).unwrap();
-        let frame = crate::queue::presented() + 1;
+        let frame = GuideStamp::now();
         *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, frame));
 
         assert!(latest_camera_view([0, 1440]).is_none());
+        assert!(!camera_aspect_fits(v.aspect, [1440, 1440]));
+        assert!(camera_aspect_fits(v.aspect, [1712, 960]));
         if !camera_off() && !translation_off() {
             let snap = latest_camera_view(render).expect("cached camera view");
             for (a, e) in snap.cam_pos.iter().zip(at) {

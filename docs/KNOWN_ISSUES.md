@@ -18,7 +18,7 @@ Defects and tested dead ends from the pre-r4 legacy core remain in Git history b
 - **Severity:** Medium (one-time wait)
 - **Evidence class:** 🟢 Confirmed in gameplay
 
-The runtime warms every pipeline at the menu with input held (`REVIVE_WARM_FROM_BLOBS=1`, always set by the launcher) so no shader compilation stalls happen in gameplay. From an empty cache this takes **about 6.4 minutes** on the 16-thread reference system (longer on fewer threads), with an on-screen counter. It repeats once after a GPU driver update or shader-translator change. Subsequent starts load the packed LZ4 blob cache in seconds. The launcher's *First Start* page explains the flow and provides *Rebuild pipelines* if a cache becomes suspect.
+The runtime warms every listed pipeline at the menu with input held (`REVIVE_HOLD_ALL_PIPELINES=1`) so no shader compilation stalls happen in gameplay. From an empty cache this takes **about 6.4 minutes** on the 16-thread reference system (longer on fewer threads), with an on-screen counter, or can be run ahead of launching the game via **Warm-up → Prepare now** (`revive-runtime.exe prepare-pipelines`). It repeats once after a GPU driver update, shader-translator change, or newly built **AOT DXC Shader Pack** (`shader-pack.bin`). Subsequent starts use `warm-manifest-v1.bin` and the packed LZ4 blob cache (`%LOCALAPPDATA%\ReVIve\cache`) in seconds. The launcher's **Warm-up** page provides offline pipeline preparation, AOT DXC shader pack compilation, cache import, and *Rebuild pipelines* if a cache becomes suspect.
 
 ---
 
@@ -36,7 +36,7 @@ Moving rapidly into unloaded areas can still cause short hitches. Although r6 an
 - **Severity:** High (breaking change)
 - **Evidence class:** 🟢 Confirmed
 
-Saves created on builds earlier than `2026.12.06-r4` are incompatible with the current runtime core. Saves and settings live under `%LOCALAPPDATA%\VictoryX\game\data` when launched through `revive.exe`.
+Saves created on builds earlier than `2026.12.06-r4` are incompatible with the current runtime core. Saves and settings live under isolated `%LOCALAPPDATA%\ReVIve\data` (`REVIVE_DATA_DIR`) when launched through `revive.exe` (compatible post-r4 saves in `%LOCALAPPDATA%\VictoryX\game\data` are migrated automatically on first launch, and unstamped foreign/copied `settings.ini` files are backed up once to `settings.before-revive.bak` and sanitized for the active GPU).
 
 ---
 
@@ -54,7 +54,7 @@ Frame generation presents generated and native frames evenly from a dedicated sw
 - **Severity:** Medium
 - **Evidence class:** ⚪ Wider validation needed
 
-Reference gameplay benchmarks are from a single AMD system. NVIDIA paths (DLSS with user-supplied DLLs, `nvidia-od/` replacement shader variants, `revive-runtime.exe nv-profile`) and Intel CPU emulation of console AMD-only instructions (`vx-loader/src/crash.rs`, `console_insn.rs`) are implemented, but broader validation across NVIDIA GPUs and Intel CPUs is still needed.
+Reference gameplay benchmarks are from a single AMD system. NVIDIA GPU paths (DLSS SR/FG, **DLSS 4 Transformer Ray Reconstruction** Preset E, `nvidia-od/` replacement shader variants, `REVIVE_SPLIT_MAD`, `REVIVE_CLAMP_INDIRECT`, opt-in NVAPI CVV `REVIVE_CVV`, and `revive-runtime.exe nv-profile --mb 2048 --isolate-dxcache`), Intel GPU upscaling (**XeSS 3 + XeFG + XeLL**), and Intel CPU fast paths (`REVIVE_NATIVE_CLEARING`, atomic SSE4a `insertq` native SSE2 thunks `REVIVE_PATCH_INSERTQ`, in-place `MWAITX` patching `REVIVE_PATCH_MWAITX`, AVX2 tiling/DSP `REVIVE_INTEL_SIMD`, Arrow Lake hybrid P+E scheduling, plus VEH fallback in `vx-loader/src/crash.rs` and `console_insn.rs`) are implemented, but broader gameplay validation across NVIDIA/Intel GPUs and Intel CPUs is still needed.
 
 ---
 

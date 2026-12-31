@@ -146,6 +146,41 @@ pub(crate) struct PendingTwinIn {
     pub(crate) work_seen: bool,
 }
 
+/// A pack entry and an ordinary translation share the native program's
+/// store proof. Matching a loose override's interface cannot prove its stores.
+pub(crate) fn unverified_replacement(replaced: bool, packed: bool) -> bool {
+    replaced && !packed
+}
+
+/// May-write set for a whole, same-list planar UAV window. An unclassified
+/// operation ends tracking, which falls back to copying both planes.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct PlaneWrites {
+    pub(crate) depth: bool,
+    pub(crate) stencil: bool,
+}
+
+impl PlaneWrites {
+    pub(crate) const BOTH: Self = Self {
+        depth: true,
+        stencil: true,
+    };
+
+    pub(crate) fn observe(&mut self, depth: usize, views: &[BoundView]) {
+        for v in views.iter().filter(|v| v.is_uav) {
+            if v.is_placed {
+                *self = Self::BOTH;
+            } else if v.depth_id == depth {
+                match uav_desc_info(true, 1, v.desc) {
+                    Some(info) if info.targets_colour_twin => self.stencil = true,
+                    Some(_) => self.depth = true,
+                    None => *self = Self::BOTH,
+                }
+            }
+        }
+    }
+}
+
 /// Snapshot of one bound texture descriptor for runtime overwrite/alias checks.
 #[derive(Clone, Debug)]
 pub(crate) struct BoundView {
@@ -255,9 +290,9 @@ pub(crate) fn evaluate_pending_for_dispatch(
     dispatch_groups: [u32; 3],
     bound_views: &[BoundView],
     has_indexed_views: bool,
-    replaced_shader: bool,
+    unverified_replacement: bool,
 ) -> DispatchDecision {
-    if profile.has_dynamic_heap || has_indexed_views || replaced_shader {
+    if profile.has_dynamic_heap || has_indexed_views || unverified_replacement {
         return DispatchDecision::FlushNow;
     }
     if dispatch_groups[0] == 0 || dispatch_groups[1] == 0 || dispatch_groups[2] == 0 {
@@ -277,10 +312,10 @@ pub(crate) fn evaluate_pending_for_dispatch(
             touches_depth = true;
         }
     }
+    if pooled && placed_view_seen {
+        return DispatchDecision::FlushNow;
+    }
     if !touches_depth {
-        if pooled && placed_view_seen {
-            return DispatchDecision::FlushNow;
-        }
         return DispatchDecision::KeepPending;
     }
 
@@ -293,10 +328,18 @@ pub(crate) fn evaluate_pending_for_dispatch(
             v.is_uav && v.table_slot == t.table_slot && v.table_entry == t.table_entry && v.depth_id == depth_id
         })?;
         let info = uav_desc_info(planar, slices, bv.desc)?;
-        if !info.targets_colour_twin || info.array_size == 0 {
+        let array = bv.desc.map_or(slices > 1, |d| d[1] == 5);
+        if array != (t.dim == TargetDim::Tex2DArray)
+            || !info.targets_colour_twin
+            || info.array_size == 0
+            || info.mip_slice >= mips
+        {
             return None;
         }
         let slice_end = info.first_slice.checked_add(info.array_size)?;
+        if slice_end > slices {
+            return None;
+        }
         let all_sub_covered = indices.iter().all(|&idx| {
             let m = idx % mips;
             let s = idx / mips;
@@ -1318,6 +1361,50 @@ mod tests {
     }
 
     #[test]
+    fn planar_windows_accumulate_only_the_target_planes() {
+        let view = |format, plane| BoundView {
+            table_slot: 0,
+            table_entry: 2,
+            is_uav: true,
+            is_placed: false,
+            depth_id: 7,
+            desc: Some([format, 4, 0, plane, 0, 0, 0, 0, 0, 0]),
+        };
+        let mut writes = PlaneWrites::default();
+        writes.observe(7, &[view(47, 0)]);
+        writes.observe(8, &[view(46, 0)]);
+        assert_eq!(
+            writes,
+            PlaneWrites {
+                depth: false,
+                stencil: true
+            }
+        );
+        writes.observe(7, &[view(46, 0)]);
+        assert_eq!(writes, PlaneWrites::BOTH);
+        let mut next = PlaneWrites::default();
+        next.observe(7, &[view(46, 0)]);
+        assert_eq!(
+            next,
+            PlaneWrites {
+                depth: true,
+                stencil: false
+            }
+        );
+        next.observe(7, &[view(62, 1)]);
+        assert_eq!(next, PlaneWrites::BOTH);
+        let mut unknown = PlaneWrites::default();
+        unknown.observe(
+            7,
+            &[BoundView {
+                is_placed: true,
+                ..view(46, 0)
+            }],
+        );
+        assert_eq!(unknown, PlaneWrites::BOTH);
+    }
+
+    #[test]
     fn dispatch_coverage_alias_hiz_and_planar_rules() {
         let profile = ComputeOverwriteProfile {
             has_dynamic_heap: false,
@@ -1344,6 +1431,53 @@ mod tests {
         assert_eq!(
             evaluate_pending_for_dispatch(100, [2560, 1440], [1, 1, 1], false, false, WHOLE, &profile, [319, 180, 1], &bound_ok, false, false),
             DispatchDecision::FlushNow,
+        );
+        for (replaced, packed, expected) in [
+            (false, false, DispatchDecision::Elide),
+            (true, true, DispatchDecision::Elide),
+            (true, false, DispatchDecision::FlushNow),
+        ] {
+            assert_eq!(
+                evaluate_pending_for_dispatch(
+                    100,
+                    [2560, 1440],
+                    [1, 1, 1],
+                    false,
+                    false,
+                    WHOLE,
+                    &profile,
+                    [320, 180, 1],
+                    &bound_ok,
+                    false,
+                    unverified_replacement(replaced, packed)
+                ),
+                expected
+            );
+        }
+        let alias = [
+            bound_ok[0].clone(),
+            BoundView {
+                table_entry: 5,
+                is_uav: false,
+                desc: None,
+                ..bound_ok[0].clone()
+            },
+        ];
+        assert_eq!(
+            evaluate_pending_for_dispatch(
+                100,
+                [2560, 1440],
+                [1, 1, 1],
+                false,
+                false,
+                WHOLE,
+                &profile,
+                [320, 180, 1],
+                &alias,
+                false,
+                unverified_replacement(true, true)
+            ),
+            DispatchDecision::FlushNow
         );
         // Planar depth+stencil: plane 0 (depth) + plane 1 (stencil) coexist; plane 0 alone must flush stencil twin_in.
         let uav_depth = Some([46, 4, 0, 0, 0, 0, 0, 0, 0, 0]);

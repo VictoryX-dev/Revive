@@ -1148,6 +1148,8 @@ pub(crate) struct Read {
     /// Pure shader UAV dependencies on the legacy colour and optional plane twin
     /// (emitted as targeted resource UAV barriers instead of a full global stall).
     twin_waits: Vec<std::sync::Arc<crate::resource::Twin>>,
+    /// Whole planar UAV windows entered without a twin_in (discard).
+    planar_starts: Vec<usize>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -1190,6 +1192,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
+    read.planar_starts.clear();
     read.refused = 0;
     read.zeroed.clear();
     read.copied.clear();
@@ -1363,6 +1366,17 @@ impl Read {
                 // entry does not name: its sync and access also as a global
                 // barrier when entering, leaving, or staying in a twin layout.
                 self.take(Global { sync: r.sync, access: r.access });
+            }
+            if twin.has_plane()
+                && r.sub == WHOLE
+                && matches!(
+                    to,
+                    LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26
+                )
+                && (from == LAYOUT_UNDEFINED || r.flags & BARRIER_FLAG_DISCARD != 0)
+                && crate::resource::twin_defer_out()
+            {
+                self.planar_starts.push(at);
             }
             if let Some(to_colour) = twin_copy {
                 self.twins.push((to_colour, at, twin, r.sub));
@@ -2378,6 +2392,100 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     coalesce_batches(batches, coalesce_list_barriers(), |batch| batch.record(list));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TwinExit {
+    Flush,
+    Discard,
+    Resume,
+}
+
+fn next_twin_exit(sub: [u32; 6], t: &Texture, into: bool) -> TwinExit {
+    if t.sync.iter().any(|sync| sync & SYNC_SPLIT != 0) {
+        return TwinExit::Flush;
+    }
+    if (t.sub == WHOLE || t.sub == sub)
+        && (t.flags & BARRIER_FLAG_DISCARD != 0 || t.layout.contains(&LAYOUT_UNDEFINED))
+    {
+        return TwinExit::Discard;
+    }
+    if into && t.sub == sub && t.flags == 0 {
+        return TwinExit::Resume;
+    }
+    TwinExit::Flush
+}
+
+impl Read {
+    /// Resolve in front of this call, before even diagnostic timestamps.
+    /// Require one unambiguous transition on the same resource. Consume
+    /// the matching input only when the old twin is still authoritative.
+    fn next_twin_exit(&mut self, p: &crate::host::PendingTwinOut) -> TwinExit {
+        let Some(at) = self
+            .copies
+            .iter()
+            .position(|c| std::sync::Arc::ptr_eq(c, &p.depth))
+        else {
+            return TwinExit::Flush;
+        };
+        let mut transitions = self
+            .textures
+            .iter()
+            .zip(&self.says)
+            .filter(|(_, (a, _))| *a == at);
+        let Some((t, _)) = transitions.next() else {
+            return TwinExit::Flush;
+        };
+        if transitions.next().is_some() {
+            return TwinExit::Flush;
+        }
+        let input = self.twins.iter().position(|(into, a, twin, sub)| {
+            *into && *a == at && std::sync::Arc::ptr_eq(twin, &p.twin) && *sub == p.sub
+        });
+        let action = next_twin_exit(p.sub, t, input.is_some());
+        if action == TwinExit::Resume {
+            self.twins
+                .remove(input.expect("resume requires a matching input"));
+        }
+        action
+    }
+
+    /// Keep the original enhanced barrier batch intact. Never move a
+    /// writeback across a split, aliasing boundary, zero fill, UAV wait or
+    /// another twin's input. In particular no guessed layout is needed.
+    fn can_defer_twin_outs(&self) -> bool {
+        !self.twins.is_empty()
+            && crate::resource::twin_defer_out()
+            && self.twin_waits.is_empty()
+            && self.zeroed.is_empty()
+            && self.copied.is_empty()
+            && !self.kept.iter().copied().any(has_split)
+            && !self.textures.iter().any(Texture::ordering_boundary)
+            && self.twins.iter().all(|(into, at, twin, sub)| {
+                if *into || (twin.has_plane() && *sub != WHOLE) {
+                    return false;
+                }
+                let mut entries = self
+                    .textures
+                    .iter()
+                    .zip(&self.says)
+                    .filter(|(_, (a, _))| a == at);
+                let Some((t, _)) = entries.next() else {
+                    return false;
+                };
+                entries.next().is_none()
+                    && t.layout[0] == LAYOUT_COMMON
+                    && matches!(
+                        t.layout[1],
+                        LAYOUT_COMMON
+                            | LAYOUT_GENERIC_READ
+                            | LAYOUT_SHADER_RESOURCE
+                            | LAYOUT_DEPTH_STENCIL_READ
+                            | LAYOUT_DIRECT_GENERIC_READ
+                            | LAYOUT_DIRECT_SHADER_RESOURCE
+                    )
+            })
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -2395,6 +2503,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.direct = unsafe { list.list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         self::read(count, groups, read);
+        list.resolve_pending_twin_outs(|p| read.next_twin_exit(p));
         read.widen();
         read.host_access();
         if list.is_compute() {
@@ -2440,7 +2549,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             let mut pooled_discard = false;
             for (t, &(at, _)) in read.textures.iter().zip(&read.says) {
                 let copy = &read.copies[at];
-                if t.layout[1] == LAYOUT_UNDEFINED {
+                if t.layout.contains(&LAYOUT_UNDEFINED) || t.flags & BARRIER_FLAG_DISCARD != 0 {
                     list.cancel_pending_twin_in_for_discard(copy.id(), t.sub);
                 }
                 if (t.flags != 0 || t.layout.contains(&LAYOUT_UNDEFINED)) && copy.pooled() {
@@ -2460,8 +2569,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             }
         }
+        // An open query may end while its state lock is held. A late
+        // plane pass would re-enter that lock via query::outside.
+        let defer = read.can_defer_twin_outs() && !list.queries().open();
+        let mut pending = Vec::new();
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            if defer {
+                if let Some(mut out) = list.prepare_twin_out(&read.copies[*at], twin, *sub) {
+                    out.end_sync = read.textures.iter().zip(&read.says).any(|(t, (a, says))| {
+                        a == at && ends_twin_sync(t.layout, t.flags, *says)
+                    });
+                    pending.push(out);
+                }
+            } else {
+                list.twin_out(&read.copies[*at], twin, *sub);
+            }
         }
         // A discard, or a texture taken out of the undefined layout (the
         // alias pool's zeros, a texture sharing memory taken into use),
@@ -2470,6 +2592,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // (`REVIVE_TWIN_TRIM`). The copies back above went first.
         if read.textures.iter().any(|t| t.flags != 0 || t.layout.contains(&LAYOUT_UNDEFINED)) {
             list.twin_repeat_clear();
+            list.forget_planar_twins();
         }
         let sync_live = list.twin_sync_live();
         let pred_live = crate::resource::twin_predicate();
@@ -2526,13 +2649,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else if read.zeroed.is_empty() && read.copied.is_empty() {
                 // Barriers only (`HostList::mark_barrier_work`).
                 list.mark_barrier_work();
-                record(&list.list7, &read.kept, &read.textures);
+                if pending.is_empty() {
+                    record(&list.list7, &read.kept, &read.textures);
+                } else {
+                    list.defer_twin_outs(pending, Batch::new(&read.kept, &read.textures));
+                }
             } else {
                 list.mark_work();
                 zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        for &at in &read.planar_starts {
+            list.begin_planar_twin(read.copies[at].id(), Default::default());
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -2572,6 +2702,36 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     // without calling `mark_work()`, so flush immediately here.
     list.flush_pending_twin_ins();
     list.flush_pending_barriers();
+}
+
+#[cfg(test)]
+pub(crate) fn test_depth_transition(
+    list: &HostList,
+    resource: usize,
+    layout: [u32; 2],
+    discard: bool,
+) {
+    let record = TextureRecord {
+        sync: [SYNC_ALL, SYNC_ALL],
+        access: layout.map(|l| {
+            if l == LAYOUT_UNDEFINED {
+                ACCESS_NO_ACCESS
+            } else {
+                ACCESS_COMMON
+            }
+        }),
+        layout,
+        resource,
+        sub: WHOLE,
+        flags: u32::from(discard),
+        _pad: 0,
+    };
+    let group = Group {
+        kind: GROUP_TEXTURE,
+        count: 1,
+        records: std::ptr::from_ref(&record).cast(),
+    };
+    title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -4209,6 +4369,29 @@ mod tests {
     }
 
     #[test]
+    fn twin_exit_requires_complete_discard_or_exact_reentry() {
+        let sub = [1, 1, 2, 1, 0, 1];
+        let mut t = ranged(1, sub, LAYOUT_GENERIC_READ, LAYOUT_COMMON, 0);
+        assert_eq!(next_twin_exit(sub, &t, false), TwinExit::Flush);
+        assert_eq!(next_twin_exit(sub, &t, true), TwinExit::Resume);
+        assert_eq!(next_twin_exit(WHOLE, &t, true), TwinExit::Flush);
+        t.flags = BARRIER_FLAG_DISCARD;
+        assert_eq!(next_twin_exit(WHOLE, &t, false), TwinExit::Flush);
+        assert_eq!(next_twin_exit(sub, &t, true), TwinExit::Discard);
+        t.sub = WHOLE;
+        assert_eq!(next_twin_exit(sub, &t, false), TwinExit::Discard);
+        t.flags = 0;
+        t.layout[1] = LAYOUT_UNDEFINED;
+        assert_eq!(next_twin_exit(sub, &t, false), TwinExit::Discard);
+        t.sync[1] = SYNC_SPLIT;
+        assert_eq!(next_twin_exit(sub, &t, true), TwinExit::Flush);
+        assert_eq!(
+            twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON, BARRIER_FLAG_DISCARD),
+            (true, None)
+        );
+    }
+
+    #[test]
     fn twin_barrier_actions_gates_global_discard_and_pure_uav_waits() {
         // Non-UAV transitions on a depth texture never touch its colour twin.
         assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE, 0), (false, None));
@@ -5810,15 +5993,23 @@ fn ends_twin_sync(layout: [u32; 2], flags: u32, written: bool) -> bool {
 /// (`depth -> twin`), `Some(false)` for `twin_out` (`twin -> depth`), or `None`.
 /// Ported from `skuza-oss/vodka` (v0.7.3, GPL-3.0-or-later).
 fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
-    let from_uav = matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26);
-    let to_uav = matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26);
-    let copy = if to_uav && !from_uav && from != LAYOUT_UNDEFINED && (flags & BARRIER_FLAG_DISCARD) == 0 {
-        Some(true)
-    } else if from_uav && !to_uav && to != LAYOUT_UNDEFINED {
-        Some(false)
-    } else {
-        None
-    };
+    let from_uav = matches!(
+        from,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26
+    );
+    let to_uav = matches!(
+        to,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26
+    );
+    let copy =
+        if to_uav && !from_uav && from != LAYOUT_UNDEFINED && (flags & BARRIER_FLAG_DISCARD) == 0 {
+            Some(true)
+        } else if from_uav && !to_uav && to != LAYOUT_UNDEFINED && flags & BARRIER_FLAG_DISCARD == 0
+        {
+            Some(false)
+        } else {
+            None
+        };
     let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
     (emit_global, copy)
 }

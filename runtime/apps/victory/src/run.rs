@@ -386,6 +386,7 @@ pub fn run(
     unsafe {
         let size = image.info().size_of_image as usize;
         crate::hooks::ray_scene::install(&hash, image.base(), size)?;
+        crate::adaptive::install_title_hooks(&hash, image.base(), size, stream_budget, card_budget);
         crate::hooks::screen_textures::install(&hash, image.base(), size);
     }
     crate::hooks::constant_uploads(&hash, image.base());

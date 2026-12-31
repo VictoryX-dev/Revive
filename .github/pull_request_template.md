@@ -1,5 +1,5 @@
 <!--
-  V I C T O R Y X · pull request
+  P R O J E C T   R E V I V E · pull request
   Keep it title-neutral: no game names, asset names, screenshots of game content,
   or anything from proprietary SDKs. See CONTRIBUTING.md and docs/DEVELOPMENT.md.
 -->
@@ -32,7 +32,7 @@
 
 ## Checklist
 
-- [ ] `scripts/ci.ps1 -Step fmt`, `-Step clippy` and `-Step test` pass locally (or the failure is explained)
+- [ ] `scripts/ci.ps1 -Step fmt`, `-Step clippy` and `-Step test` pass locally (plus `-Step launcher` if `launcher/`, `launcher-web/` or `settings.rs` changed), and `scripts/check-restricted.ps1` passes
 - [ ] Tests added or updated; GPU hardware fixtures named and run on hardware if the card matters
 - [ ] No test was added to `.github/ci-exceptions.psd1` without a reason
 - [ ] No game files, assets, firmware, keys, proprietary SDK content, personal paths or secrets

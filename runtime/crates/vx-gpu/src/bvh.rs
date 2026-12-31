@@ -61,10 +61,21 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
-        return 0;
+    packed_span_at(ib).0
+}
+
+/// Return whether every block record was readable. A transient fault must
+/// never turn the conservative upper bound into a cached measurement.
+pub(crate) fn packed_span_at(system: u64) -> (u64, bool) {
+    let Some([d0, d1]) = read::<[u32; 2]>(system) else {
+        return (0, false);
     };
-    packed_len_read(d0, d1, |records| read_records((ib + 12) as *const u8, records))
+    let mut complete = false;
+    let len = packed_len_read(d0, d1, |records| {
+        complete = read_records((system + 12) as *const u8, records);
+        complete
+    });
+    (len, complete)
 }
 
 /// [`packed_indices`] for header dwords `d0`, `d1`, its block records read

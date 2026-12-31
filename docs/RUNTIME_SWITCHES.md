@@ -7,7 +7,7 @@
 
 </div>
 
-The runtime (`revive-runtime.exe`) is configured through environment variables prefixed `REVIVE_`. The previous core's `VICTORY_*` switches are gone; none of them is read.
+The runtime (`revive-runtime.exe`) is configured through environment variables prefixed `REVIVE_` (with automatic fallback from legacy `VICTORYX_*` environment variables when the matching `REVIVE_*` variable is unset). The pre-r4 core's `VICTORY_*` switches are gone; none of them is read.
 
 **The complete reference is [runtime/docs/environment-variables.md](../runtime/docs/environment-variables.md)** (with the CLI subcommands). Controls and input are in [runtime/docs/controls-and-input.md](../runtime/docs/controls-and-input.md), the benchmark harness in [runtime/docs/benchmark-harness.md](../runtime/docs/benchmark-harness.md). This page lists only what the launcher sets and a few variables that are often useful.
 
@@ -15,17 +15,18 @@ The runtime (`revive-runtime.exe`) is configured through environment variables p
 
 ## What the launcher sets
 
-`revive.exe` clears every inherited `REVIVE_*` variable, then walks the `SWITCHES` table in `launcher/src/profile.rs` (one row per variable; a launcher test fails if a name is not quoted in the runtime's sources). Variables you add on the Launch page (test switches) are applied last and win.
+`revive.exe` clears every inherited `REVIVE_*` and legacy `VICTORYX_*` variable, then walks the `SWITCHES` table in `launcher/src/profile.rs` (one row per variable; a launcher test fails if a name is not quoted in the runtime's sources), applies any active symptom/expert fixes from **Tools → Fix problems** (`launcher/src/problems.rs`), and applies user variables from **Tools → Advanced** (test switches) last so they win.
 
-| Variable | Value | Why (from the table) |
+| Variable | Value | Why (from `SWITCHES`) |
 | :--- | :--- | :--- |
-| `REVIVE_CACHE_DIR` | `%LOCALAPPDATA%\VictoryX\game\revive-cache` (or your folder) | The runtime's shaders and pipelines (isolated per fork) |
-| `REVIVE_DATA_DIR` | `%LOCALAPPDATA%\VictoryX\game\data` (or your folder) | The game's saves, settings and storage |
-| `REVIVE_FRAME_RATE` | `60` by default (30, 40, 120, 240); unset when left to the game menu | The frame-rate cap (wins over the game menu's) |
-| `REVIVE_DLSS_PATH` | `dlss\` beside `revive-runtime.exe`, when present | NVIDIA DLSS's DLLs |
-| `REVIVE_FSR_PATH` | `fidelityfx\` beside `revive-runtime.exe`, when present | AMD FidelityFX's DLLs |
+| `REVIVE_CACHE_DIR` | `%LOCALAPPDATA%\ReVIve\cache` (or your folder) | The runtime's shaders and pipelines (ReVIve's own isolated folder) |
+| `REVIVE_DATA_DIR` | `%LOCALAPPDATA%\ReVIve\data` (or your folder) | The game's saves, ReVIve-stamped `settings.ini`, `menu_style.ini` and storage |
+| `REVIVE_FRAME_RATE` | `60` by default (`30`, `40`, `120`, `240`); unset when left to the game menu | The frame-rate cap (wins over the game menu's) |
+| `REVIVE_DLSS_PATH` | `dlss\` beside `revive-runtime.exe` (or `%LOCALAPPDATA%\ReVIve\sdk\dlss`), when present | NVIDIA DLSS's DLLs (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`) |
+| `REVIVE_FSR_PATH` | `fidelityfx\` beside `revive-runtime.exe` (or `%LOCALAPPDATA%\ReVIve\sdk\fidelityfx`), when present | AMD FidelityFX's DLLs (upscaler, frame generation, loader, Ray Regeneration denoiser) |
+| `REVIVE_XESS_PATH` | `xess\` beside `revive-runtime.exe` (or `%LOCALAPPDATA%\ReVIve\sdk\xess`), when present | Intel XeSS's DLLs (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`) |
 | `REVIVE_DS_TRIGGERS` | `1` by default (`0`); unset when left to the game menu | DualSense adaptive triggers |
-| `REVIVE_PROMPTS` | `auto` by default (`xbox`, `playstation`, `keys`) | The button pictures the game shows |
+| `REVIVE_PROMPTS` | `auto` by default (`xbox`, `playstation`, `keys`); unset when left to the game menu | The button pictures the game shows |
 | `REVIVE_TRAINER` | `1` (on by default) | Mod menus' shared controller page |
 | `REVIVE_PERF_OVERLAY` | your choice; left to the game menu by default | The performance HUD at the start (F9 in game, Shift+F9 next preset) |
 | `REVIVE_DISPLAY_MODE` | your choice; left to the game menu by default | The window at the start |
@@ -34,8 +35,12 @@ The runtime (`revive-runtime.exe`) is configured through environment variables p
 **Warm-up → Prepare now** runs `revive-runtime.exe prepare-pipelines <game-exe>`
 without starting the title. This mode forces `REVIVE_PRELOAD=1` and
 `REVIVE_WARM_FROM_BLOBS=1` to populate the current driver cache even when
-compiled blobs already exist. Ordinary Play uses the runtime defaults unless
-you set an override. See [offline preparation](performance-preview.md#prepare-before-playing)
+compiled blobs already exist. **Warm-up → AOT DXC Shader Pack** runs
+`revive-runtime.exe compile-shader-pack` (using bundled or one-click pinned DXC
+`1.8.2502`) to compile the costliest recorded `cs_6_6`/`ps_6_6`/`vs_6_6`/`ms_6_6`
+programs into `<cache>\shader-pack.bin` (`VICPACK1`, loaded automatically via
+`REVIVE_SHADER_PACK`). Ordinary Play uses the runtime defaults unless you set an
+override. See [offline preparation](performance-preview.md#prepare-before-playing)
 for first-use requirements and limitations.
 
 The launcher never sets `REVIVE_SKIP_INTRO` or `REVIVE_NO_MODS` (see `launcher/README.md`).
@@ -51,8 +56,13 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `REVIVE_GAME_DIR` | The user's dump of the title (outside the repository) |
 | `REVIVE_PIPELINE_CACHE_DIR` | Puts the compiled pipeline cache in its own folder, e.g. on another drive |
 | `REVIVE_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
+| `REVIVE_SHADER_PACK` | `auto` (default on): loads ahead-of-time DXC `-O3` compiled shaders from `shader-pack.bin` (`VICPACK1`, built by `revive-runtime.exe compile-shader-pack`); `0` disables pack loading |
+| `REVIVE_FSR_RR` | `0` (default; also `ray_regeneration` in `settings.ini` / `F10`): `1` enables native AMD FidelityFX Ray Regeneration 1.2.1 (`amd_fidelityfx_denoiser_dx12.dll` on RDNA 4 RX 9000) before FSR upscaling |
+| `REVIVE_RR`, `REVIVE_RR_PRESET`, `REVIVE_RR_BYPASS_DENOISER` | NVIDIA DLSS 4 Transformer Ray Reconstruction (`nvngx_dlssd.dll`, defaulting to Preset E on `v310+`) and 1-spp console reflection denoiser bypass (`REVIVE_RR_BYPASS_DENOISER=1`, shared by DLSS RR and FSR Ray Regeneration) |
+| `REVIVE_CAMERA_CUT_RESET` | On by default (`0` disables): forwards engine-hooked camera cuts and view-mode transitions to reset temporal history across DLSS SR/RR, FSR 3.1/4, XeSS, and frame generation |
+| `REVIVE_WIRE_SHADOWS` | Off by default (`0` / unset) to preserve stock console power-line and cable cascade shadow widths (`MSNC_VS_Cable_Cascade`, `7eefb872d56bb1d8`); `1` (`on`, `true`, `yes`) opts into distance-widened near-cascade cable shadows |
 | `REVIVE_MOCHI_PATH` | Optional [Mochi pass](performance-preview.md#experimental-mochi-pass) after FSR or XeSS on Windows RDNA 3/4. Use an absolute folder in Test switches. Leave unset for normal upscaling. |
-| `REVIVE_RETIRED_REPLACEMENTS` | On by default: the replacements VODKA retired are left out even when their files are in the folder (their programs run translated); `0` reads them, and with it `REVIVE_ZERO_GS_RECT` is on again |
+| `REVIVE_RETIRED_REPLACEMENTS` | On by default: the retired unpromoted replacements (`shader_replace.rs` `RETIRED`; `43e24028d4a1faef.pixel`, `64ea0f3428db6a24.pixel`, and `6539386abadf88c7.pixel` now ship promoted SM 6.6 sidecars in `PROMOTIONS`) are left out even when their files are in the folder; `0` reads them, and with it `REVIVE_ZERO_GS_RECT` is on again |
 | `REVIVE_EXACT_OPT` | On by default: the shader translator's exact rewrites (the same bits as without them for every input; fewer non-uniform descriptor indices, shorter clamps and raw view guards); `0` (or `off`, `false`, `no`) gives the earlier translation byte for byte, for bisecting |
 | `REVIVE_EXEC_CLEANUP` | On by default: compute programs only, a wave vote the branch into its block already answers becomes that answer, and a select nested on its own condition folds (the same values); `0` (or `off`, `false`, `no`) as before |
 | `REVIVE_BOUNDED_LOOPS` | On by default: loops that walk a mask's bits (proven to end within 33 or 65 passes) get no iteration limit (the limit never stopped one); `0` (or `off`, `false`, `no`) keeps it |
@@ -83,7 +93,17 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `REVIVE_THIN_EMPTY_ELIDE`, `REVIVE_MERGE_PRELUDES` | On by default: fewer host lists per submission (a deferred title list that only sets state sends none; a resubmitted list's recorded-again waits and its card fills share one list); `0` sends them as before |
 | `REVIVE_CARD_CLOCK`, `REVIVE_CARD_CLOCK_OWN_FENCES` | The card's clock (busy share): `auto` (default) runs it only while the HUD shows, in diagnostics builds, with `REVIVE_CARD_TIMES` or `REVIVE_BENCH_CSV`, `1` always (busy share in every log); title submissions are watched by the host's own fence signal unless `REVIVE_CARD_CLOCK_OWN_FENCES=1` |
 | `REVIVE_QUERY_CHUNK_POOL` | On by default: host occlusion query heaps and read-back buffers are pooled across host lists instead of made anew; `0` as before |
-| `REVIVE_TWIN_TRIM`, `REVIVE_TWIN_SYNC` | On by default: a depth plane's twin is made when a shader view first asks for it, a twin is not copied back into its depth texture right behind the copy the other way with only barriers between (including multi-slice runs), and a depth texture is not copied into a twin that still matches within the list (subresource-scoped); `0` (or `off`, `false`, `no`) disables each (`REVIVE_TWIN_PREDICATE=1` opts into cross-list D3D12 `SetPredication` elision) |
+| `REVIVE_TWIN_TRIM`, `REVIVE_TWIN_SYNC`, `REVIVE_TWIN_PREDICATE`, `REVIVE_TWIN_OVERWRITE_SKIP`, `REVIVE_TWIN_DEFER_OUT` | On by default (`0` disables each): lazy depth-plane twins, same-list redundant copy skipping, cross-list D3D12 `SetPredication` elision, undefined/full-overwrite compute elision (including AOT `shader-pack.bin`), and deferred `twin_out` dead-writeback / per-plane `D24S8` elision |
+| `REVIVE_REBAR_OBJECTS`, `REVIVE_CVV` | `REVIVE_REBAR_OBJECTS=auto` (default on discrete `GPU_UPLOAD` GPUs with `>= 11 GiB` VRAM; `1` forces, `0` disables) maps `<= 512 KiB` CPU-written buffer objects directly over Resizable BAR with AVX2 64-byte dirty-line diffing; `REVIVE_CVV=1` opts into NVIDIA NVAPI CPU-Visible VRAM where D3D12 `GPU_UPLOAD` is unavailable |
+| `REVIVE_ELIDE_REDUNDANT_QUEUE_WAITS` | On by default (`0` disables): skips already-completed monotonic internal host queue fence waits, coalesces bounded held-list runs across satisfied waits, and elides GPU-empty writes-only lists |
+| `REVIVE_PHASE_SPLIT`, `REVIVE_SUBRENDER_WORKERS`, `REVIVE_SUBRENDER_ASYNC_COMPUTE` | Auto on `>= 8` physical cores (`REVIVE_SUBRENDER_WORKERS=6..8`): expands subrender recording threads (`5 → 6..8`), runs the Dynamic LPT render-phase scheduler, splits Phase 1 Lighting 4 ways and Phase 11 2 ways; opt-in `REVIVE_SUBRENDER_ASYNC_COMPUTE=1` pairs `4/3/2` native async compute contexts alongside `6/7/8` workers |
+| `REVIVE_ADAPTIVE_HARDWARE`, `REVIVE_TEX_UPGRADES_PER_FRAME`, `REVIVE_RT_PACKED_INDEX_CACHE` | Default on (`0` disables): pairs job batch pool scale, pager warm pool, `REVIVE_TEXTURES_FOR_SCREEN=auto`, and per-frame texture mip-upgrade caps (`5 → 10 / 20` on `16+ / 24+ GiB` VRAM) to host hardware, and caches immutable format-`53` packed RT index slices |
+| `REVIVE_DSP_ASYNC`, `REVIVE_HLE_HTTPCLIENT` | Default on (`0` disables): offloads AVX2/FMA 2048-point FFT convolution reverb to dedicated `vx-dsp-N` workers with per-stream ticket ordering, and serves all 38 `libHttpClient.GDK.dll` imports natively offline in Rust |
+| `REVIVE_OCCLUSION_RASTER`, `REVIVE_BATCH_LIST_FILL`, `REVIVE_FENCE_POLL_SLEEP` | On by default (`0` disables each): bit-exact AVX-512/AVX2 software occlusion tile rasterizer, unmasked SIMD batch-list sentinel fill, and `WaitOnAddress` render-fence parking |
+| `REVIVE_NATIVE_CLEARING`, `REVIVE_PATCH_INSERTQ`, `REVIVE_PATCH_MWAITX`, `REVIVE_INTEL_SIMD` | Intel / non-Zen CPU fast paths: native large-object clearing on CPUs without hardware `CLZERO` (`auto`), atomic SSE4a `insertq` native SSE2 thunks (`1`), atomic in-place `MONITORX`/`MWAITX` patching (`1`), and AVX2 texture tiling/DSP convolution (`1`) |
+| `REVIVE_CROSS_BLOCK_REMAT`, `REVIVE_SPLIT_MAD`, `REVIVE_CLAMP_INDIRECT` | Cross-block VGPR rematerialization (`1`), split rounded multiply-adds (`1` on NVIDIA for depth/colour parity), and non-destructive `ExecuteIndirect` sentinel sanitization (`auto`, on for NVIDIA) |
+| `REVIVE_AMD_AGS`, `REVIVE_AGS_PATH` | `REVIVE_AMD_AGS=auto` (default on Windows AMD GPUs; `0` disables) creates the host D3D12 device through AMD GPU Services 6.3.1 when `amd_ags_x64.dll` is present |
+| `REVIVE_ALIAS_HEAP_MAX_MB`, `REVIVE_VRAM_ADAPTIVE` | Caps placed alias-pool D3D12 heaps at `512` MiB on Windows to prevent WDDM system-RAM spill, and adaptively drops distant streamed mip bands first under VRAM pressure |
 | `REVIVE_BUDGET_ZERO_AT_CLOSE`, `REVIVE_SMART_SPLIT` | On by default (`0` disables): zeroes a command list's indirect budget at list close to save two transitions per reuse, and sizes split indirect dispatches to the render resolution instead of always running 4 clamped parts |
 | `REVIVE_PLACE_TITLE_TEXTURES` | On by default: eligible read-only single-plane title textures are placed in persistent D3D12MA heaps via `CreatePlacedResource2` with explicit initial upload or zero fill before publication; `0` uses committed creation |
 | `REVIVE_MESH_WAVE32`, `REVIVE_CS_WAVE32` | `REVIVE_MESH_WAVE32` is on by default on native Windows RDNA 4 (`0` disables); `REVIVE_CS_WAVE32` automatically declares `WaveSize(32)` on native Windows AMD for `<= 32`-thread single-wave workgroups (`=1` forces all eligible AMD compute programs, `=0` disables) |
@@ -91,7 +111,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `REVIVE_EXPOSURE_WAIT`, `REVIVE_AMD_LAMP_PREPASS` | Auto-exposure clear-before-sum UAV ordering against RDNA 4 / Intel Arc white-out spikes (`1` forces wide flush, `0` disables), and opt-in `REVIVE_AMD_LAMP_PREPASS=0` car-lamp depth-prepass skip (`3f1c61d954b46f31`) against headlamp/taillamp sparkling (`1` / unset keeps full console draw parity) |
 | `REVIVE_OWN_THREADS` | On by default (`0` falls back to `CreateToolhelp32Snapshot`): enumerates this process's threads via `NtGetNextThread` with zero page faults |
 | `REVIVE_PIXEL_WAVE_SKIP` | On by default (`0` disables): gates pure derivative-free, wave-uniform material/lighting dependency cones in pixel shaders without dynamic wave votes |
-| `REVIVE_DXC_OPT` | `auto` by default (`0` disables, `1`/`all` forces every shader, `selective` limits to `>= 24`-block `< 88`-VGPR shaders): lock-free `IDxcOptimizer` pass over translated DXIL bitcode when `dxcompiler.dll` is present (not bundled in the portable zip; degrades silently when absent, with resolved availability hashed into shader and pipeline cache keys) |
+| `REVIVE_DXC_OPT` | `auto` by default (`0` disables, `1`/`all` forces every shader, `selective` limits to `>= 24`-block `< 88`-VGPR shaders): lock-free `IDxcOptimizer` pass over translated DXIL bitcode when `dxcompiler.dll` is present (bundled beside `revive-runtime.exe` in release packages via `-WithDxc`; degrades silently when absent in unbundled builds, with resolved availability hashed into shader and pipeline cache keys) |
 | `REVIVE_MOUSE_RAW_THREAD` | On by default: the mouse's raw input on a thread of its own, so the direct camera's counts no longer wait for the title's once-a-frame message pump; `0` puts it back on the title's window |
 | `REVIVE_MOUSE_BUTTON_POLL` | On by default: the 8 ms input poll reads the mouse buttons itself, so shoot and aim no longer wait for the title's once-a-frame message pump; `0` uses the window's button messages alone |
 | `REVIVE_MOUSE_HITCH_KEEP` | On by default: the direct mouse camera keeps the turn made during a hitch of up to 250 ms while the mouse moves; `0` drops it after 100 ms (or gives it to the emulated stick), as before |

@@ -32,6 +32,14 @@ pub(super) const GLOBAL_GI_FLAGS_DW: u32 = 448; // 0x700 (`t209` stencil plane `
 pub(super) const GLOBAL_MOTION_VECTORS_DW: u32 = 528; // 0x840 (`t210` 2D motion vectors)
 pub(super) const GLOBAL_HW_DEPTH_DW: u32 = 752; // 0xBC0 (`t59` full-res hardware depth)
 
+// Wide spatial FSSM USED and s[4:5] loads. Temporal variants share this
+// global table but read t410 from s5 themselves (DW 88 R2 / 96 R1, DW 48
+// in standard spatial). That processed texture is oct24 RGB + roughness A,
+// not the raw gloss R + oct24 GBA consumed by the RR preparation passes.
+const GLOBAL_ALBEDO_DW: u32 = 568; // t204
+const GLOBAL_NORMAL_GLOSS_DW: u32 = 920; // t205
+const GLOBAL_SPECULAR_DW: u32 = 664; // t206
+
 // Spatial bilateral filter (`CS_SpatialFilter*`) pass table (`slot = 1`) dword offsets
 // (`FSSM` `USED` + unpromoted `t252` loads in `63381c3250b287fa` & `ff6fdf23ce0b9048`):
 // `16` (`t388`) = raw 1-spp hit distance (`float`), `32` (`t330`) = `ray_info` (`uint`),
@@ -601,6 +609,47 @@ fn resolve_srv_at(
         extent: (w, h),
         read_channel_y: is_stencil,
         desc,
+    })
+}
+
+fn guide_srv(
+    heap: &crate::descriptor::Heap,
+    table: u64,
+    dw: u32,
+    format: DXGI_FORMAT,
+) -> Option<ResolvedSrv> {
+    let srv = resolve_srv_at(heap, table, dw, ChannelClass::Float)?;
+    // SAFETY: resolve_srv_at normalises the descriptor to a Texture2D.
+    let mip = unsafe { srv.desc.Anonymous.Texture2D }.MostDetailedMip;
+    (srv.desc.Format == format
+        && srv.desc.Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        && mip == 0
+        && srv.copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32 != 0
+        && srv.copy.shape() == [1, 1, 1])
+    .then_some(srv)
+}
+
+fn denoise_inputs(
+    heap: &crate::descriptor::Heap,
+    table: u64,
+) -> Option<crate::rr::gbuffer::DenoiseInputs> {
+    if !crate::rr::gbuffer::direct_enabled() {
+        return None;
+    }
+    let n = guide_srv(
+        heap,
+        table,
+        GLOBAL_NORMAL_GLOSS_DW,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    )?;
+    let s = guide_srv(heap, table, GLOBAL_SPECULAR_DW, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+    if n.extent != s.extent || n.resource == s.resource || Arc::ptr_eq(&n.copy, &s.copy) {
+        return None;
+    }
+    Some(crate::rr::gbuffer::DenoiseInputs {
+        size: [n.extent.0, n.extent.1],
+        normals: (n.resource, n.copy),
+        specular: (s.resource, s.copy),
     })
 }
 
@@ -1412,7 +1461,8 @@ impl State {
     ) -> bool {
         let ffx = crate::native_denoiser::ffx_active();
         let rr = !ffx && crate::rr::bypass_title_denoiser();
-        if !ffx && !rr {
+        let track_dlss = !ffx && crate::rr::ready() && crate::dlss::upscaler() == crate::dlss::DLSS;
+        if !ffx && !rr && !track_dlss {
             return false;
         }
         let Some(stage) = p.stages.first() else {
@@ -1440,6 +1490,27 @@ impl State {
             return false;
         };
         if global_heap.samplers() || pass_heap.samplers() {
+            return false;
+        }
+        // The wide spatial variant actually reads the raw globals. Publish
+        // its complete set too, in case the subsequent temporal table omits
+        // unused globals. Never bypass a shader merely to track its guides.
+        if (stage.shader.hash.eq_ignore_ascii_case(SPATIAL_FILTER_WIDE)
+            || (track_dlss && matches!(pass, DenoisePass::TemporalResolve(_))))
+            && let Some(pair) = denoise_inputs(global_heap, global_table)
+            && let Some(a) = guide_srv(
+                global_heap,
+                global_table,
+                GLOBAL_ALBEDO_DW,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            )
+            && pair.size == [a.extent.0, a.extent.1]
+            && !Arc::ptr_eq(&a.copy, &pair.normals.1)
+            && !Arc::ptr_eq(&a.copy, &pair.specular.1)
+        {
+            pair.record_with_albedo((a.resource, a.copy));
+        }
+        if !ffx && !rr {
             return false;
         }
         match pass {
@@ -1766,7 +1837,17 @@ impl State {
                 out_packed,
                 out_packed_uav_fmt,
             };
-            if crate::native_denoiser::record_ffx_reflections(list, &inputs).is_ok() {
+            let direct = denoise_inputs(global_heap, global_table).filter(|pair| {
+                pair.size == [out_ext.0, out_ext.1]
+                    && [out_written, out_history, out_packed]
+                        .into_iter()
+                        .all(|uav| uav != pair.normals.0 && uav != pair.specular.0)
+            });
+            let result = match direct {
+                Some(pair) => inputs.record_with_guides(list, pair),
+                None => crate::native_denoiser::record_ffx_reflections(list, &inputs),
+            };
+            if result.is_ok() {
                 self.finish_intercepted_dispatch(list, p, true);
                 return true;
             }
@@ -2015,6 +2096,9 @@ mod tests {
         assert_eq!(GLOBAL_GI_FLAGS_DW * 4, 0x700);
         assert_eq!(GLOBAL_MOTION_VECTORS_DW * 4, 0x840);
         assert_eq!(GLOBAL_HW_DEPTH_DW * 4, 0xBC0);
+        assert_eq!(GLOBAL_ALBEDO_DW * 4, 0x8E0);
+        assert_eq!(GLOBAL_NORMAL_GLOSS_DW * 4, 0xE60);
+        assert_eq!(GLOBAL_SPECULAR_DW * 4, 0xA60);
 
         assert_eq!(SPATIAL_RAW_HIT_DW * 4, 0x40);
         assert_eq!(SPATIAL_RAY_INFO_DW * 4, 0x80);

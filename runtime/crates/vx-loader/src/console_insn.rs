@@ -739,11 +739,36 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             // SAFETY: an exception's context carries the XMM registers.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, index) = match field {
-                Field::Immediate { len, index } => (len, index),
-                Field::Register(src) => match xmm.get(src) {
-                    Some(s) => field_of(s.Low),
-                    None => return false,
-                },
+                Field::Immediate { len, index } => {
+                    // Patch `>= 5`-byte immediate-form `extrq` to a native SSE2
+                    // thunk so subsequent executions never fault into VEH.
+                    // SAFETY: `ctx.Rip..next` is the faulting instruction.
+                    unsafe {
+                        insertq_thunk::patch_op(
+                            ctx.Rip,
+                            next,
+                            insertq_thunk::ThunkOp::ExtrqImm { dst, len, index },
+                        );
+                    }
+                    (len, index)
+                }
+                Field::Register(src) => {
+                    let Some(s) = xmm.get(src) else {
+                        return false;
+                    };
+                    let pair = field_of(s.Low);
+                    // Patch REX-prefixed (`>= 5`-byte) register-form `extrq`
+                    // to a native SSE2 thunk (`< 5`-byte sites stay emulated).
+                    // SAFETY: `ctx.Rip..next` is the faulting instruction.
+                    unsafe {
+                        insertq_thunk::patch_op(
+                            ctx.Rip,
+                            next,
+                            insertq_thunk::ThunkOp::ExtrqReg { dst, src },
+                        );
+                    }
+                    pair
+                }
             };
             let Some(d) = xmm.get_mut(dst) else {
                 return false;
@@ -762,10 +787,33 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
                     // Patch immediate-form `insertq` to a native SSE2 thunk so
                     // future executions skip the exception handler entirely.
                     // SAFETY: `ctx.Rip..next` is the faulting instruction.
-                    unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+                    unsafe {
+                        insertq_thunk::patch_op(
+                            ctx.Rip,
+                            next,
+                            insertq_thunk::ThunkOp::InsertqImm {
+                                dst,
+                                src,
+                                len,
+                                index,
+                            },
+                        );
+                    }
                     (len, index)
                 }
-                Field::Register(_) => field_of(s.High as u64),
+                Field::Register(_) => {
+                    // Patch REX-prefixed (`>= 5`-byte) register-form `insertq`
+                    // to a native SSE2 thunk (`< 5`-byte sites stay emulated).
+                    // SAFETY: `ctx.Rip..next` is the faulting instruction.
+                    unsafe {
+                        insertq_thunk::patch_op(
+                            ctx.Rip,
+                            next,
+                            insertq_thunk::ThunkOp::InsertqReg { dst, src },
+                        );
+                    }
+                    field_of(s.High as u64)
+                }
             };
             let Some(d) = xmm.get_mut(dst) else {
                 return false;
@@ -1135,7 +1183,8 @@ mod mwaitx_patch {
             return Err("no slot left to remember it");
         }
         // SAFETY: `start..start + width` holds `at..at + 3` in mapped image code.
-        let written = unsafe { exchange(start, width, (at - start) as usize, &expected, &replacement) };
+        let written =
+            unsafe { exchange(start, width, (at - start) as usize, &expected, &replacement) };
         if written.is_err() {
             forget_patch_in(table, at);
         }
@@ -1416,16 +1465,61 @@ mod decode_cache_tests {
         // 2. Enable `REVIVE_PATCH_MWAITX=1` and stress 8-byte, cross-8-byte, and cross-16-byte sites.
         PATCH_MWAITX_ENABLED.store(true, SeqCst);
         let cases: [(u64, [u8; 3], [u8; 3], bool); 9] = [
-            (first, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, true),
-            (first + 3, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, true),
-            (first + 16 + 5, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, true),
-            (first + 32 + 11, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, true),
-            (first + 48 + 6, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, has_cmpxchg16b),
-            (first + 64 + 6, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, has_cmpxchg16b),
-            (first + 80 + 7, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_NEW, has_cmpxchg16b),
-            (first + 96 + 7, mwaitx_patch::MWAITX_OLD, mwaitx_patch::MWAITX_NEW, has_cmpxchg16b),
+            (
+                first,
+                mwaitx_patch::MONITORX_OLD,
+                mwaitx_patch::MONITORX_NEW,
+                true,
+            ),
+            (
+                first + 3,
+                mwaitx_patch::MWAITX_OLD,
+                mwaitx_patch::MWAITX_NEW,
+                true,
+            ),
+            (
+                first + 16 + 5,
+                mwaitx_patch::MONITORX_OLD,
+                mwaitx_patch::MONITORX_NEW,
+                true,
+            ),
+            (
+                first + 32 + 11,
+                mwaitx_patch::MWAITX_OLD,
+                mwaitx_patch::MWAITX_NEW,
+                true,
+            ),
+            (
+                first + 48 + 6,
+                mwaitx_patch::MONITORX_OLD,
+                mwaitx_patch::MONITORX_NEW,
+                has_cmpxchg16b,
+            ),
+            (
+                first + 64 + 6,
+                mwaitx_patch::MWAITX_OLD,
+                mwaitx_patch::MWAITX_NEW,
+                has_cmpxchg16b,
+            ),
+            (
+                first + 80 + 7,
+                mwaitx_patch::MONITORX_OLD,
+                mwaitx_patch::MONITORX_NEW,
+                has_cmpxchg16b,
+            ),
+            (
+                first + 96 + 7,
+                mwaitx_patch::MWAITX_OLD,
+                mwaitx_patch::MWAITX_NEW,
+                has_cmpxchg16b,
+            ),
             // Cross-16-byte sites (`(at & 15) >= 14`) stay unpatched so no thread ever sees torn bytes.
-            (first + 112 + 14, mwaitx_patch::MONITORX_OLD, mwaitx_patch::MONITORX_OLD, false),
+            (
+                first + 112 + 14,
+                mwaitx_patch::MONITORX_OLD,
+                mwaitx_patch::MONITORX_OLD,
+                false,
+            ),
         ];
 
         for (at, expected_old, expected_after, should_patch) in cases {
@@ -1460,7 +1554,11 @@ mod decode_cache_tests {
                 let _ = fault_at(at);
             }
 
-            assert_eq!(mwaitx_patch::resumes(at), should_patch, "resumes mismatch at {at:#x}");
+            assert_eq!(
+                mwaitx_patch::resumes(at),
+                should_patch,
+                "resumes mismatch at {at:#x}"
+            );
             assert_eq!(
                 fault_at(at),
                 if should_patch { at } else { at + 3 },

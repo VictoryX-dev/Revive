@@ -12,7 +12,7 @@
 
 This guide covers the contributor workflow: running CI checks locally, how CI stays fast, testing, restricted-content scanning, and runtime switches. Building, replacement shaders, `.msi` packaging, and releases are in [BUILDING.md](BUILDING.md).
 
-The repository contains two Cargo workspaces (`runtime/` and `launcher/`) plus the WiX MSI project (`packaging/msi/`). The Rust toolchain is pinned in `runtime/rust-toolchain.toml`; `scripts/ci-toolchain.ps1` installs only the components each CI job needs.
+The repository contains three Cargo workspaces (`runtime/`, `launcher-web/` — the shipped Tauri 2 + WebView2 `revive.exe`, and `launcher/` — the shared launcher core + fallback `eframe`/`egui` front end) plus the WiX MSI project (`packaging/msi/`). The Rust toolchain is pinned in `runtime/rust-toolchain.toml`; `scripts/ci-toolchain.ps1` installs only the components each CI job needs.
 
 ---
 
@@ -45,7 +45,7 @@ To keep hosted Windows CI fast without sacrificing coverage:
 
 `.github/ci-exceptions.psd1` is the single source of truth for exceptions, printed in every job log and summary:
 
-- **Formatting (`FmtGated`):** `cargo fmt --check` fails CI for **vx-pe** and **vx-pipeline**. Other crates and the launcher report differing file counts without failing. Format a crate in its own commit, then add it to `FmtGated`.
+- **Formatting (`FmtGated`):** `cargo fmt --check` fails CI for **vx-pe** and **vx-pipeline**. Other crates and both launcher workspaces report differing file counts without failing. Format a crate in its own commit, then add it to `FmtGated`.
 - **Clippy (`ClippyGated`):** Runs over `runtime/` with default and `--all-features`, failing on warnings in **vx-pe** and **vx-pipeline**. Other crates are reported, not gated.
 - **Quarantined tests (`Quarantine`):** Skipped by exact name only, never via `continue-on-error`. Currently empty.
 

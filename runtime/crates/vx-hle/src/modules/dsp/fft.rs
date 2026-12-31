@@ -1,6 +1,5 @@
-//! Safe 2048-point real-to-complex and complex-to-real transforms built on a
+//! 2048-point real-to-complex and complex-to-real transforms built on a
 //! 1024-point radix-2 decimation-in-time complex FFT over split SoA arrays.
-#![forbid(unsafe_code)]
 
 use std::sync::OnceLock;
 
@@ -173,6 +172,20 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if vectorized() {
+        fft1024_scalar::<INVERSE, SKIP_STAGE0, 3>(buf, plan);
+        // SAFETY: the CPU supports both features, and stages 0..3 are complete.
+        return unsafe { avx::stages::<INVERSE>(buf, plan) };
+    }
+    fft1024_scalar::<INVERSE, SKIP_STAGE0, CFFT_LOG2>(buf, plan)
+}
+
+#[inline]
+fn fft1024_scalar<const INVERSE: bool, const SKIP_STAGE0: bool, const END: u32>(
+    buf: &mut Spectrum,
+    plan: &FftPlan,
+) {
     if !SKIP_STAGE0 {
         for (rc, ic) in buf.re.chunks_exact_mut(2).zip(buf.im.chunks_exact_mut(2)) {
             let (ur, tr) = (rc[0], rc[1]);
@@ -207,7 +220,7 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     } else {
         &plan.fwd_twiddles
     };
-    for stage in 2..CFFT_LOG2 {
+    for stage in 2..END {
         let half = 1usize << stage;
         let step = half << 1;
         let wr = &tw.re[half..step];
@@ -228,11 +241,21 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
 /// `0..HALF_BINS` of the 2048-point real DFT (Nyquist is omitted, matching the
 /// title's IR partition format).
 pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
+    #[cfg(target_arch = "x86_64")]
+    if vectorized() {
+        r2c_scalar::<8>(src, dst, plan);
+        // SAFETY: vectorized() checks AVX2 and FMA.
+        return unsafe { avx::pairs::<false>(Some(src), dst, plan) };
+    }
+    r2c_scalar::<CFFT_HALF>(src, dst, plan)
+}
+
+fn r2c_scalar<const END: usize>(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     dst.re[0] = src.re[0] + src.im[0];
     dst.im[0] = 0.0;
     dst.re[CFFT_HALF] = src.re[CFFT_HALF];
     dst.im[CFFT_HALF] = -src.im[CFFT_HALF];
-    for k in 1..CFFT_HALF {
+    for k in 1..END {
         let nk = CFFT_SIZE - k;
         let (ar, ai) = (src.re[k], src.im[k]);
         let (br, bi) = (src.re[nk], src.im[nk]);
@@ -254,10 +277,20 @@ pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
 /// into `2 * Z[k]` so an unnormalized 1024-point inverse FFT yields `2 * x[2n]`
 /// in `re` and `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
 pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
+    #[cfg(target_arch = "x86_64")]
+    if vectorized() {
+        c2r_scalar::<8>(buf, plan);
+        // SAFETY: vectorized() checks AVX2 and FMA.
+        return unsafe { avx::pairs::<true>(None, buf, plan) };
+    }
+    c2r_scalar::<CFFT_HALF>(buf, plan)
+}
+
+fn c2r_scalar<const END: usize>(buf: &mut Spectrum, plan: &FftPlan) {
     buf.im[0] = buf.re[0];
     buf.re[CFFT_HALF] *= 2.0;
     buf.im[CFFT_HALF] *= -2.0;
-    for k in 1..CFFT_HALF {
+    for k in 1..END {
         let nk = CFFT_SIZE - k;
         let (ar, ai) = (buf.re[k], buf.im[k]);
         let (br, bi) = (buf.re[nk], buf.im[nk]);
@@ -272,6 +305,128 @@ pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
         buf.im[k] = ei + pi;
         buf.re[nk] = er - pr;
         buf.im[nk] = pi - ei;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn vectorized() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn stages<const INVERSE: bool>(buf: &mut Spectrum, plan: &FftPlan) {
+        let tw = if INVERSE {
+            &plan.inv_twiddles
+        } else {
+            &plan.fwd_twiddles
+        };
+        stage::<8>(buf, tw);
+        stage::<16>(buf, tw);
+        stage::<32>(buf, tw);
+        stage::<64>(buf, tw);
+        stage::<128>(buf, tw);
+        stage::<256>(buf, tw);
+        stage::<512>(buf, tw);
+    }
+
+    // Constant widths let LLVM unroll the short stages and hoist twiddles.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn stage<const HALF: usize>(buf: &mut Spectrum, tw: &Spectrum) {
+        const {
+            assert!(HALF >= 8 && HALF.is_power_of_two() && 2 * HALF <= CFFT_SIZE);
+        }
+        let re = buf.re.as_mut_ptr();
+        let im = buf.im.as_mut_ptr();
+        let half = HALF;
+        for base in (0..CFFT_SIZE).step_by(2 * half) {
+            for k in (0..half).step_by(8) {
+                let u = base + k;
+                let v = u + half;
+                // SAFETY: Spectrum is 64-byte aligned. Both halves and the
+                // twiddle range have a multiple of eight elements, and
+                // every stage divides CFFT_SIZE into whole pairs of halves.
+                unsafe {
+                    let ar = _mm256_load_ps(re.add(u));
+                    let ai = _mm256_load_ps(im.add(u));
+                    let br = _mm256_load_ps(re.add(v));
+                    let bi = _mm256_load_ps(im.add(v));
+                    let wr = _mm256_load_ps(tw.re.as_ptr().add(half + k));
+                    let wi = _mm256_load_ps(tw.im.as_ptr().add(half + k));
+                    let tr = _mm256_fmsub_ps(br, wr, _mm256_mul_ps(bi, wi));
+                    let ti = _mm256_fmadd_ps(br, wi, _mm256_mul_ps(bi, wr));
+                    _mm256_store_ps(re.add(u), _mm256_add_ps(ar, tr));
+                    _mm256_store_ps(im.add(u), _mm256_add_ps(ai, ti));
+                    _mm256_store_ps(re.add(v), _mm256_sub_ps(ar, tr));
+                    _mm256_store_ps(im.add(v), _mm256_sub_ps(ai, ti));
+                }
+            }
+        }
+    }
+
+    /// The scalar prefix handles bins 0..8, their mirrors and the midpoint.
+    /// Packing reads from the destination itself. Each pair is loaded in full
+    /// before writing either half, and no subsequent pair overlaps it.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn pairs<const PACK: bool>(
+        src: Option<&Spectrum>,
+        dst: &mut Spectrum,
+        plan: &FftPlan,
+    ) {
+        let re = dst.re.as_mut_ptr();
+        let im = dst.im.as_mut_ptr();
+        let (xr, xi) = match src {
+            Some(s) => (s.re.as_ptr(), s.im.as_ptr()),
+            None => (re.cast_const(), im.cast_const()),
+        };
+        let reverse = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        let half = _mm256_set1_ps(0.5);
+        for k in (8..CFFT_HALF).step_by(8) {
+            let j = CFFT_SIZE - k - 7;
+            // SAFETY: k..k+8 is within 8..512 and j..j+8 within 513..1017.
+            // Both source arrays come from live spectra. The mirrored
+            // ranges start one float past an aligned address.
+            unsafe {
+                let ar = _mm256_load_ps(xr.add(k));
+                let ai = _mm256_load_ps(xi.add(k));
+                let br = _mm256_permutevar8x32_ps(_mm256_loadu_ps(xr.add(j)), reverse);
+                let bi = _mm256_permutevar8x32_ps(_mm256_loadu_ps(xi.add(j)), reverse);
+                let tr = _mm256_loadu_ps(plan.r2c_re.as_ptr().add(k));
+                let ti = _mm256_loadu_ps(plan.r2c_im.as_ptr().add(k));
+                let scale = |x| if PACK { x } else { _mm256_mul_ps(x, half) };
+                let er = scale(_mm256_add_ps(ar, br));
+                let ei = scale(_mm256_sub_ps(ai, bi));
+                let dr = scale(_mm256_sub_ps(ar, br));
+                let di = scale(_mm256_add_ps(ai, bi));
+                let (pr, pi) = if PACK {
+                    (
+                        _mm256_fmadd_ps(tr, dr, _mm256_mul_ps(ti, di)),
+                        _mm256_fmsub_ps(tr, di, _mm256_mul_ps(ti, dr)),
+                    )
+                } else {
+                    (
+                        _mm256_fmsub_ps(tr, dr, _mm256_mul_ps(ti, di)),
+                        _mm256_fmadd_ps(tr, di, _mm256_mul_ps(ti, dr)),
+                    )
+                };
+                _mm256_store_ps(re.add(k), _mm256_add_ps(er, pr));
+                _mm256_store_ps(im.add(k), _mm256_add_ps(ei, pi));
+                _mm256_storeu_ps(
+                    re.add(j),
+                    _mm256_permutevar8x32_ps(_mm256_sub_ps(er, pr), reverse),
+                );
+                _mm256_storeu_ps(
+                    im.add(j),
+                    _mm256_permutevar8x32_ps(_mm256_sub_ps(pi, ei), reverse),
+                );
+            }
+        }
     }
 }
 
@@ -299,7 +454,7 @@ mod tests {
             let err_re = (buf.re[i] * inv_cfft - orig_re[i]).abs();
             let err_im = (buf.im[i] * inv_cfft - orig_im[i]).abs();
             assert!(
-                err_re < 1e-4 && err_im < 1e-4,
+                err_re < 1e-5 && err_im < 1e-5,
                 "fft1024 roundtrip mismatch at {i}: {err_re}, {err_im}"
             );
         }
@@ -321,5 +476,98 @@ mod tests {
 
         assert_eq!(fast.re, full.re);
         assert_eq!(fast.im, full.im);
+    }
+
+    fn compare(a: &Spectrum, b: &Spectrum) {
+        let mut max = 0.0f32;
+        for (x, y) in a.re.iter().chain(&a.im).zip(b.re.iter().chain(&b.im)) {
+            assert!(x.is_finite() && y.is_finite());
+            max = max.max((x - y).abs());
+        }
+        eprintln!("maximum absolute difference {max:e}");
+        assert!(max < 1e-5);
+    }
+
+    fn signal() -> Spectrum {
+        Spectrum {
+            re: std::array::from_fn(|i| (i * 37 % 113) as f32 / 113.0 - 0.5),
+            im: std::array::from_fn(|i| (i * 53 % 117) as f32 / 117.0 - 0.5),
+        }
+    }
+
+    #[test]
+    fn dispatched_fft_and_real_pairs_match_scalar() {
+        let plan = fft_plan();
+        fn check<const INV: bool, const SKIP: bool>(plan: &FftPlan) {
+            let mut a = signal();
+            if SKIP {
+                let input = a.re;
+                pack_zero_padded_input(&input, &mut a, plan);
+            } else {
+                bit_reverse_swap(&mut a, plan);
+            }
+            let mut b = a.clone();
+            fft1024_scalar::<INV, SKIP, CFFT_LOG2>(&mut a, plan);
+            fft1024::<INV, SKIP>(&mut b, plan);
+            compare(&a, &b);
+        }
+        check::<false, false>(plan);
+        check::<true, false>(plan);
+        check::<false, true>(plan);
+        check::<true, true>(plan);
+
+        let input = signal();
+        let mut a = Spectrum::ZERO;
+        let mut b = Spectrum::ZERO;
+        r2c_scalar::<CFFT_HALF>(&input, &mut a, plan);
+        r2c_unpack(&input, &mut b, plan);
+        compare(&a, &b);
+        b = a.clone();
+        c2r_scalar::<CFFT_HALF>(&mut a, plan);
+        c2r_pack(&mut b, plan);
+        compare(&a, &b);
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_fft() {
+        use std::hint::black_box;
+        let plan = fft_plan();
+        let src = signal();
+        fn measure(mut f: impl FnMut()) -> f64 {
+            let mut samples: [f64; 7] = std::array::from_fn(|_| {
+                let start = std::time::Instant::now();
+                for _ in 0..10000 {
+                    f();
+                }
+                start.elapsed().as_secs_f64() * 1e5
+            });
+            samples.sort_by(f64::total_cmp);
+            samples[3]
+        }
+        for optimized in [false, true] {
+            let mut a = Spectrum::ZERO;
+            let mut b = Spectrum::ZERO;
+            let fft = measure(|| {
+                a.clone_from(black_box(&src));
+                if optimized {
+                    fft1024::<false, false>(&mut a, plan)
+                } else {
+                    fft1024_scalar::<false, false, CFFT_LOG2>(&mut a, plan)
+                }
+                black_box(&a);
+            });
+            let real = measure(|| {
+                if optimized {
+                    r2c_unpack(black_box(&src), &mut b, plan);
+                    c2r_pack(&mut b, plan);
+                } else {
+                    r2c_scalar::<CFFT_HALF>(black_box(&src), &mut b, plan);
+                    c2r_scalar::<CFFT_HALF>(&mut b, plan);
+                }
+                black_box(&b);
+            });
+            eprintln!("dispatched={optimized} fft+copy={fft:.1} ns real pair={real:.1} ns");
+        }
     }
 }
