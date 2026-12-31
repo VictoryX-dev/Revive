@@ -1540,6 +1540,10 @@ fn replace_stage_dxil_path(hash: &str, stage: &str, wide_heap: bool) -> PathBuf 
 }
 
 fn compile_inline_hlsl(name: &str, profile: &str, src: &str) -> Vec<u8> {
+    compile_inline_with_flags(name, profile, src, &[])
+}
+
+fn compile_inline_with_flags(name: &str, profile: &str, src: &str, flags: &[&str]) -> Vec<u8> {
     let dxc = find_dxc().expect("dxc.exe required");
     let tmp_dir = std::env::temp_dir().join("vx_shader_gpu_bench");
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -1547,6 +1551,7 @@ fn compile_inline_hlsl(name: &str, profile: &str, src: &str) -> Vec<u8> {
     let tmp_dxil = tmp_dir.join(format!("{name}.dxil"));
     std::fs::write(&tmp_hlsl, src).expect("write temp hlsl");
     let out = std::process::Command::new(dxc)
+        .args(flags)
         .args([
             "-nologo",
             "-T",
@@ -2950,36 +2955,7 @@ fn bench_legacy_mul_forms_gpu() {
         &ctx.device, (N * 4) as u64, D3D12_HEAP_TYPE_DEFAULT,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     );
-    // SAFETY: one shader-visible heap with a raw view of the live `output` buffer in slot 0.
-    let heap: ID3D12DescriptorHeap = unsafe {
-        let h: ID3D12DescriptorHeap = ctx
-            .device
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })
-            .expect("CreateDescriptorHeap");
-        ctx.device.CreateUnorderedAccessView(
-            &output,
-            None,
-            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: N as u32,
-                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                        ..Default::default()
-                    },
-                },
-            }),
-            h.GetCPUDescriptorHandleForHeapStart(),
-        );
-        h
-    };
+    let heap = raw_output_heap(&ctx.device, &output, N as u32);
     let root = make_root_sig(&ctx.device, 1, &[0], 0);
 
     let device = ctx.device.clone();
@@ -3075,5 +3051,123 @@ fn bench_legacy_mul_forms_gpu() {
         for &i in differ.iter().filter(|&&i| (got[i] | want[i]) != 0x8000_0000).take(3) {
             println!("    {:e} x {:e}: {:e}, not {:e}", f32::from_bits(edges[i / e]), f32::from_bits(edges[i % e]), f32::from_bits(got[i]), f32::from_bits(want[i]));
         }
+    }
+}
+
+fn raw_output_heap(
+    device: &ID3D12Device,
+    output: &ID3D12Resource,
+    words: u32,
+) -> ID3D12DescriptorHeap {
+    // SAFETY: one shader-visible heap with a raw view of the live `output` buffer in slot 0.
+    unsafe {
+        let h: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .expect("CreateDescriptorHeap");
+        device.CreateUnorderedAccessView(
+            output,
+            None,
+            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: words,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            }),
+            h.GetCPUDescriptorHandleForHeapStart(),
+        );
+        h
+    }
+}
+
+/// Compare the production decal reductions against the previous algorithms
+/// on a real device, with the same strict DXC arithmetic as shader-replace.
+#[test]
+#[ignore = "requires a hardware SM 6.6 device and DXC"]
+fn verify_decal_tiles_gpu() {
+    const GROUPS: u32 = 4096;
+    const WORDS: u32 = GROUPS * 64 * 8;
+    let mut ctx = GpuCtx::new();
+    println!("GPU: {}", ctx.adapter_name);
+    let root = make_root_sig(&ctx.device, 1, &[], 0);
+    let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the feature ID, structure and byte count agree.
+    unsafe {
+        ctx.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+            .expect("wave size range");
+    }
+    let source = include_str!("../../../shaders/replace/decal_tile.hlsli");
+    let check = include_str!("decal_tile.hlsl");
+    let mut evaluate = |name: &str, defines: &str| {
+        let text = format!("{defines}\n{source}\n{check}");
+        let bytes = compile_inline_with_flags(name, "cs_6_6", &text, &["-Gis"]);
+        let pso = make_compute_pso(&ctx.device, &root, &bytes).0;
+        // Never reuse the reference contents if a variant skips a store.
+        let output = create_buffer(
+            &ctx.device,
+            u64::from(WORDS) * 4,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let heap = raw_output_heap(&ctx.device, &output, WORDS);
+        // SAFETY: one 32-byte record per lane, with one raw output UAV in
+        // the heap. The queue is idle before each readback and reuse.
+        unsafe {
+            ctx.reset();
+            ctx.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            ctx.list.SetComputeRootSignature(&root);
+            ctx.list.SetPipelineState(&pso);
+            ctx.list.Dispatch(GROUPS, 1, 1);
+            ctx.execute_and_wait();
+        }
+        readback_buffer(
+            &mut ctx,
+            &output,
+            WORDS as usize * 4,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )
+    };
+    let reference = evaluate("decal_reference", "#define REFERENCE");
+    for width in [0, 32, 64] {
+        if width != 0 && !(limits.WaveLaneCountMin..=limits.WaveLaneCountMax).contains(&width) {
+            continue;
+        }
+        let defines = if width == 0 {
+            String::new()
+        } else {
+            format!("#define WIDTH {width}")
+        };
+        let actual = evaluate(&format!("decal_tile_{width}"), &defines);
+        for (i, (a, b)) in reference
+            .chunks_exact(32)
+            .zip(actual.chunks_exact(32))
+            .enumerate()
+        {
+            assert_eq!(a, b, "wave {width}, tile {}, lane {}", i / 64, i % 64);
+            assert_eq!(
+                u32::from_le_bytes(b[28..32].try_into().unwrap()),
+                i as u32 + 1
+            );
+        }
+        println!(
+            "wave {width} (0 = driver default), {GROUPS} tiles, {} bytes matched",
+            actual.len()
+        );
     }
 }

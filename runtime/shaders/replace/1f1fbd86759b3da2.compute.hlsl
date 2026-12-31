@@ -31,22 +31,19 @@
 //   between: read once here.
 // - 0xec4-0x1038, 0x1060-0x1078 read at 0x10c0-0x1124: the wave's three sums of the valid lanes'
 //   positions (inactive lanes add +0.0; DPP8 pairs, row_mirror, permlanex16, readlane 32: a pairwise
-//   tree over lanes 0-63 in order, which tree_sum gives exactly), their count (s_bcnt1 of EXEC, 0xfb4),
+//   tree over lanes 0-63 in order, as in decal_sum8), their count (s_bcnt1 of EXEC, 0xfb4),
 //   the largest squared distance from the mean (-inf for inactive lanes; its order does not change a
 //   max), and the first valid lane's mask set, view and decal part. That lane writes the radius (the
 //   square root of the largest, 0x1058), the mean, the decal part, the mask set and the view to group
-//   memory words 4-10 for every lane to read. Here every thread writes its position, whether it is
-//   valid, and those three words to its own slots of lane_pos / lane_part; one barrier (meeting 1);
-//   every thread then makes the sums, the count, the first valid lane and the largest distance itself
-//   from the 64 slots, each with the console's arithmetic: the values the first valid lane writes at
-//   0x1060-0x1078.
+//   memory words 4-10 for every lane to read. decal_bounds reduces eight rows in parallel, then
+//   combines their ordered partials. Each wave computes the tile radius from all valid pixels.
 // - 0x80, 0x12a4, 0x1318: threads 0-3 zero group memory words 0-3, each lane ORs the bit of each of its
 //   two decals that is a hit into word i >> 5, threads 0-3 (inside the target) read word t back and
 //   store it to the tile's mask. 0x12d4-0x12f8 and 0x1330-0x134c: thread 0 stores -1 to the tile's word
 //   when no lane had a hit; a lane had a hit exactly when it ORed a bit, so that is "the four words are
-//   0". The zeroing comes before meeting 1, the ORs after it, the reads after meeting 2: the one real
-//   exchange the barrier stands for, the ORs of both host waves before threads 0-3 read.
-// Two barriers. Every return before them is taken by the whole group (the two tests above).
+//   0". The zeroing precedes decal_bounds. The final barrier makes the ORs of all
+//   host waves visible to threads 0-3.
+// Three group barriers. The two early returns are uniform across the group.
 //
 // The decal loop (0x1190-0x12cc) runs on the lanes inside the target, not only the valid ones: lane t
 // tests decals t and t + 64 of the mask. A lane outside the target tests none, so a decal of an edge
@@ -288,37 +285,10 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     return true;
 }
 
-// Per lane t: its position (x, y, z, the float's bits; 0 for a lane that is not valid) and 1 when it
-// is valid; its mask set, view and decal part.
-groupshared uint4 lane_pos[64];
+#include "decal_tile.hlsli"
+
 groupshared uint4 lane_part[64];
-// The tile's mask, a bit per decal: the console's group memory words 0-3.
 groupshared uint mask_words[4];
-
-// 0xec4-0xfb0: the sums of the 64 lanes' positions, as the console's reduction adds them: a pairwise
-// tree over the lanes in order (float addition commutes exactly, so each step's operand order does not
-// matter, only the grouping).
-float3 tree_sum()
-{
-    float3 s8[8];
-    [unroll] for (uint g = 0u; g < 8u; g++) {
-        float3 x[8];
-        [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
-        s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
-    }
-    float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
-    return r;
-}
-
-// 0xfcc-0xfe0: a valid lane's squared distance from the mean.
-float squared_distance(float3 p, float3 mean)
-{
-    float dy = p.y - mean.y;
-    float dx = p.x - mean.x;
-    float dz = p.z - mean.z;
-    float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
-    return d2;
-}
 
 [numthreads(64, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
@@ -347,32 +317,16 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     bool valid = false;
     if (inside) valid = pixel_position(table0, table1, consts, px, py, pos, part);
 
-    // Meeting 1: every lane's position, for the sums, the count, the first valid lane and the radius.
-    lane_pos[t] = valid ? uint4(asuint(pos), 1u) : uint4(0u, 0u, 0u, 0u);
+    // 0xec4-0x1058: even threads outside a partial tile participate in both barriers.
     lane_part[t] = part;
-    GroupMemoryBarrierWithGroupSync();
+    float3 mean;
+    float radius;
+    uint first;
+    decal_bounds(t, pos, valid, mean, radius, first);
 
     if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
-        }
         // 0x108c-0x1098: the decals are tested when a lane is valid.
-        if (count != 0u) {
-            // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
-            float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
-            float3 mean = sum * rc;
-            // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
-            float far2 = asfloat(0xff800000u);
-            [loop] for (uint k = 0u; k < 64u; k++) {
-                uint4 r = lane_pos[k];
-                if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
-            }
-            float radius = sqrt(far2);
+        if (first < 64u) {
             // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
             uint4 fp = lane_part[first];
             uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
@@ -422,7 +376,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         }
     }
 
-    // Meeting 2: the ORs of every lane before threads 0-3 read the words.
+    // The ORs of every lane before threads 0-3 read the words.
     GroupMemoryBarrierWithGroupSync();
 
     // 0x1300-0x1324: the tile's mask.

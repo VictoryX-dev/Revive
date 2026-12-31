@@ -54,7 +54,7 @@
 //   any EXEC change of the pass; the word step at 0x2148-0x218c changes no EXEC) and s62 and s[50:51] are
 //   not written in the loop, so the test is the same on every pass: "every pixel inside the target is in
 //   the loop". Here each thread publishes whether it is inside and whether it is in the loop at barrier A,
-//   and every thread in the loop reads the 64 flags once, before the loop.
+//   and each wave reads the 64 flags once before the loop.
 // - 0x1f1c-0x1f5c (in the loop): ds_swizzle of the pixel's position v17-v19 from quad lanes 0, 1, 2: the
 //   console makes position + (lane 1 - lane 0) and position + (lane 2 - lane 0), for the decal's tangent
 //   frame. The position is fixed before the loop: it is published at barrier A and the two points made
@@ -359,7 +359,7 @@ groupshared float3 lane_pos[64];    // v17, v18, v19 before the loop
 groupshared float3 lane_view[64];   // v7, v6, v5
 groupshared float3 lane_turned[64]; // v19, v20, v18 after 0x2e68
 groupshared uint3 lane_key[64];     // v8, v11, v9: the view, the mask set, the decal part
-groupshared uint lane_flags[64];
+#include "decal_tile.hlsli"
 
 float3 quad_pos(uint j, float3 own) { return (lane_flags[j] & HAS_POS) != 0u ? lane_pos[j] : own; }
 float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ? lane_view[j] : own; }
@@ -959,16 +959,12 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     float r19 = 0.0f, r20 = 0.0f, r18 = 0.0f;   // the turned normal
     float pv5 = 0.0f, pv6 = 0.0f, pv7 = 0.0f, pv8 = 0.0f;
     p.quad = t & ~3u;
+    // 0x1a30-0x1b28 and 0x1c98-0x1cdc: run the wave operations before
+    // the live test, including lanes outside the target or without a decal.
+    uint first;
+    bool all_in;
+    decal_live_lanes(LIVE, INSIDE, first, all_in);
     if (live) {
-        // 0x1a30-0x1b28 and 0x1c98-0x1cdc: the first lane in the loop, and whether every pixel inside the
-        // target is in it.
-        uint first = 64u;
-        bool all_in = true;
-        [unroll] for (uint j = 0u; j < 64u; j++) {
-            uint f = lane_flags[j];
-            if (first == 64u && (f & LIVE) != 0u) first = j;
-            if ((f & (INSIDE | LIVE)) == INSIDE) all_in = false;
-        }
         uint3 k0 = lane_key[first];
         Common g;
         g.view = k0.x;
