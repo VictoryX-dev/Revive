@@ -23,7 +23,7 @@ export default {
       running: shellState.running,
       releases: 'https://github.com/VictoryX-dev/Revive/releases',
       links: [
-        { id: 'fluxer', what: 'Community chat (Fluxer)', url: 'https://fluxer.gg/yTRJDFQ7' },
+        { id: 'fluxer', what: 'Community chat (Fluxer)', url: 'https://fluxer.gg/csjrY4Ex' },
         { id: 'telegram', what: 'Updates channel (Telegram)', url: 'https://t.me/victoryx_updates' },
       ],
       cache_filled: true,

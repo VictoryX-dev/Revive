@@ -3,4 +3,4 @@
 # in text and in the strings of built binaries (the launcher), packages included.
 # One non-comment line: the full URL (https://fluxer.gg/<code>). If it reads
 # FILL-IN-AT-MERGE instead, every fluxer.gg invite link fails.
-https://fluxer.gg/yTRJDFQ7
+https://fluxer.gg/csjrY4Ex

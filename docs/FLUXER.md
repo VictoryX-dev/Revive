@@ -17,7 +17,7 @@ This guide documents the architecture, automated provisioning, GitHub Actions re
 
 ### Visual identity & defaults
 - **Server Name:** `Revive - Official Community` (`1580205246834016256`)
-- **Official Invite:** **[https://fluxer.gg/yTRJDFQ7](https://fluxer.gg/yTRJDFQ7)** (pinned in [`scripts/restricted/fluxer-official.txt`](../scripts/restricted/fluxer-official.txt))
+- **Official Invite:** **[https://fluxer.gg/csjrY4Ex](https://fluxer.gg/csjrY4Ex)** (pinned in [`scripts/restricted/fluxer-official.txt`](../scripts/restricted/fluxer-official.txt))
 - **Server Icon:** [`assets/revive-logo.png`](../assets/revive-logo.png)
 - **Server Banner:** [`assets/revive-banner.jpg`](../assets/revive-banner.jpg)
 - **Default Notifications:** Only `@mentions` (`@everyone` / `@here` disabled for regular members)

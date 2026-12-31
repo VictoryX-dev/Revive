@@ -530,7 +530,7 @@ const fn cstr_as_str(c: &'static std::ffi::CStr) -> &'static str {
 
 /// The official Fluxer community server invite link for Project ReVIve.
 /// Backed by a NUL-terminated C string literal so binary string scanners see a clean boundary in `.rdata`.
-pub const FLUXER_COMMUNITY: &str = cstr_as_str(c"https://fluxer.gg/yTRJDFQ7");
+pub const FLUXER_COMMUNITY: &str = cstr_as_str(c"https://fluxer.gg/csjrY4Ex");
 
 /// The Telegram channel of the project's updates (its address keeps the earlier name).
 pub const TELEGRAM_CHANNEL: &str = cstr_as_str(c"https://t.me/victoryx_updates");

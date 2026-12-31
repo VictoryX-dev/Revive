@@ -16,10 +16,10 @@
 
 [![GitHub stars](https://img.shields.io/github/stars/VictoryX-dev/Revive?style=for-the-badge&logo=github&color=F42A42)](https://github.com/VictoryX-dev/Revive/stargazers)
 [![Releases](https://img.shields.io/github/v/release/VictoryX-dev/Revive?include_prereleases&style=for-the-badge&logo=github&color=F42A42)](https://github.com/VictoryX-dev/Revive/releases)
-[![Fluxer](https://img.shields.io/badge/Fluxer-Join%20the%20ReVIve%20community-F42A42?style=for-the-badge)](https://fluxer.gg/yTRJDFQ7)
+[![Fluxer](https://img.shields.io/badge/Fluxer-Join%20the%20ReVIve%20community-F42A42?style=for-the-badge)](https://fluxer.gg/csjrY4Ex)
 [![Telegram](https://img.shields.io/badge/Telegram-Join%20the%20ReVIve%20channel-F42A42?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/victoryx_updates)
 
-### Join the community & get new builds first: **[Fluxer (`fluxer.gg/yTRJDFQ7`)](https://fluxer.gg/yTRJDFQ7)** · **[Telegram (`t.me/victoryx_updates`)](https://t.me/victoryx_updates)**
+### Join the community & get new builds first: **[Fluxer (`fluxer.gg/csjrY4Ex`)](https://fluxer.gg/csjrY4Ex)** · **[Telegram (`t.me/victoryx_updates`)](https://t.me/victoryx_updates)**
 
 [About](#about-revive) · [Install](#install-and-update) · [What's New](#whats-new) · [Progress](#development-progress) · [Performance](#performance) · [Architecture](#architecture) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Contribute](#we-need-your-help) · [Licence](#licence)
 
