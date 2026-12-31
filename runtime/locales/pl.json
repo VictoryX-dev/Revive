@@ -367,6 +367,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Pozwala grze wykonywać pracę w kolejce obliczeń asynchronicznych.",
         "setting.async_compute_enabled.label": "Obliczenia asynchroniczne",
+        "setting.bounced_light_fix.about": "Naprawia ciemne lub niebieskawe ściany, zbyt ciemne, migoczące lub nieprawidłowe cienie oraz smużenie na niektórych kartach NVIDIA. Domyślnie włączone dla kart, które tego wymagają. Jeśli te problemy występują na innej karcie, spróbuj włączyć. Wszystkie shadery zostaną ponownie przetłumaczone przy następnym uruchomieniu.",
+        "setting.bounced_light_fix.label": "Poprawka światła odbitego",
         "setting.bvh_quality.about": "Jakość struktur ray tracingu.",
         "setting.bvh_quality.label": "Struktury ray tracingu",
         "setting.damage_models_enabled.about": "Modele zniszczeń pojazdów i obiektów.",

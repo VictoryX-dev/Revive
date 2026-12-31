@@ -367,6 +367,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Permite que o jogo execute trabalho na fila de computação assíncrona.",
         "setting.async_compute_enabled.label": "Computação assíncrona",
+        "setting.bounced_light_fix.about": "Corrige paredes escuras ou azuladas, sombras escuras demais, piscando ou incorretas e rastros de imagem em algumas placas NVIDIA. Ativada por padrão nas placas que sabidamente precisam dela. Se você vir esses problemas em outra placa, experimente ativar. Todos os shaders são traduzidos novamente na próxima inicialização.",
+        "setting.bounced_light_fix.label": "Correção da luz refletida",
         "setting.bvh_quality.about": "Qualidade das estruturas de ray tracing.",
         "setting.bvh_quality.label": "Qualidade de estruturas RT",
         "setting.damage_models_enabled.about": "Modelos de dano de veículos e objetos.",

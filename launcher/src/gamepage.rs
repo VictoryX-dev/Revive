@@ -126,6 +126,9 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
         "heat_mirage" => Some("Sunny-weather road heat shimmer and distant asphalt mirage reflections. On matches the console."),
         "language" => Some("Language of the F10 menu and the overlay."),
         "nvapi_cvv" => Some("Uses Resizable BAR on supported NVIDIA cards."),
+        "bounced_light_fix" => Some(
+            "Fixes dark or blue-tinted walls, overly dark, flickering or incorrect-looking shadows, and ghosting on some NVIDIA cards. On by default for cards known to need it. If you see these problems on another card, try turning it on.",
+        ),
         "taa" => Some("Smooths jagged edges. Off is sharper but shimmers."),
         "motion_blur" => Some("Blur on fast movement."),
         "gamma" => Some("Brightness curve of dark and light areas."),
@@ -226,6 +229,8 @@ pub struct GamePage {
     pub shot_open: Option<&'static str>,
     /// The card's PCI vendor: the other makers' options are hidden.
     pub vendor: u32,
+    /// The card's PCI device id: an option may be on by default for some cards only.
+    pub device: u32,
     /// Show every maker's options anyway.
     pub all_cards: bool,
     /// A change that changed another option too: said in the foot.
@@ -237,12 +242,17 @@ pub struct GamePage {
 const ONE_MAKER: &[(&str, &str, u32)] = &[
     ("reflex", "", crate::hw::VENDOR_NVIDIA),
     ("nvapi_cvv", "", crate::hw::VENDOR_NVIDIA),
+    ("bounced_light_fix", "", crate::hw::VENDOR_NVIDIA),
     ("ray_reconstruction", "", crate::hw::VENDOR_NVIDIA),
     ("upscaler", "dlss", crate::hw::VENDOR_NVIDIA),
     ("frame_generator", "dlss", crate::hw::VENDOR_NVIDIA),
     ("ray_regeneration", "", crate::hw::VENDOR_AMD),
     ("antilag2", "", crate::hw::VENDOR_AMD),
 ];
+
+/// Said while the bounced light fix is off on a card known to need it.
+const BOUNCED_LIGHT_WARNING: &str = "Your graphics card is known to need this fix. Without it, you may see \
+                                     broken bounced lighting and shadows, and major ghosting.";
 
 /// Start options only one maker's cards use.
 const ONE_MAKER_START: &[(&str, u32)] = &[
@@ -302,6 +312,22 @@ impl GamePage {
         self.pending_start.get(h.key).cloned().or(saved) != before
     }
 
+    /// What an option whose default goes by the card is on this one (`None`: any other option).
+    /// Such an option is shown as On or Off, never as Auto.
+    pub fn card_default(&self, key: &str) -> Option<&'static str> {
+        (key == "bounced_light_fix").then(|| {
+            if crate::bounced_light_cards::needs_bounced_light_fix(self.vendor, self.device) { "on" } else { "off" }
+        })
+    }
+
+    /// What to warn of while `key` is as it is now (unsaved changes counted): turned off on a
+    /// card known to need it.
+    pub fn card_warning(&self, key: &str) -> Option<&'static str> {
+        (self.card_default(key) == Some("on")
+            && setting(key).is_some_and(|s| parse_value(s, &self.value(key)) == Some(Some(0))))
+        .then_some(BOUNCED_LIGHT_WARNING)
+    }
+
     /// Whether this card's maker has `key` (with `choice`, or "" for the option itself).
     pub(crate) fn offered(&self, key: &str, choice: &str) -> bool {
         self.all_cards
@@ -344,6 +370,8 @@ impl GamePage {
 
     pub(crate) fn set_pending(&mut self, key: &str, value: &str) {
         if let Some(s) = setting(key) {
+            // The card's own default is kept as `default`: it follows the runtime's list.
+            let value = if self.card_default(key).is_some_and(|d| d.eq_ignore_ascii_case(value)) { "default" } else { value };
             let in_file = self.settings.get(key).unwrap_or("default").to_owned();
             if parse_value(s, value) == parse_value(s, &in_file) {
                 self.pending.remove(s.key);
@@ -609,6 +637,8 @@ impl GamePage {
         let in_file = self.settings.get(s.key).unwrap_or("default").to_owned();
         let shown = self.pending.get(s.key).cloned().unwrap_or_else(|| in_file.clone());
         let pick = parse_value(s, &shown);
+        let by_card = self.card_default(s.key);
+        let warning = self.card_warning(s.key);
         let mut new: Option<String> = None;
         let pending = self.pending.contains_key(s.key);
         let offered_choices: Vec<(usize, &'static str)> = s
@@ -664,6 +694,16 @@ impl GamePage {
                     } else {
                         offered_choices[next - 1].1.to_owned()
                     });
+                }
+            } else if let Some(d) = by_card {
+                let labels: Vec<String> = offered_choices.iter().map(|(_, t)| pretty_choice(t)).collect();
+                let on = match pick {
+                    Some(Some(ci)) => s.choices[ci].text,
+                    _ => d,
+                };
+                let active = offered_choices.iter().position(|(_, t)| *t == on);
+                if let Some(next) = theme::seg_hinted(ui, active, &labels, &vec![""; labels.len()]) {
+                    new = Some(offered_choices[next].1.to_owned());
                 }
             } else if use_pills {
                 let mut labels = Vec::with_capacity(offered_choices.len() + 1);
@@ -721,6 +761,9 @@ impl GamePage {
             if let Some(n) = self.agree(s.key) {
                 self.note = Some(n);
             }
+        }
+        if let Some(w) = warning {
+            theme::info_line(ui, theme::Icon::Warn, YELLOW, w);
         }
         true
     }
@@ -882,6 +925,39 @@ pub(crate) fn collapsible_card(
 #[cfg(test)]
 mod save_provenance_tests {
     use super::*;
+
+    #[test]
+    fn the_bounced_light_fix_starts_by_card_and_warns_only_where_it_is_needed() {
+        const KEY: &str = "bounced_light_fix";
+        let mut gp = GamePage::default();
+        gp.vendor = crate::hw::VENDOR_NVIDIA;
+        gp.device = 0x2208; // RTX 3080 Ti
+        assert_eq!(gp.card_default(KEY), Some("on"));
+        assert_eq!(gp.card_warning(KEY), None);
+        gp.set_pending(KEY, "on");
+        assert!(!gp.dirty(), "the card's own default is no change");
+        gp.set_pending(KEY, "off");
+        assert_eq!(gp.value(KEY), "off");
+        assert_eq!(gp.card_warning(KEY), Some(BOUNCED_LIGHT_WARNING));
+        gp.set_pending(KEY, "on");
+        assert!(!gp.dirty());
+
+        gp.device = 0x2204; // RTX 3090: not on the list
+        assert_eq!(gp.card_default(KEY), Some("off"));
+        gp.set_pending(KEY, "on");
+        assert_eq!(gp.value(KEY), "on");
+        assert_eq!(gp.card_warning(KEY), None);
+        gp.set_pending(KEY, "off");
+        assert!(!gp.dirty());
+        assert_eq!(gp.card_warning(KEY), None);
+        assert!(gp.game_visible(KEY));
+
+        gp.vendor = crate::hw::VENDOR_AMD;
+        gp.device = 0x2208;
+        assert_eq!(gp.card_default(KEY), Some("off"));
+        assert!(!gp.game_visible(KEY), "NVIDIA cards only");
+        assert_eq!(gp.card_default("texture_detail"), None);
+    }
 
     #[test]
     fn game_page_save_stamps_provenance_and_revive_vendor() {

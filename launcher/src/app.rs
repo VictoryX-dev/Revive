@@ -314,6 +314,7 @@ impl LauncherApp {
         let (mut page, mut tools_tab) = (Page::Play, ToolsTab::Fix);
         let mut game_page = crate::gamepage::GamePage::default();
         game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
+        game_page.device = hw.gpu().map_or(0, |g| g.device_id);
         let mut message = None;
         if shot.is_none() {
             match crate::gamesettings::ensure_clean_vendor_settings(
@@ -620,6 +621,7 @@ impl LauncherApp {
             }
             self.game_page = crate::gamepage::GamePage::default();
             self.game_page.vendor = self.hw.gpu().map_or(0, |g| g.vendor_id);
+            self.game_page.device = self.hw.gpu().map_or(0, |g| g.device_id);
             self.message = Some(msg);
         }
     }

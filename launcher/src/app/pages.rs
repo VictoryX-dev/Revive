@@ -1007,6 +1007,7 @@ impl LauncherApp {
         if again {
             self.hw = hw::detect();
             self.game_page.vendor = self.hw.gpu().map_or(0, |g| g.vendor_id);
+            self.game_page.device = self.hw.gpu().map_or(0, |g| g.device_id);
             self.rederive();
             self.message = Some(("Hardware read again.".into(), GREEN));
         }

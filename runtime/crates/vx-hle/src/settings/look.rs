@@ -118,7 +118,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction", "ray_regeneration", "+mip_bias", "+fsr_version"]),
-            ("look.section.detail", &["taa", "texture_detail", "heat_mirage", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "heat_mirage", "bounced_light_fix", "+graphics_preset"]),
         ],
     ),
     (

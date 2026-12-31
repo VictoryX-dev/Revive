@@ -359,6 +359,11 @@ export default {
   'Motion blur': 'Mozgási elmosódás',
   'Blur on fast movement.': 'Elmosódás gyors mozgásnál.',
   'Texture detail': 'Textúrarészletesség',
+  'Bounced light fix': 'Visszavert fény javítása',
+  'Fixes dark or blue-tinted walls, overly dark, flickering or incorrect-looking shadows, and ghosting on some NVIDIA cards. On by default for cards known to need it. If you see these problems on another card, try turning it on.':
+    'Javítja a sötét vagy kékes falakat, a túl sötét, villogó vagy hibásnak tűnő árnyékokat és a szellemképet egyes NVIDIA kártyákon. Alapból be van kapcsolva azokon a kártyákon, amelyekről ismert, hogy szükségük van rá. Ha más kártyán látod ezeket a hibákat, próbáld meg bekapcsolni.',
+  'Your graphics card is known to need this fix. Without it, you may see broken bounced lighting and shadows, and major ghosting.':
+    'Erről a videokártyáról ismert, hogy szüksége van erre a javításra. Nélküle hibás lehet a visszavert fény és az árnyékok, és erős szellemkép jelenhet meg.',
   'Lower saves video memory: useful on cards with 8 GB or less.': 'Az alacsonyabb videomemóriát spórol: 8 GB-os vagy kisebb kártyákon hasznos.',
   'HUD scale': 'HUD mérete',
   'Size of the game\'s on-screen HUD.': 'A játék képernyőn lévő HUD-jának mérete.',

@@ -369,6 +369,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Deja al juego usar su cola de cómputo asíncrono.",
         "setting.async_compute_enabled.label": "Cómputo asíncrono",
+        "setting.bounced_light_fix.about": "Corrige paredes oscuras o azuladas, sombras demasiado oscuras, parpadeantes o incorrectas e imágenes fantasma en algunas tarjetas NVIDIA. Activada por defecto en las tarjetas que se sabe que la necesitan. Si ves estos problemas en otra tarjeta, prueba a activarla. Todos los shaders se vuelven a traducir en el próximo inicio.",
+        "setting.bounced_light_fix.label": "Corrección de la luz indirecta",
         "setting.bvh_quality.about": "Calidad de las estructuras de trazado de rayos.",
         "setting.bvh_quality.label": "Calidad de estructuras de trazado",
         "setting.damage_models_enabled.about": "Modelos de daños de vehículos y objetos.",

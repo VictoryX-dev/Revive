@@ -100,7 +100,7 @@ export function mount(el, api, opts = {}) {
 
   const settingRow = (r) => ui.row({
     key: r.key, title: r.title, help: r.help, tip: r.tip, marks: r.marks,
-    sub: rowSdkNote(r),
+    sub: rowSdkNote(r) + (r.warn ? ui.infoLine(t(r.warn), 'attn') : ''),
     control: control(r.key, r.control, r.title),
     rec: r.rec ? { label: r.rec.label, act: 'rec', data: { key: r.key, value: r.rec.value } } : null,
   });

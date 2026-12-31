@@ -359,6 +359,11 @@ export default {
   'Motion blur': 'Bewegungsunschärfe',
   'Blur on fast movement.': 'Unschärfe bei schneller Bewegung.',
   'Texture detail': 'Texturdetails',
+  'Bounced light fix': 'Korrektur für indirektes Licht',
+  'Fixes dark or blue-tinted walls, overly dark, flickering or incorrect-looking shadows, and ghosting on some NVIDIA cards. On by default for cards known to need it. If you see these problems on another card, try turning it on.':
+    'Behebt dunkle oder blaustichige Wände, zu dunkle, flackernde oder falsch aussehende Schatten und Ghosting auf einigen NVIDIA-Karten. Standardmäßig an für Karten, die es bekanntermaßen brauchen. Treten diese Probleme auf einer anderen Karte auf, probeweise einschalten.',
+  'Your graphics card is known to need this fix. Without it, you may see broken bounced lighting and shadows, and major ghosting.':
+    'Deine Grafikkarte braucht diese Korrektur bekanntermaßen. Ohne sie können indirektes Licht und Schatten fehlerhaft sein und starkes Ghosting auftreten.',
   'Lower saves video memory: useful on cards with 8 GB or less.': 'Weniger spart Grafikspeicher: nützlich bei Karten mit 8 GB oder weniger.',
   'HUD scale': 'HUD-Größe',
   'Size of the game\'s on-screen HUD.': 'Größe des HUDs im Spiel.',

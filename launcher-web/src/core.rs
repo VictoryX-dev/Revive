@@ -794,6 +794,7 @@ impl Core {
         let import_offer = !shot && !user.import_offer_answered && !crate::gamedata::has_saves(&d.facts.paths.data_dir);
         let mut game_page = crate::gamepage::GamePage::default();
         game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
+        game_page.device = hw.gpu().map_or(0, |g| g.device_id);
         crate::gamedata::remove_set_aside(&d.facts.paths.cache_dir);
         let mut core = Core {
             saved: toml::to_string(&user).unwrap_or_default(),
@@ -838,12 +839,14 @@ impl Core {
     pub fn reload_game_page(&mut self) {
         let data = self.data_dir();
         let vendor = self.hw.gpu().map_or(self.game_page.vendor, |g| g.vendor_id);
+        let device = self.hw.gpu().map_or(self.game_page.device, |g| g.device_id);
         let all_cards = self.game_page.all_cards;
         let shot_open = self.game_page.shot_open;
         let pending = std::mem::take(&mut self.game_page.pending);
         let pending_start = std::mem::take(&mut self.game_page.pending_start);
         let mut next = crate::gamepage::GamePage::default();
         next.vendor = vendor;
+        next.device = device;
         next.all_cards = all_cards;
         next.shot_open = shot_open;
         next.refresh(&data);
@@ -1421,6 +1424,7 @@ impl Core {
     pub fn detect_and_apply(&mut self) {
         self.hw = hw::detect();
         self.game_page.vendor = self.hw.gpu().map_or(0, |g| g.vendor_id);
+        self.game_page.device = self.hw.gpu().map_or(0, |g| g.device_id);
         if let Err(why) = crate::commands::settings::apply_tune(self) {
             self.say(why, "attn");
         }
@@ -1852,6 +1856,7 @@ impl Core {
         let d = session::derive(&hw, &effective, &mut state, &mut hashes);
         let mut game_page = crate::gamepage::GamePage::default();
         game_page.vendor = hw.gpu().map_or(0, |g| g.vendor_id);
+        game_page.device = hw.gpu().map_or(0, |g| g.device_id);
         Core {
             saved: toml::to_string(&user).unwrap_or_default(),
             guide_at_start: false,

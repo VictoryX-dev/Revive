@@ -624,6 +624,7 @@ pub fn tools_detect_again(app: State<App>, h: AppHandle) {
     with(&app, &h, |c| {
         c.hw = hw::detect();
         c.game_page.vendor = c.hw.gpu().map_or(0, |g| g.vendor_id);
+        c.game_page.device = c.hw.gpu().map_or(0, |g| g.device_id);
         c.rederive();
         c.say("Hardware read again.", "ok");
     })

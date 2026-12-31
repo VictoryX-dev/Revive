@@ -99,6 +99,10 @@
 mod abi;
 mod alike;
 mod bitcode;
+mod bounced_light;
+mod bounced_light_cards;
+pub use bounced_light::{bounced_light_fix, set_bounced_light_fix};
+pub use bounced_light_cards::needs_bounced_light_fix;
 pub use bitcode::opt::pixel_wave_skip_enabled;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]

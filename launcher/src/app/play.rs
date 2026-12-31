@@ -61,6 +61,7 @@ impl LauncherApp {
     pub(super) fn detect_and_apply(&mut self) {
         self.hw = hw::detect();
         self.game_page.vendor = self.hw.gpu().map_or(0, |g| g.vendor_id);
+        self.game_page.device = self.hw.gpu().map_or(0, |g| g.device_id);
         self.rederive();
         let p = self.recommended_profile();
         let n = self.apply_profile(p);

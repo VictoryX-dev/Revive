@@ -527,9 +527,16 @@ pub(crate) fn compile_shader_pack(c: &mut Core, install_dxc_only: bool) -> Value
         c.say(reason, "attn");
         return view(c);
     }
+    // The pack must be made for the shaders the game will ask for: the command does not read the
+    // settings file, and this is the one setting there that changes them.
+    let mut plan = c.d.plan.clone();
+    if let Some(v) = c.game_page.settings.get("bounced_light_fix").filter(|v| !v.eq_ignore_ascii_case("default")) {
+        let v = v.to_owned();
+        plan.env.entry("REVIVE_BOUNCED_LIGHT".into()).or_insert(v);
+    }
     match c
         .preparation
-        .start_shader_pack(&c.d.plan, &cache_dir, dxc.as_deref(), c.wake.clone())
+        .start_shader_pack(&plan, &cache_dir, dxc.as_deref(), c.wake.clone())
     {
         Ok(_) => {
             c.preparation_stats_pending = true;

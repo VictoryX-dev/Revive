@@ -368,6 +368,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Oyunun eşzamansız hesaplama kuyruğunu kullanmasına izin verir.",
         "setting.async_compute_enabled.label": "Eşzamansız hesaplama",
+        "setting.bounced_light_fix.about": "Bazı NVIDIA kartlarında karanlık veya mavimsi duvarları, aşırı karanlık, titreyen ya da hatalı görünen gölgeleri ve hayalet görüntüleri düzeltir. İhtiyaç duyduğu bilinen kartlarda varsayılan olarak açıktır. Bu sorunları başka bir kartta görürseniz açmayı deneyin. Tüm shader'lar sonraki başlatmada yeniden çevrilir.",
+        "setting.bounced_light_fix.label": "Yansıyan ışık düzeltmesi",
         "setting.bvh_quality.about": "Işın izleme yapılarının kalitesi.",
         "setting.bvh_quality.label": "Işın izleme yapısı",
         "setting.damage_models_enabled.about": "Araç ve nesnelerin hasar modelleri.",

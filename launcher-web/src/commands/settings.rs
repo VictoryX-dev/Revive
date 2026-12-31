@@ -114,7 +114,7 @@ static CATEGORIES: [Category; 8] = [
         name: "World & detail",
         icon: "layers",
         about: "What the game draws: the console it targets and its textures.",
-        main: &[L(Own::Console), S("console"), G("texture_detail"), G("heat_mirage")],
+        main: &[L(Own::Console), S("console"), G("texture_detail"), G("heat_mirage"), G("bounced_light_fix")],
         more: &[],
     },
     Category {
@@ -378,7 +378,11 @@ fn game_row(c: &Core, k: &str, rec: Option<&str>) -> Option<Value> {
         Some(Some(i)) => s.choices[i].text.to_owned(),
         None => shown.clone(),
     };
-    let control = if use_slider {
+    let control = if let Some(d) = gp.card_default(s.key) {
+        // No Auto: the switch starts where the card's default is.
+        let options: Vec<Value> = offered.iter().map(|(_, t)| opt(*t, pretty_choice(t))).collect();
+        json!({"type": "seg", "options": options, "value": if pick == Some(None) { d } else { value.as_str() }})
+    } else if use_slider {
         let mut options = vec![opt("default", "Auto")];
         options.extend(offered.iter().map(|(_, t)| opt(*t, pretty_choice(t))));
         json!({"type": "slider", "options": options, "value": value})
@@ -407,6 +411,7 @@ fn game_row(c: &Core, k: &str, rec: Option<&str>) -> Option<Value> {
         "control": control,
         "rec": rec,
         "sdk": row_sdk_readiness(c, s.key),
+        "warn": gp.card_warning(s.key),
     }))
 }
 
@@ -934,6 +939,9 @@ pub fn set(c: &mut Core, key: &str, value: &str) -> Result<(), String> {
             if let Some(n) = c.game_page.agree(s.key) {
                 c.say(n, "warn");
             }
+            if let Some(n) = c.game_page.card_warning(s.key) {
+                c.say(n, "warn");
+            }
         }
         "s" => {
             let o = start_option(k).ok_or("unknown start option")?;
@@ -1326,6 +1334,24 @@ mod tests {
             .find(|r| r["key"] == "g:ray_reconstruction")
             .expect("g:ray_reconstruction shown on NVIDIA");
         assert_eq!(dlss_rr_row["title"], "DLSS Ray Reconstruction");
+
+        // The bounced light fix is a plain On/Off: it starts where the card's default is, and
+        // turning it off warns only on a card known to need it.
+        nv_c.game_page.device = 0x2208; // RTX 3080 Ti
+        let row = game_row(&nv_c, "bounced_light_fix", None).unwrap();
+        let shown: Vec<&str> = row["control"]["options"].as_array().unwrap().iter().filter_map(|o| o["v"].as_str()).collect();
+        assert_eq!(shown, ["off", "on"]);
+        assert_eq!(row["control"]["value"], "on");
+        assert!(row["warn"].is_null());
+        nv_c.game_page.set_pending("bounced_light_fix", "off");
+        let row = game_row(&nv_c, "bounced_light_fix", None).unwrap();
+        assert_eq!(row["control"]["value"], "off");
+        assert!(row["warn"].as_str().is_some_and(|w| w.contains("known to need this fix")));
+        nv_c.game_page.revert();
+        nv_c.game_page.device = 0x2204; // RTX 3090
+        let row = game_row(&nv_c, "bounced_light_fix", None).unwrap();
+        assert_eq!(row["control"]["value"], "off");
+        assert!(row["warn"].is_null());
         assert!(
             dlss_rr_row["help"]
                 .as_str()

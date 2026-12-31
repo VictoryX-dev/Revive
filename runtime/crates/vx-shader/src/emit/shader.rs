@@ -1150,6 +1150,7 @@ impl Shader {
         self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
         self.m
             .set_keep_non_uniform(amd_heap_forms || nonuniform::applies_to_current_program());
+        self.m.keep_divide_estimates = super::bounced_light::bounced_light_fix();
         // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
         // helper lanes (`Module::helpers_never_run`, Edynu/larp-amd-rdna `171fe5e0`).
         let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;

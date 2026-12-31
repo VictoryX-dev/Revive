@@ -991,6 +991,7 @@ pub fn translator_abi() -> [u8; 32] {
         u8::from(vx_shader::emit::host_is_amd()),
         u8::from(vx_shader::emit::host_amd_rdna4()),
         u8::from(vx_shader::emit::host_is_rdna2()),
+        u8::from(vx_shader::emit::bounced_light_fix()),
         u8::from(vx_shader::emit::host_native_amd()),
         u8::from(vx_shader::emit::host_amd_fast_fp()),
         u8::from(vx_shader::emit::on_wine()),

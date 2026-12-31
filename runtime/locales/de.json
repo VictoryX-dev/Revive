@@ -371,6 +371,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Erlaubt dem Titel Aufgaben auf der asynchronen Compute-Queue.",
         "setting.async_compute_enabled.label": "Asynchrones Compute",
+        "setting.bounced_light_fix.about": "Behebt dunkle oder blaustichige Wände, zu dunkle, flackernde oder falsch aussehende Schatten und Ghosting auf einigen NVIDIA-Karten. Standardmäßig an für Karten, die es bekanntermaßen brauchen. Treten diese Probleme auf einer anderen Karte auf, probeweise einschalten. Alle Shader werden beim nächsten Start neu übersetzt.",
+        "setting.bounced_light_fix.label": "Korrektur für indirektes Licht",
         "setting.bvh_quality.about": "Qualität der Raytracing-Strukturen.",
         "setting.bvh_quality.label": "Raytracing-Struktur",
         "setting.damage_models_enabled.about": "Schadensmodelle von Fahrzeugen und Objekten.",

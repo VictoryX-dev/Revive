@@ -9,6 +9,9 @@ mod extra;
 #[path = "../../runtime/crates/vx-game/src/settings.rs"]
 #[allow(dead_code, clippy::all)]
 mod game_settings_table;
+/// The cards that start with the bounced light fix, compiled from the runtime's own list.
+#[path = "../../runtime/crates/vx-shader/src/emit/bounced_light_cards.rs"]
+mod bounced_light_cards;
 mod gamedata;
 mod gameinfo;
 mod gamepage;

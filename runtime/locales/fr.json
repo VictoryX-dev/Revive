@@ -371,6 +371,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Autorise le titre à utiliser sa file de calcul asynchrone.",
         "setting.async_compute_enabled.label": "Calcul asynchrone",
+        "setting.bounced_light_fix.about": "Corrige les murs sombres ou bleutés, les ombres trop sombres, scintillantes ou incorrectes et les images fantômes sur certaines cartes NVIDIA. Activé par défaut pour les cartes connues pour en avoir besoin. Si ces problèmes apparaissent sur une autre carte, essayez de l'activer. Tous les shaders sont retraduits au prochain démarrage.",
+        "setting.bounced_light_fix.label": "Correction de la lumière indirecte",
         "setting.bvh_quality.about": "Qualité des structures de ray tracing.",
         "setting.bvh_quality.label": "Structure ray tracing",
         "setting.damage_models_enabled.about": "Modèles de dégâts des véhicules et objets.",

@@ -1817,6 +1817,25 @@ impl Module {
         }
     }
 
+    /// Whether `v` is the estimate `uint(2^32 * (1 / float(d)))` that the title's integer
+    /// divisions start from. Its factor is a little below 2^32 (`0x4F7FFFFE`) or 2^32 itself.
+    fn divide_estimate(&self, mut v: V) -> bool {
+        while let V::Inst(i) = v {
+            match &self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast | Cast::FpToUi, x) => v = *x,
+                // the legacy multiply: 0 where a factor is 0
+                Op::Select(_, zero, x) if self.float_k(*zero) == Some(0.0) => v = *x,
+                Op::Bin(Bin::Mul, a, b, _) => {
+                    return [*a, *b].into_iter().any(|k| {
+                        self.float_k(k).is_some_and(|k| matches!(k.to_bits(), 0x4F7F_FFFE | 0x4F80_0000))
+                    });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether `h` is a handle annotated as a raw buffer the program cannot
     /// write through it (kind 11, without the UAV bit).
     fn read_only_raw(&self, h: Option<V>) -> bool {
@@ -2422,6 +2441,7 @@ impl Module {
                     && let Some(x) = self.first_lane_of(V::Inst(i as u32))
                     && !self.pinned_wave_reads.contains(&(i as u32))
                     && u.is_u(x, b)
+                    && !(self.keep_divide_estimates && self.divide_estimate(x))
                 {
                     repl[i] = Some(x);
                 } else if !self.keep_non_uniform
@@ -8098,6 +8118,41 @@ mod wave_and_f16_tests {
             .collect();
         let expected: Vec<u32> = outs.iter().map(|&(_, e)| e).collect();
         assert_eq!(stored_consts, expected);
+    }
+
+    /// The bounced light fix keeps the first-lane read of an integer division's estimate, through
+    /// the legacy multiply's zero test too, and of nothing else; without it all of them fold.
+    #[test]
+    fn the_bounced_light_fix_keeps_only_the_first_lane_reads_of_division_estimates() {
+        let reads = |keep: bool| {
+            let mut k = kit();
+            let b = k.b;
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let d = k.group(b);
+            let df = k.m.cast(b, Cast::UiToFp, d, f32t);
+            let one = k.m.f32(1.0f32.to_bits());
+            let zero = k.m.f32(0);
+            let rcp = k.m.bin(b, Bin::SDiv, one, df);
+            for (factor, legacy) in [(0x4F7F_FFFE, false), (0x4F80_0000, false), (0x4F7F_FFFE, true), (0x4480_0000, false)] {
+                let factor = k.m.f32(factor);
+                let mut x = k.m.bin(b, Bin::Mul, rcp, factor);
+                if legacy {
+                    let is_zero = k.m.cmp(b, pred::OEQ, rcp, zero);
+                    x = k.m.select(b, is_zero, zero, x);
+                }
+                let e = k.m.cast(b, Cast::FpToUi, x, i32t);
+                let e = k.first(b, e);
+                k.store(b, e);
+            }
+            let plain = k.first(b, d);
+            k.store(b, plain);
+            k.m.terminate(b, Term::Ret);
+            k.m.keep_divide_estimates = keep;
+            k.m.optimise(FOLD);
+            calls(&k.m, "dx.op.waveReadLaneFirst")
+        };
+        assert_eq!(reads(false), 0);
+        assert_eq!(reads(true), 3, "the three estimates, not the other multiply or the plain value");
     }
 
     #[test]

@@ -3335,6 +3335,13 @@ fn create() -> windows::core::Result<Host> {
         vx_shader::emit::set_host_nvidia(is_nvidia);
         vx_shader::emit::set_host_amd(is_amd);
         vx_shader::emit::set_host_rdna2(is_rdna2);
+        let bounced_light = adapter_desc
+            .as_ref()
+            .is_some_and(|d| crate::bounced_light::wanted(d.VendorId, d.DeviceId));
+        vx_shader::emit::set_bounced_light_fix(bounced_light);
+        if bounced_light {
+            tracing::info!("host device: bounced light fix on (REVIVE_BOUNCED_LIGHT=0 turns it off)");
+        }
         vx_shader::emit::set_host_amd_rdna4(is_rdna4);
         if vx_shader::emit::mesh_wave32_asked() {
             tracing::info!(

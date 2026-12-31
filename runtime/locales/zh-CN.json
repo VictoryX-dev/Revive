@@ -371,6 +371,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "允许游戏在异步计算队列上执行任务。",
         "setting.async_compute_enabled.label": "异步计算",
+        "setting.bounced_light_fix.about": "修复部分 NVIDIA 显卡上墙面发暗或偏蓝、阴影过暗、闪烁或显示不正确以及重影的问题。已知需要此修复的显卡默认开启。如果其他显卡出现这些问题，请尝试开启。下次启动时会重新转换所有着色器。",
+        "setting.bounced_light_fix.label": "反射光照修复",
         "setting.bvh_quality.about": "光线追踪加速结构的品质。",
         "setting.bvh_quality.label": "光追结构品质",
         "setting.damage_models_enabled.about": "载具和物体的损毁模型。",

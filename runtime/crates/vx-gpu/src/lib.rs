@@ -35,6 +35,7 @@ mod twin_overwrite;
 mod barriers;
 /// Per-frame present times for the benchmark harness (`REVIVE_BENCH`).
 pub mod bench_frames;
+pub mod bounced_light;
 pub mod framerec;
 mod byteviews;
 mod pix;

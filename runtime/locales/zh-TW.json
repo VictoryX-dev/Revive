@@ -370,6 +370,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "允許遊戲在非同步運算佇列上執行工作。",
         "setting.async_compute_enabled.label": "非同步運算",
+        "setting.bounced_light_fix.about": "修正部分 NVIDIA 顯示卡上牆面發暗或偏藍、陰影過暗、閃爍或顯示不正確以及殘影的問題。已知需要此修正的顯示卡預設開啟。如果其他顯示卡出現這些問題，請嘗試開啟。下次啟動時會重新轉換所有著色器。",
+        "setting.bounced_light_fix.label": "反射光照修正",
         "setting.bvh_quality.about": "光線追蹤加速結構的品質。",
         "setting.bvh_quality.label": "光追結構品質",
         "setting.damage_models_enabled.about": "載具與物件的損毀模型。",

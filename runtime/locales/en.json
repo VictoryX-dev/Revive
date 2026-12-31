@@ -368,6 +368,8 @@
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Lets the title run work on its asynchronous compute queue.",
         "setting.async_compute_enabled.label": "Asynchronous compute",
+        "setting.bounced_light_fix.about": "Fixes dark or blue-tinted walls, overly dark, flickering or incorrect-looking shadows, and ghosting on some NVIDIA cards. On by default for cards known to need it. If you see these problems on another card, try turning it on. Every shader is translated again at the next start.",
+        "setting.bounced_light_fix.label": "Bounced light fix",
         "setting.bvh_quality.about": "Quality of the ray-tracing structures.",
         "setting.bvh_quality.label": "Ray-tracing structure quality",
         "setting.damage_models_enabled.about": "Damage models of vehicles and objects.",

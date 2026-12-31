@@ -61,6 +61,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// The bounced light fix for some NVIDIA cards (`vx_gpu::bounced_light`):
+    /// 0 off, 1 on.
+    BouncedLight,
     /// The title's first-person view (`vx_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -97,6 +100,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::BouncedLight => Some("on for cards known to need it, else off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::HeatMirage => Some("on"),
@@ -122,6 +126,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::BouncedLight
             | Target::FirstPerson
             | Target::HeatMirage
             | Target::Language => false,
@@ -508,6 +513,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("REVIVE_CVV"),
+    },
+    Setting {
+        key: "bounced_light_fix",
+        page: Page::Picture,
+        label: "Bounced light fix",
+        about: "Fixes dark or blue-tinted walls, overly dark, flickering or incorrect-looking shadows, and ghosting on some NVIDIA cards. On by default for cards known to need it. If you see these problems on another card, try turning it on. Every shader is translated again at the next start.",
+        target: Target::BouncedLight,
+        choices: SWITCH,
+        when: When::Start("every shader is translated with it or without it"),
+        env: Some("REVIVE_BOUNCED_LIGHT"),
     },
     Setting {
         key: "first_person",
