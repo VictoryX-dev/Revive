@@ -150,10 +150,13 @@ pub(crate) fn gbuffer_tracking_active() -> bool {
     )
 }
 
+/// Off unless asked for: on an RTX 3080 Ti with Ray Reconstruction (preset E, half-resolution
+/// reflections) the raw rays left mirrors blocky and shiny floors and ceilings speckled, and
+/// the title's own passes gave clean ones. FSR Ray Regeneration does not read this switch.
 #[allow(dead_code)]
 fn bypass_denoiser_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| vx_core::switch::on_unless_off("REVIVE_RR_BYPASS_DENOISER"))
+    *ON.get_or_init(|| vx_core::switch::on("REVIVE_RR_BYPASS_DENOISER"))
 }
 
 #[inline]
@@ -162,7 +165,7 @@ fn should_bypass_title_denoiser(switch_on: bool, rr_ready: bool, active_upscaler
 }
 
 /// Whether the title's reflection denoiser passes may be bypassed because DLSS Ray
-/// Reconstruction is active (`REVIVE_RR_BYPASS_DENOISER`, default on) and evaluated
+/// Reconstruction is active (`REVIVE_RR_BYPASS_DENOISER`, default off) and evaluated
 /// on the immediately preceding frame (`LAST_TAKEN == 2`). Any single-frame fallback
 /// to DLSS SR calls [`took(false)`] (`LAST_TAKEN = 1`), restoring the title denoiser immediately.
 #[allow(dead_code)]
@@ -1286,6 +1289,13 @@ mod tests {
                 || (!crate::rt::explicitly_off()
                     && (crate::native_denoiser::ffx_active() || crate::native_denoiser::mode().reports())),
         );
+    }
+
+    #[test]
+    fn the_titles_reflection_denoiser_is_kept_unless_the_switch_asks() {
+        if vx_core::env::var_os("REVIVE_RR_BYPASS_DENOISER").is_none() {
+            assert!(!bypass_denoiser_switch());
+        }
     }
 
     #[test]
