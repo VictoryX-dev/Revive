@@ -249,3 +249,19 @@ fn the_classifier_reads_and_marks_the_tile_list_as_unsigned_words() {
         "a word replicated into floats"
     );
 }
+
+#[test]
+fn stencil_flags_are_loaded_from_the_unsigned_plane() {
+    let lines = code(CLASSIFY);
+    assert!(lines.contains(&"uint e_0_320 = list_word(0u, 0x320u);"));
+    assert!(
+        find(
+            &lines,
+            &[
+                "Texture2D<uint4> stencil = ResourceDescriptorHeap[min(e_0_320, NULL_SLOT)];",
+                "uint stencil_y = stencil.Load(pix_coord).y;",
+            ]
+        )
+        .is_some()
+    );
+}

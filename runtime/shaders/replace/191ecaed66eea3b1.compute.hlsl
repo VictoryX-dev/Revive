@@ -468,7 +468,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float  gb3c0_w = tex(e_0_3c0).Load(pix_coord).w;
         float4 gb560 = tex(e_0_560).Load(pix_coord);
         uint   depth_bits = asuint(tex(e_0_540).Load(pix_coord).x);
-        uint   stencil_y = asuint(tex(e_0_320).Load(pix_coord).y);
+        Texture2D<uint4> stencil = ResourceDescriptorHeap[min(e_0_320, NULL_SLOT)];
+        uint stencil_y = stencil.Load(pix_coord).y;
         float4 gb440 = tex(e_0_440).Load(pix_coord);
 
         // View ray (v28, v25, v26) and shadow-space ray (v31, v32, v33).
