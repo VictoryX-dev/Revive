@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
-use super::{SpatialStash, TemporalInputs};
+use super::{Fallback, SpatialStash, TemporalInputs, plan};
 use crate::barriers::{Texture, record_textures7};
 use crate::host::HostList;
 use crate::object::This;
@@ -97,7 +97,7 @@ pub(super) fn status(requested: bool, env_override: Option<bool>) -> String {
 
 #[derive(Clone, Copy, Debug)]
 struct StashEntry {
-    list_key: usize,
+    list_key: u64,
     presented_frame: u64,
     stash: SpatialStash,
 }
@@ -108,7 +108,7 @@ struct StashTable {
 }
 
 impl StashTable {
-    fn put_at(&mut self, list_key: usize, presented_frame: u64, stash: SpatialStash) {
+    fn put_at(&mut self, list_key: u64, presented_frame: u64, stash: SpatialStash) {
         if list_key == 0 {
             return;
         }
@@ -127,7 +127,7 @@ impl StashTable {
         });
     }
 
-    fn take_at(&mut self, list_key: usize, now_presented: u64) -> Option<SpatialStash> {
+    fn take_at(&mut self, list_key: u64, now_presented: u64) -> Option<SpatialStash> {
         let idx = self.entries.iter().position(|e| e.list_key == list_key)?;
         let entry = self.entries.remove(idx);
         (now_presented.saturating_sub(entry.presented_frame) <= 1).then_some(entry.stash)
@@ -142,7 +142,7 @@ static STASH: Mutex<StashTable> = Mutex::new(StashTable {
     entries: Vec::new(),
 });
 
-pub(super) fn stash_spatial_inputs(list_key: usize, stash: SpatialStash) {
+pub(super) fn stash_spatial_inputs(list_key: u64, stash: SpatialStash) {
     let frame = crate::queue::presented();
     STASH
         .lock()
@@ -150,7 +150,7 @@ pub(super) fn stash_spatial_inputs(list_key: usize, stash: SpatialStash) {
         .put_at(list_key, frame, stash);
 }
 
-fn take_spatial_inputs(list_key: usize) -> Option<SpatialStash> {
+fn take_spatial_inputs(list_key: u64) -> Option<SpatialStash> {
     let now = crate::queue::presented();
     STASH
         .lock()
@@ -353,9 +353,16 @@ void main(uint3 id : SV_DispatchThreadID) {
                 sig_hit = (isfinite(h) && h >= 0.0) ? min(h, NO_HIT) : NO_HIT;
             }
         } else if (raw_dim.x > 0u && raw_dim.y > 0u) {
-            float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
-            float2 hpos = uv * float2(raw_dim) - 0.5;
-            int2 base = int2(floor(hpos));
+            // This branch is uniform across the dispatch. For exact 2:1 input
+            // floor((p + 0.5) / 2 - 0.5) is (p - 1) >> 1, including p=0.
+            bool exact_half = all(raw_dim * 2u == uint2(width, height));
+            int2 base;
+            [branch] if (exact_half) {
+                base = (int2(id.xy) - 1) >> 1;
+            } else {
+                float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
+                base = int2(floor(uv * float2(raw_dim) - 0.5));
+            }
             int2 max_raw = int2((int)raw_dim.x - 1, (int)raw_dim.y - 1);
 
             bool found_valid = false;
@@ -375,10 +382,15 @@ void main(uint3 id : SV_DispatchThreadID) {
                     if (!all(isfinite(cand_r))) {
                         continue;
                     }
-                    uint2 anchor = min(
-                        (uint2(hc) * uint2(width, height)) / raw_dim,
-                        uint2(width - 1u, height - 1u)
-                    );
+                    // hc is already clamped. Avoid two variable divisions for
+                    // each of the four taps when the dimensions match exactly.
+                    uint2 anchor;
+                    [branch] if (exact_half) {
+                        anchor = uint2(hc) << 1u;
+                    } else {
+                        anchor = min((uint2(hc) * uint2(width, height)) / raw_dim,
+                                     uint2(width - 1u, height - 1u));
+                    }
                     float cand_z = reconstruct_linear_depth(anchor);
                     float diff = abs(cand_z - curr_z);
                     if (!found_any || diff < best_any_diff) {
@@ -1816,31 +1828,29 @@ fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
 
 // ---- Main Entry Point (`record_ffx_reflections`) ----
 
-pub(super) fn record_ffx_reflections(
+pub(crate) fn record_ffx_reflections(
     list: &HostList,
     inputs: &TemporalInputs,
-) -> Result<(), &'static str> {
-    record_pass(list, inputs, None)
-}
-
-impl TemporalInputs {
-    pub(crate) fn record_with_guides(
-        &self,
-        list: &HostList,
-        guides: crate::rr::gbuffer::DenoiseInputs,
-    ) -> Result<(), &'static str> {
-        record_pass(list, self, Some(guides))
+    direct: Option<crate::rr::gbuffer::DenoiseInputs>,
+) -> Result<(), Fallback> {
+    let mut fallback = Fallback::StillBound;
+    let result = record_pass(list, inputs, direct, &mut fallback);
+    // Close the last RR zone even if recovery has to rebind the title and
+    // the next dispatch is dropped before it can open its own zone.
+    if fallback == Fallback::Rebind {
+        crate::cardzones::own(list, "the title's work after FSR Ray Regeneration");
     }
+    result.map_err(|_| fallback)
 }
 
 fn record_pass(
     list: &HostList,
     inputs: &TemporalInputs,
     direct: Option<crate::rr::gbuffer::DenoiseInputs>,
+    fallback: &mut Fallback,
 ) -> Result<(), &'static str> {
-    // Always consume any stashed spatial inputs for `inputs.list_key` up front so
-    // an early fallback return never leaks a stale stash into a later recording.
-    let stashed = take_spatial_inputs(inputs.list_key);
+    // Consume this recording's inputs even on early fallback.
+    let stashed = take_spatial_inputs(list.id());
 
     if is_unsupported() {
         return Err("unsupported");
@@ -2089,8 +2099,13 @@ fn record_pass(
         }
     };
 
-    // Check title texture layouts for Compute-list compatibility BEFORE recording work.
+    // From here even a failed layout check can follow foreign list work.
+    *fallback = Fallback::Rebind;
+    // Attribute the input work to preparation. A pending twin can open its
+    // own zone, so resume preparation before refreshing the aliases.
+    crate::cardzones::own(list, plan::FSR_PREPARE);
     list.flush_pending_twin_ins();
+    crate::cardzones::own(list, plan::FSR_PREPARE);
     list.flush_pending_barriers();
 
     // Refresh any placed-view format aliases on title SRV inputs first.
@@ -2292,7 +2307,9 @@ fn record_pass(
         list.keep(&gbuf_specular_tex.texture);
     }
 
-    crate::cardzones::own(list, "layer: FSR Ray Regeneration");
+    // Keep guide preparation and its transitions separate from the SDK call.
+    // Close the final zone before recording the title's next work.
+    crate::cardzones::own(list, plan::FSR_PREPARE);
     list.mark_work();
 
     // ---- Step A: `DenoisePrepare` ----
@@ -2338,6 +2355,7 @@ fn record_pass(
     record_textures7(&list.list7, &step_b_before);
 
     // ---- Step B: `ffx::denoiser::Context::dispatch_indirect_specular` ----
+    crate::cardzones::own(list, plan::FSR_DISPATCH);
     let dispatch_result = {
         let pool = rt.guides.as_ref().expect("guide pool alive");
         let mut ffx_flags = crate::ffx::denoiser::DISPATCH_NON_ENCODED_ALBEDO;
@@ -2365,6 +2383,7 @@ fn record_pass(
     };
 
     if let Err(code) = dispatch_result {
+        crate::cardzones::own(list, "layer: FSR Ray Regeneration recovery");
         // Restore `spec_signal_out` back to resting `LAYOUT_SHADER_RESOURCE`;
         // note title outputs were NOT touched yet so fallback can run safely!
         let mut restore_out = [signal_out_pair[1]];
@@ -2391,6 +2410,7 @@ fn record_pass(
     drop(rt);
 
     // ---- Step C: `DenoiseScatterOut` ----
+    crate::cardzones::own(list, plan::FSR_SCATTER);
     if let Some((t, _)) = &out_written {
         list.uses(t.this, &t.host, LEGACY_UAV);
     }
@@ -2430,7 +2450,6 @@ fn record_pass(
         }
         record_textures7(&list.list7, &scatter_title_after);
     }
-
     // Hold COM & `Arc` lifetimes on `list` until GPU execution completes.
     list.keep(&heap);
     list.keep(&pipelines.prepare.root);
@@ -2465,6 +2484,7 @@ fn record_pass(
         tracing::info!(
             version = ctx.version_name(),
             render = format_args!("{}x{}", render[0], render[1]),
+            radiance = format_args!("{}x{}", raw_radiance.0.desc.Width, raw_radiance.0.desc.Height),
             "FSR Ray Regeneration: active, denoising indirect specular reflections"
         );
     }
@@ -2590,6 +2610,16 @@ mod tests {
     }
 
     #[test]
+    fn reused_list_cannot_consume_a_previous_recordings_reflections() {
+        let mut table = StashTable::default();
+        let first = crate::host::fresh_id();
+        let next = crate::host::fresh_id();
+        table.put_at(first, 9, SpatialStash { raw_radiance: 10, raw_hit: 20 });
+        assert!(table.take_at(next, 9).is_none());
+        assert_eq!(table.take_at(first, 9).unwrap().raw_radiance, 10);
+    }
+
+    #[test]
     fn stash_consumes_once_overwrites_same_list_evicts_stale_and_bounds_capacity() {
         let mut table = StashTable::default();
         table.put_at(
@@ -2634,7 +2664,7 @@ mod tests {
 
         for i in 1..=(MAX_STASH_ENTRIES + 6) {
             table.put_at(
-                i,
+                i as u64,
                 20,
                 SpatialStash {
                     raw_radiance: i * 10,
@@ -2648,7 +2678,7 @@ mod tests {
             "oldest stash evicted at capacity"
         );
         let newest = table
-            .take_at(MAX_STASH_ENTRIES + 6, 20)
+            .take_at((MAX_STASH_ENTRIES + 6) as u64, 20)
             .expect("newest stash retained");
         assert_eq!(newest.raw_radiance, (MAX_STASH_ENTRIES + 6) * 10);
     }
@@ -3910,9 +3940,17 @@ mod tests {
             return;
         };
         let pipelines = Pipelines::new(&gpu.device).expect("compile PSOs");
-        let render = [4u32, 4u32];
+        // Check the exact-half fast path and an odd width that must keep
+        // the general sampling path. Both map the second column to x=2.
+        for width in [4u32, 5] {
+            check_prepare_footprint(&mut gpu, &pipelines, width);
+        }
+    }
+
+    fn check_prepare_footprint(gpu: &mut GpuHarness, pipelines: &Pipelines, width: u32) {
+        let render = [width, 4u32];
         let half = [2u32, 2u32];
-        let count = 16usize;
+        let count = width as usize * 4;
 
         let proj = crate::dlss::view_to_clip([0.1, 100.0], std::f32::consts::FRAC_PI_2, 1.0, true)
             .unwrap();
@@ -3935,14 +3973,15 @@ mod tests {
         // and select background `(1, 0)` (`d = 40.0`, BLUE = `[0, 0, 20]`)!
         let mut depth_vals = vec![hw_depth_for(2.0); count];
         depth_vals[2] = hw_depth_for(40.0); // anchor (2, 0) -> half-res (1, 0)
-        depth_vals[4 + 1] = hw_depth_for(39.5); // pixel (1, 1) on background!
+        let background = width as usize + 1;
+        depth_vals[background] = hw_depth_for(39.5); // pixel (1, 1) on background!
         let depth_bytes: Vec<u8> = depth_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
 
         let half_rad = [
             [10.0f32, 0.0, 0.0, 1.0], // (0, 0): foreground RED
             [0.0f32, 0.0, 20.0, 1.0], // (1, 0): background BLUE
             [10.0f32, 0.0, 0.0, 1.0], // (0, 1): foreground RED
-            [10.0f32, 0.0, 0.0, 1.0], // (1, 1): foreground RED
+            [0.0f32, 8.0, 0.0, 1.0], // (1, 1): bottom-right GREEN
         ];
 
         let srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -3962,7 +4001,7 @@ mod tests {
             srv_state,
             &pack_rgba16f(&vec![[0.5, -0.5, 0.0, 0.0]; count]),
         );
-        let gi_tex = gpu.upload_tex2d(render, DXGI_FORMAT_R8_UINT, 1, false, srv_state, &[1u8; 16]);
+        let gi_tex = gpu.upload_tex2d(render, DXGI_FORMAT_R8_UINT, 1, false, srv_state, &vec![1u8; count]);
         let oct = encode_oct24_bytes([0.0, 0.0, 1.0]);
         let rt1_bytes: Vec<u8> = (0..count)
             .flat_map(|_| [128u8, oct[0], oct[1], oct[2]])
@@ -4047,11 +4086,12 @@ mod tests {
         // Foreground pixel (0, 0) (`d = 2.0`) picks RED `[10, 0, 0]` + unbound sentinel `65504.0`.
         assert_eq!(sig_out[0], [10.0, 0.0, 0.0, 65504.0]);
         // Background pixel (1, 1) (`d = 39.5`) picks nearest-depth background neighbor `(1, 0)` BLUE `[0, 0, 20]` + `65504.0`!
-        assert_eq!(sig_out[4 + 1], [0.0, 0.0, 20.0, 65504.0]);
+        assert_eq!(sig_out[background], [0.0, 0.0, 20.0, 65504.0]);
+        assert_eq!(sig_out[count - 1], [0.0, 8.0, 0.0, 65504.0]);
 
         let mv_out = unpack_rgba16f(&gpu.readback_tex2d(&pool.motion_vectors_3d, srv_state, 8));
         assert_eq!(
-            mv_out[4 + 1][2],
+            mv_out[background][2],
             0.0,
             "reset frame must zero .b depth delta"
         );

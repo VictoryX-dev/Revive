@@ -1556,7 +1556,6 @@ impl State {
         (global_heap, global_table): (&crate::descriptor::Heap, u64),
         (pass_heap, pass_table): (&crate::descriptor::Heap, u64),
     ) -> bool {
-        let list_key = std::ptr::from_ref(list) as usize;
         let stage = p.stages.first().expect("checked by caller");
         if ffx
             && let Some((raw_radiance, _)) =
@@ -1565,7 +1564,7 @@ impl State {
             let raw_hit = resolve_tex2d_handle(pass_heap, pass_table, SPATIAL_RAW_HIT_DW, false)
                 .map_or(0, |(r, _)| r);
             crate::native_denoiser::stash_spatial_inputs(
-                list_key,
+                list,
                 crate::native_denoiser::SpatialStash {
                     raw_radiance,
                     raw_hit,
@@ -1826,7 +1825,6 @@ impl State {
                 .map_or((0, 0), |(r, _, fmt)| (r, fmt));
 
             let inputs = crate::native_denoiser::TemporalInputs {
-                list_key: std::ptr::from_ref(list) as usize,
                 hw_depth,
                 motion_vectors,
                 gi_flags,
@@ -1843,12 +1841,24 @@ impl State {
                         .into_iter()
                         .all(|uav| uav != pair.normals.0 && uav != pair.specular.0)
             });
-            let result = match direct {
-                Some(pair) => inputs.record_with_guides(list, pair),
-                None => crate::native_denoiser::record_ffx_reflections(list, &inputs),
-            };
-            if result.is_ok() {
-                self.finish_intercepted_dispatch(list, p, true);
+            use crate::native_denoiser::Fallback;
+            match crate::native_denoiser::record_ffx_reflections(list, &inputs, direct) {
+                Ok(()) => {
+                    self.finish_intercepted_dispatch(list, p, true);
+                    return true;
+                }
+                Err(Fallback::StillBound) => return false,
+                Err(Fallback::Rebind) => {}
+            }
+            // The caller bound the title pipeline before interception. Even
+            // with its outputs untouched, preparation or a failed SDK call
+            // can leave foreign heaps, roots and a different PSO on this list.
+            // Rebind here for both Dispatch and ExecuteIndirect. A failed
+            // rebind must consume the call without dispatching with stale state.
+            list.bump_indirect_epoch();
+            self.after_foreign(list);
+            if crate::ffx::device_removed() || !self.bind(list, p, true) {
+                DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return true;
             }
             return false;

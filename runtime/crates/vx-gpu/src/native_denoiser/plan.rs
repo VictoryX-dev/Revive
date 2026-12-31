@@ -11,6 +11,10 @@ pub const SWITCH: &str = "REVIVE_NATIVE_DENOISER";
 /// on; `0`/`off`/`false` forces off; wins ahead of [`SWITCH`] and F10 settings).
 pub const FSR_RR_SWITCH: &str = "REVIVE_FSR_RR";
 
+pub(crate) const FSR_PREPARE: &str = "layer: FSR Ray Regeneration prepare";
+pub(crate) const FSR_DISPATCH: &str = "layer: FSR Ray Regeneration dispatch";
+pub(crate) const FSR_SCATTER: &str = "layer: FSR Ray Regeneration scatter";
+
 /// NVIDIA's Ray Reconstruction library (`NVSDK_NGX_Feature_RayReconstruction`,
 /// `SuperSamplingDenoising` in the parameter names): NGX loads it from the
 /// model folder or the program's own.
@@ -350,11 +354,10 @@ pub fn report(f: &Facts) -> Vec<String> {
         if f.hit_captured { "captured" } else { "never captured (DLSSD.SpecularHitDistance is null)" },
         if f.view_captured { "captured" } else { "never captured (N.V for specular albedo is a constant)" }
     ));
-    lines.push(
-        "GPU time per pass: REVIVE_CARD_TIMES=1 sums the zones \"layer: DLSS Ray Reconstruction\" and \"layer: upscaler (DLSS)\" \
-         (FSR: \"layer: FSR Ray Regeneration\" and \"layer: upscaler (FSR)\") in the card-time lines"
-            .to_owned(),
-    );
+    lines.push(format!(
+        "REVIVE_CARD_TIMES=1 reports GPU time by pass (DLSS: \"layer: DLSS Ray Reconstruction\", \"layer: DLSS upscaling\". \
+         FSR: \"{FSR_PREPARE}\", \"{FSR_DISPATCH}\", \"{FSR_SCATTER}\", \"layer: FSR upscaling\")"
+    ));
     lines.push(verdict(f));
     lines
 }
@@ -529,6 +532,11 @@ mod tests {
         assert!(text.contains("slot 3: view RGBA8_UNORM(28), target not held, no guide"), "{text}");
         assert!(text.contains("DLSSD.SpecularHitDistance is null"));
         assert!(text.contains("REVIVE_CARD_TIMES=1"));
+        for pass in ["prepare", "dispatch", "scatter"] {
+            assert!(text.contains(&format!("\"layer: FSR Ray Regeneration {pass}\"")));
+        }
+        assert!(text.contains("\"layer: FSR upscaling\""));
+        assert!(text.contains("\"layer: DLSS upscaling\""));
         assert!(text.ends_with("probe: nothing changed"), "{text}");
     }
 

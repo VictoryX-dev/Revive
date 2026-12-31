@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 pub use plan::Mode;
 
 /// Stashed unmodulated spatial reflection outputs captured ahead of the
-/// temporal reflection resolve on the same command list (`list_key`).
+/// temporal reflection resolve in the same command list recording.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpatialStash {
     pub raw_radiance: usize,
@@ -41,7 +41,6 @@ pub(crate) struct SpatialStash {
 /// Title resources bound to the intercepted temporal reflection resolve pass.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TemporalInputs {
-    pub list_key: usize,
     pub hw_depth: usize,
     pub motion_vectors: usize,
     pub gi_flags: usize,
@@ -103,22 +102,20 @@ pub(crate) fn ffx_active() -> bool {
     ffx_requested() && crate::dlss::upscaler() == crate::dlss::FSR && !ffx_pass::is_unsupported()
 }
 
-/// Stashes raw reflection radiance and hit-distance resource keys produced on
-/// `list_key` for consumption by the subsequent temporal resolve on that list.
-pub(crate) fn stash_spatial_inputs(list_key: usize, stash: SpatialStash) {
-    ffx_pass::stash_spatial_inputs(list_key, stash);
+/// A pooled list can be released and recorded again within one present.
+/// Its address survives reuse, but its recording ID changes on release.
+pub(crate) fn stash_spatial_inputs(list: &crate::host::HostList, stash: SpatialStash) {
+    ffx_pass::stash_spatial_inputs(list.id(), stash);
 }
 
-/// Records `DenoisePrepare` -> `ffx::denoiser::Context::dispatch_indirect_specular` ->
-/// `DenoiseScatterOut` in place of the title's temporal reflection resolve.
-/// Returns `Err` before mutating title outputs whenever frame parameters, guides,
-/// or hardware support are unavailable so the caller runs its safe fallback.
-pub(crate) fn record_ffx_reflections(
-    list: &crate::host::HostList,
-    inputs: &TemporalInputs,
-) -> Result<(), &'static str> {
-    ffx_pass::record_ffx_reflections(list, inputs)
+/// How to resume the title's dispatch when its reflection outputs are untouched.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    StillBound,
+    Rebind,
 }
+
+pub(crate) use ffx_pass::record_ffx_reflections;
 
 /// The mode asked, read once; a word it does not know is said once and runs off.
 pub fn mode() -> Mode {
@@ -273,12 +270,10 @@ mod tests {
         let expected_gate = crate::dlss::upscaler() == crate::dlss::FSR && !ffx_pass::is_unsupported();
         assert_eq!(ffx_active(), expected_gate);
 
-        stash_spatial_inputs(0xDEAD_BEEF, SpatialStash { raw_radiance: 1, raw_hit: 2 });
         ask_ffx(Some(false));
         ask_ffx(None);
 
-        let dummy_inputs = TemporalInputs {
-            list_key: 0xDEAD_BEEF,
+        let inputs = TemporalInputs {
             hw_depth: 0,
             motion_vectors: 0,
             gi_flags: 0,
@@ -289,13 +284,11 @@ mod tests {
             out_packed: 0,
             out_packed_uav_fmt: 0,
         };
-        assert_eq!(dummy_inputs.list_key, 0xDEAD_BEEF);
         if let Some(host) = crate::host::host()
             && let Ok(list) = host.new_list()
         {
-            stash_spatial_inputs(0xCAFE_1234, SpatialStash { raw_radiance: 10, raw_hit: 20 });
-            let inputs = TemporalInputs { list_key: 0xCAFE_1234, ..dummy_inputs };
-            assert!(record_ffx_reflections(&list, &inputs).is_err());
+            stash_spatial_inputs(&list, SpatialStash { raw_radiance: 10, raw_hit: 20 });
+            assert_eq!(record_ffx_reflections(&list, &inputs, None), Err(Fallback::StillBound));
             assert!(list.untouched(), "early fallback must not mutate HostList");
             list.close();
             list.release();
