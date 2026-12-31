@@ -1556,9 +1556,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    if waited >= SPLIT_WAIT && !holding_input() {
-        say_split(p, started, waited, frame);
-    }
+    say_split(p, started, waited, frame, WaitKind::Full);
     if !holding_input() {
         note_wait_read(p, waited);
     }
@@ -1607,8 +1605,34 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 /// A wait for a pipeline long enough to be seen as a hitch.
 const LONG_WAIT: Duration = Duration::from_millis(250);
 
-/// A wait for a pipeline long enough to say where its time went ([`say_split`]).
+/// Ordinary launches report only full waits. Card timing also attributes
+/// shorter waits and those spent against a frame budget ([`BLOCKED_US`]).
 const SPLIT_WAIT: Duration = Duration::from_millis(50);
+const PROBE_SPLIT_WAIT: Duration = Duration::from_millis(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitKind {
+    Full,
+    Budgeted,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SplitLog {
+    Normal,
+    Probe,
+}
+
+fn split_log(kind: WaitKind, waited: Duration, holding: bool, times: bool) -> Option<SplitLog> {
+    if holding {
+        None
+    } else if kind == WaitKind::Full && waited >= SPLIT_WAIT {
+        Some(SplitLog::Normal)
+    } else if times && waited >= PROBE_SPLIT_WAIT {
+        Some(SplitLog::Probe)
+    } else {
+        None
+    }
+}
 
 /// Each wait in play ([`wait_for`]): how long it was and how much of its
 /// pipeline's making read the blob from disk (`Step::Read`), in µs; `None`
@@ -1680,15 +1704,37 @@ pub(super) fn say_wait_reads() {
     );
 }
 
-/// Says where the time of a wait in play went: for the first 400.
-fn say_split(p: &Pending, started: Instant, waited: Duration, frame: u64) {
+/// The first 400 extra probe lines have their own allowance so they cannot
+/// displace any of the first 400 full waits of 50 ms or more.
+fn say_split(p: &Pending, started: Instant, waited: Duration, frame: u64, kind: WaitKind) {
+    if waited < PROBE_SPLIT_WAIT {
+        return;
+    }
     static SAID: AtomicU64 = AtomicU64::new(0);
-    let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    static PROBE_SAID: AtomicU64 = AtomicU64::new(0);
+    let times = crate::cardzones::times();
+    let said = match split_log(kind, waited, holding_input(), times) {
+        Some(SplitLog::Normal) => &SAID,
+        Some(SplitLog::Probe) => &PROBE_SAID,
+        None => return,
+    };
+    let nth = said.fetch_add(1, Ordering::Relaxed) + 1;
     if nth > 400 {
         return;
     }
-    let Some(split) = p.split.lock().as_deref().copied() else {
-        tracing::info!(ms = waited.as_millis() as u64, nth, frame, pso = %p.key(), "pipeline wait: no times of its making");
+    let shaders = split_shaders(p, times);
+    // A worker can publish its times after a budgeted wait ended but before
+    // we read them here. Do not attribute that work to the waiting thread.
+    let split = p.split.lock().as_deref().copied();
+    let Some(split) = split.filter(|s| s.ended <= started + waited) else {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            nth,
+            frame,
+            pso = %p.key(),
+            shaders,
+            "pipeline wait: no times of its making"
+        );
         return;
     };
     let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1e3);
@@ -1713,8 +1759,14 @@ fn say_split(p: &Pending, started: Instant, waited: Duration, frame: u64) {
         nth,
         frame,
         pso = %p.key(),
+        shaders,
         "pipeline wait: where its time went"
     );
+}
+
+/// Shader's Debug implementation prints only the stage and hash.
+fn split_shaders(p: &Pending, times: bool) -> Option<tracing::field::DebugValue<&[Arc<Shader>]>> {
+    times.then(|| tracing::field::debug(p.shaders.as_slice()))
 }
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
@@ -2006,6 +2058,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     });
     KEPT[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
     KEPT_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    say_split(p, started, whole, frame, WaitKind::Budgeted);
 }
 
 /// Waits past the frames' budgets ([`wait_lasting`]) that ended with the
@@ -2864,6 +2917,7 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
 fn run_with_frame_budget(
+    p: &Pending,
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
     frame: u64,
@@ -2895,6 +2949,7 @@ fn run_with_frame_budget(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
+    say_split(p, started, whole, frame, WaitKind::Budgeted);
 }
 
 fn wait(p: &Pending, frame: u64) {
@@ -2902,7 +2957,7 @@ fn wait(p: &Pending, frame: u64) {
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+    run_with_frame_budget(p, &SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
@@ -2918,7 +2973,7 @@ fn wait(p: &Pending, frame: u64) {
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = vx_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, |left| {
+    run_with_frame_budget(p, &SPENT, budget, frame, |left| {
         until_made(p, left);
     });
 }
@@ -6057,6 +6112,39 @@ mod tests {
     }
 
     #[test]
+    fn card_times_adds_short_splits_without_spending_the_normal_allowance() {
+        let us = Duration::from_micros;
+        for times in [false, true] {
+            let extra = times.then_some(SplitLog::Probe);
+            assert_eq!(split_log(WaitKind::Full, us(1_999), false, times), None);
+            assert_eq!(split_log(WaitKind::Full, us(2_000), false, times), extra);
+            assert_eq!(split_log(WaitKind::Full, us(49_999), false, times), extra);
+            assert_eq!(split_log(WaitKind::Full, us(50_000), false, times), Some(SplitLog::Normal));
+        }
+    }
+
+    #[test]
+    fn budgeted_splits_are_probe_only_and_no_splits_are_said_during_the_hold() {
+        let ms = Duration::from_millis;
+        assert_eq!(split_log(WaitKind::Budgeted, ms(1), false, true), None);
+        for waited in [ms(2), ms(50), ms(250)] {
+            assert_eq!(split_log(WaitKind::Budgeted, waited, false, false), None);
+            assert_eq!(split_log(WaitKind::Budgeted, waited, false, true), Some(SplitLog::Probe));
+            for times in [false, true] {
+                assert_eq!(split_log(WaitKind::Full, waited, true, times), None);
+                assert_eq!(split_log(WaitKind::Budgeted, waited, true, times), None);
+            }
+        }
+    }
+
+    #[test]
+    fn only_card_times_splits_include_shader_stages_and_hashes() {
+        let p = pending("pixel", "0123456789abcdef");
+        assert!(split_shaders(&p, false).is_none());
+        assert_eq!(format!("{:?}", split_shaders(&p, true).unwrap()), "[pixel 0123456789abcdef]");
+    }
+
+    #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
         assert!(raised_now(true, true));
         assert!(!raised_now(false, true));
@@ -6236,8 +6324,9 @@ mod tests {
         // the counter keeps the compile past the budget, which the clamped
         // value used for the give-back would drop.
         static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+        let p = pending("pixel", "budgeted");
         let before = BLOCKED_US.load(Ordering::Relaxed);
-        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
+        run_with_frame_budget(&p, &SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));
             std::thread::sleep(Duration::from_millis(20));
         });
