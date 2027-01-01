@@ -691,8 +691,8 @@ fn create_guide_texture(
     track_hostmem: bool,
 ) -> Result<ID3D12Resource, String> {
     let mut resource: Option<ID3D12Resource> = None;
-    // Created in `NON_PIXEL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`), valid
-    // on both DIRECT and COMPUTE command lists.
+    // Keep the guides in legacy resource states from creation through SDK
+    // dispatch. NON_PIXEL_SHADER_RESOURCE works on DIRECT and COMPUTE lists.
     // SAFETY: valid heap & 2D UAV+SRV texture descriptor on `device`.
     unsafe {
         device
@@ -1220,20 +1220,6 @@ fn resolve_packed_uav_format(
 
 // ---- Enhanced Barrier Helpers ----
 
-/// Builds `[SRV -> UAV, UAV -> SRV]` enhanced texture barriers for a layer-owned
-/// `GuidePool` texture resting in `LAYOUT_SHADER_RESOURCE`.
-fn guide_srv_to_uav_pair(texture: &ID3D12Resource) -> [Texture; 2] {
-    let [mut to_srv, mut to_uav] = crate::barriers::around(
-        texture,
-        crate::barriers::WHOLE,
-        crate::barriers::LAYOUT_UNORDERED_ACCESS,
-        crate::barriers::ACCESS_SHADER_RESOURCE,
-    );
-    to_uav.sync = [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING];
-    to_srv.sync = [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING];
-    [to_uav, to_srv]
-}
-
 fn push_unique_barrier_pair(
     seen: &mut SmallVec<[(usize, u32); 10]>,
     before: &mut SmallVec<[Texture; 10]>,
@@ -1693,16 +1679,44 @@ fn write_scatter_descriptors(
     }
 }
 
+// These textures are created and handed to FidelityFX in legacy states.
+// Switching a guide to an enhanced barrier would require going through
+// COMMON in both directions. Only the title textures use enhanced barriers.
+fn guide_writes<T, const N: usize>(
+    list: &ID3D12GraphicsCommandList,
+    textures: [&ID3D12Resource; N],
+    record: impl FnOnce() -> T,
+) -> T {
+    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // SAFETY: the pool keeps each whole, single-mip texture live through
+    // execution. Each starts in SRV and the recorded pass leaves it in UAV.
+    unsafe { list.ResourceBarrier(&textures.map(|t| crate::host::transition(t, srv, uav))) };
+    let result = record();
+    // SAFETY: restore the resting state even on a failed SDK dispatch.
+    unsafe { list.ResourceBarrier(&textures.map(|t| crate::host::transition(t, uav, srv))) };
+    result
+}
+
 fn dispatch_prepare(
     cmd_list: &ID3D12GraphicsCommandList,
+    pool: &GuidePool,
+    curr_idx: usize,
     heap: &ID3D12DescriptorHeap,
     table: D3D12_GPU_DESCRIPTOR_HANDLE,
     pass: &ComputePass,
     params: PrepareParams,
 ) {
     let words = params.to_root_words();
+    let outputs = [
+        &pool.linear_depth[curr_idx],
+        &pool.motion_vectors_3d,
+        &pool.normals_rough,
+        &pool.specular_albedo,
+        &pool.spec_signal_in,
+    ];
     // SAFETY: open command list, live shader-visible descriptor heap, root signature, and PSO.
-    unsafe {
+    guide_writes(cmd_list, outputs, || unsafe {
         cmd_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         cmd_list.SetComputeRootSignature(&pass.root);
         cmd_list.SetPipelineState(&pass.pso);
@@ -1713,7 +1727,7 @@ fn dispatch_prepare(
             params.render[1].div_ceil(GROUP),
             1,
         );
-    }
+    });
 }
 
 #[inline]
@@ -2240,8 +2254,8 @@ fn record_pass(
     let prev_idx = curr_idx ^ 1;
 
     let base_desc_idx = ring_slot * VIEWS_PER_DISPATCH as usize;
-    let (prepare_table, scatter_table, guide_pairs, signal_out_pair) = {
-        let pool = rt.guides.as_ref().expect("guide pool initialized above");
+    let pool = rt.guides.as_ref().expect("guide pool initialized above");
+    let (prepare_table, scatter_table) = {
         pool.keep_all(list);
 
         let prep_res = PrepareResources {
@@ -2275,15 +2289,7 @@ fn record_pass(
             &scat_res,
         );
 
-        let g_pairs = [
-            guide_srv_to_uav_pair(&pool.linear_depth[curr_idx]),
-            guide_srv_to_uav_pair(&pool.motion_vectors_3d),
-            guide_srv_to_uav_pair(&pool.normals_rough),
-            guide_srv_to_uav_pair(&pool.specular_albedo),
-            guide_srv_to_uav_pair(&pool.spec_signal_in),
-        ];
-        let out_pair = guide_srv_to_uav_pair(&pool.spec_signal_out);
-        (p_table, s_table, g_pairs, out_pair)
+        (p_table, s_table)
     };
 
     // Register uses on `list` for cross-queue ordering & owned-texture transitions.
@@ -2313,15 +2319,11 @@ fn record_pass(
     list.mark_work();
 
     // ---- Step A: `DenoisePrepare` ----
-    let mut step_a_before = SmallVec::<[Texture; 16]>::new();
-    for pair in &guide_pairs {
-        step_a_before.push(pair[0]);
-    }
-    step_a_before.extend_from_slice(&prep_title_before);
     if list.is_compute() {
-        crate::barriers::sanitize_compute_textures(&mut step_a_before);
+        crate::barriers::sanitize_compute_textures(&mut prep_title_before);
+        crate::barriers::sanitize_compute_textures(&mut prep_title_after);
     }
-    record_textures7(&list.list7, &step_a_before);
+    record_textures7(&list.list7, &prep_title_before);
 
     let prep_params = PrepareParams {
         render,
@@ -2334,30 +2336,19 @@ fn record_pass(
     };
     dispatch_prepare(
         &list.list,
+        pool,
+        curr_idx,
         &heap,
         prepare_table,
         &pipelines.prepare,
         prep_params,
     );
 
-    // Restore any bracketed title SRV inputs immediately after `DenoisePrepare`,
-    // and transition guides + `spec_signal_in` to `NON_PIXEL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`)
-    // and `spec_signal_out` to `UNORDERED_ACCESS` (`LAYOUT_UNORDERED_ACCESS`) for Step B.
-    let mut step_b_before = SmallVec::<[Texture; 16]>::new();
-    step_b_before.extend_from_slice(&prep_title_after);
-    for pair in &guide_pairs {
-        step_b_before.push(pair[1]);
-    }
-    step_b_before.push(signal_out_pair[0]);
-    if list.is_compute() {
-        crate::barriers::sanitize_compute_textures(&mut step_b_before);
-    }
-    record_textures7(&list.list7, &step_b_before);
+    record_textures7(&list.list7, &prep_title_after);
 
     // ---- Step B: `ffx::denoiser::Context::dispatch_indirect_specular` ----
     crate::cardzones::own(list, plan::FSR_DISPATCH);
     let dispatch_result = {
-        let pool = rt.guides.as_ref().expect("guide pool alive");
         let mut ffx_flags = crate::ffx::denoiser::DISPATCH_NON_ENCODED_ALBEDO;
         if step.is_reset {
             ffx_flags |= crate::ffx::denoiser::DISPATCH_RESET;
@@ -2379,18 +2370,14 @@ fn record_pass(
             frame_index: step.frame_index,
             flags: ffx_flags,
         };
-        ctx.dispatch_indirect_specular(&list.list, &spec_args)
+        guide_writes(&list.list, [&pool.spec_signal_out], || {
+            ctx.dispatch_indirect_specular(&list.list, &spec_args)
+        })
     };
 
     if let Err(code) = dispatch_result {
         crate::cardzones::own(list, "layer: FSR Ray Regeneration recovery");
-        // Restore `spec_signal_out` back to resting `LAYOUT_SHADER_RESOURCE`;
-        // note title outputs were NOT touched yet so fallback can run safely!
-        let mut restore_out = [signal_out_pair[1]];
-        if list.is_compute() {
-            crate::barriers::sanitize_compute_textures(&mut restore_out);
-        }
-        record_textures7(&list.list7, &restore_out);
+        // The guide state is restored and title outputs are still untouched.
         drop(rt);
         list.keep(&heap);
         list.keep(&pipelines.prepare.root);
@@ -2421,13 +2408,10 @@ fn record_pass(
         list.uses(t.this, &t.host, LEGACY_UAV);
     }
 
-    let mut step_c_before = SmallVec::<[Texture; 8]>::new();
-    step_c_before.push(signal_out_pair[1]);
-    step_c_before.extend_from_slice(&scatter_title_before);
     if list.is_compute() {
-        crate::barriers::sanitize_compute_textures(&mut step_c_before);
+        crate::barriers::sanitize_compute_textures(&mut scatter_title_before);
     }
-    record_textures7(&list.list7, &step_c_before);
+    record_textures7(&list.list7, &scatter_title_before);
 
     let scatter_flags = build_scatter_flags(
         out_written.is_some(),
@@ -2702,9 +2686,10 @@ mod tests {
 
     #[test]
     fn gpu_planar_depth_stencil_gi_flags_and_r11g11b10f_scatter_on_d3d12_hardware() {
-        let Some(mut gpu) = GpuHarness::new() else {
-            return;
-        };
+        GpuHarness::run_case(check_planar_depth_stencil);
+    }
+
+    fn check_planar_depth_stencil(gpu: &mut GpuHarness) {
         let pipelines = Pipelines::new(&gpu.device).expect("compile PSOs");
         let render = [4u32, 4u32];
         let count = 16usize;
@@ -2775,7 +2760,7 @@ mod tests {
         // top-right stencil = 0 (sky), bottom-right stencil = 4 (bit 2 excluded).
         let dsv_handle = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
         let ds_clone = ds_tex.clone();
-        gpu.run(|_, list, _| unsafe {
+        gpu.run(|list| unsafe {
             let left_rect = windows::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
@@ -2964,15 +2949,6 @@ mod tests {
             },
         );
 
-        let guide_pairs = [
-            guide_srv_to_uav_pair(&pool.linear_depth[1]),
-            guide_srv_to_uav_pair(&pool.motion_vectors_3d),
-            guide_srv_to_uav_pair(&pool.normals_rough),
-            guide_srv_to_uav_pair(&pool.specular_albedo),
-            guide_srv_to_uav_pair(&pool.spec_signal_in),
-        ];
-        let to_uav: Vec<Texture> = guide_pairs.iter().map(|p| p[0]).collect();
-        let to_srv: Vec<Texture> = guide_pairs.iter().map(|p| p[1]).collect();
         let identity = [
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
@@ -2989,10 +2965,8 @@ mod tests {
             gi_channel_y,
         };
 
-        gpu.run(|_, list, list7| {
-            record_textures7(list7, &to_uav);
-            dispatch_prepare(list, &heap, prep_table, &pipelines.prepare, prep_params);
-            record_textures7(list7, &to_srv);
+        gpu.run(|list| {
+            dispatch_prepare(list, &pool, 1, &heap, prep_table, &pipelines.prepare, prep_params);
             dispatch_scatter(
                 list,
                 &heap,
@@ -3212,7 +3186,7 @@ mod tests {
         );
     }
 
-    // ---- Real D3D12 Hardware Compute Shader Harness (RX 9070 XT) ----
+    // ---- D3D12 compute shader harness ----
 
     struct GpuHarness {
         device: ID3D12Device,
@@ -3222,38 +3196,54 @@ mod tests {
     }
 
     impl GpuHarness {
-        fn new() -> Option<Self> {
-            // SAFETY: enumerates hardware DXGI adapter and creates a D3D12 device + direct queue.
-            unsafe {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-                let mut selected: Option<IDXGIAdapter1> = None;
-                let mut i = 0;
-                while let Ok(adapter) = factory.EnumAdapters1(i) {
-                    i += 1;
-                    if let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
-                    {
-                        let name = String::from_utf16_lossy(&desc.Description);
-                        eprintln!(
-                            "[ffx_pass gpu test] adapter: {}",
-                            name.trim_end_matches('\0')
-                        );
-                        selected = Some(adapter);
-                        break;
-                    }
+        fn run_case(check: fn(&mut Self)) {
+            // Concurrent denoiser queues on the same WARP device can crash
+            // d3d10warp.dll. Keep only the WARP cases exclusive, including
+            // device setup and teardown. Hardware and unrelated tests stay parallel.
+            static WARP: Mutex<()> = Mutex::new(());
+            // SAFETY: DXGI returns owned interfaces for each successful query.
+            let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+                .expect("DXGI factory");
+            {
+                let _guard = WARP.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: the factory is live and WARP supports IDXGIAdapter1.
+                let warp: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }.expect("WARP adapter");
+                check(&mut Self::new(&warp).expect("WARP D3D12 device"));
+            }
+
+            // A Microsoft Basic Display Adapter can present WARP without
+            // the software flag. Do not run it a second time outside the lock.
+            let mut i = 0;
+            // SAFETY: adapter enumeration ends at DXGI_ERROR_NOT_FOUND.
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
+                i += 1;
+                // SAFETY: the adapter stays live through the query.
+                let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+                if desc.VendorId == 0x1414 || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
                 }
-                let adapter = selected?;
+                if let Some(mut gpu) = Self::new(&adapter) {
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    eprintln!("[ffx_pass gpu test] adapter: {}", name.trim_end_matches('\0'));
+                    check(&mut gpu);
+                    break;
+                }
+            }
+        }
+
+        fn new(adapter: &IDXGIAdapter1) -> Option<Self> {
+            // SAFETY: the adapter is live and the queue and fence use the same device.
+            unsafe {
                 let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                         ..Default::default()
                     })
-                    .ok()?;
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                    .expect("direct queue");
+                let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("test fence");
                 Some(Self {
                     device,
                     queue,
@@ -3263,10 +3253,7 @@ mod tests {
             }
         }
 
-        fn run(
-            &mut self,
-            record: impl FnOnce(&ID3D12Device, &ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7),
-        ) {
+        fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
             // SAFETY: creates transient allocator & command list, executes synchronously, and waits on fence.
             unsafe {
                 let alloc: ID3D12CommandAllocator = self
@@ -3277,9 +3264,7 @@ mod tests {
                     .device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                     .expect("CreateCommandList");
-                let list7: ID3D12GraphicsCommandList7 =
-                    list.cast().expect("ID3D12GraphicsCommandList7");
-                record(&self.device, &list, &list7);
+                record(&list);
                 list.Close().expect("command list close");
                 self.queue
                     .ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -3404,7 +3389,7 @@ mod tests {
                 upload.Unmap(0, None);
 
                 let tex_clone = tex.clone();
-                self.run(|_, list, _| {
+                self.run(|list| {
                     let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::ManuallyDrop::new(Some(tex_clone.clone())),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -3489,7 +3474,7 @@ mod tests {
 
                 let tex_clone = tex.clone();
                 let rb_clone = rb.clone();
-                self.run(|_, list, _| {
+                self.run(|list| {
                     if current_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                         list.ResourceBarrier(&[crate::host::transition(
                             &tex_clone,
@@ -3567,11 +3552,25 @@ mod tests {
     }
 
     #[test]
+    fn gpu_denoise_failed_dispatch_leaves_the_output_readable_for_fallback() {
+        GpuHarness::run_case(|gpu| {
+            let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let bytes = pack_rgba16f(&[[1.0, 0.5, 0.25, 1.0]; 4]);
+            let output = gpu.upload_tex2d([2, 2], DXGI_FORMAT_R16G16B16A16_FLOAT, 8, true, srv, &bytes);
+            gpu.run(|list| {
+                let result = guide_writes(list, [&output], || Err::<(), _>(-1));
+                assert_eq!(result, Err(-1));
+            });
+            assert_eq!(gpu.readback_tex2d(&output, srv, 8), bytes);
+        });
+    }
+
+    #[test]
     fn gpu_denoise_prepare_full_res_and_scatter_out_on_d3d12_hardware() {
-        let Some(mut gpu) = GpuHarness::new() else {
-            eprintln!("skipping D3D12 hardware test: no hardware adapter");
-            return;
-        };
+        GpuHarness::run_case(check_full_res_and_scatter);
+    }
+
+    fn check_full_res_and_scatter(gpu: &mut GpuHarness) {
         let pipelines = Pipelines::new(&gpu.device).expect("compile prepare & scatter PSOs");
         let render = [4u32, 4u32];
         let count = (render[0] * render[1]) as usize;
@@ -3787,16 +3786,6 @@ mod tests {
             },
         );
 
-        let guide_pairs = [
-            guide_srv_to_uav_pair(&pool.linear_depth[1]),
-            guide_srv_to_uav_pair(&pool.motion_vectors_3d),
-            guide_srv_to_uav_pair(&pool.normals_rough),
-            guide_srv_to_uav_pair(&pool.specular_albedo),
-            guide_srv_to_uav_pair(&pool.spec_signal_in),
-        ];
-        let to_uav: Vec<Texture> = guide_pairs.iter().map(|p| p[0]).collect();
-        let to_srv: Vec<Texture> = guide_pairs.iter().map(|p| p[1]).collect();
-
         let prep_params = PrepareParams {
             render,
             mv_to_uv: compute_mv_to_uv([1.0, 1.0], render, render),
@@ -3807,10 +3796,8 @@ mod tests {
             gi_channel_y: false,
         };
 
-        gpu.run(|_, list, list7| {
-            record_textures7(list7, &to_uav);
-            dispatch_prepare(list, &heap, prep_table, &pipelines.prepare, prep_params);
-            record_textures7(list7, &to_srv);
+        gpu.run(|list| {
+            dispatch_prepare(list, &pool, 1, &heap, prep_table, &pipelines.prepare, prep_params);
             dispatch_scatter(
                 list,
                 &heap,
@@ -3935,16 +3922,13 @@ mod tests {
 
     #[test]
     fn gpu_denoise_prepare_half_res_2x2_nearest_depth_and_unbound_hit_sentinel() {
-        let Some(mut gpu) = GpuHarness::new() else {
-            eprintln!("skipping D3D12 hardware test: no hardware adapter");
-            return;
-        };
-        let pipelines = Pipelines::new(&gpu.device).expect("compile PSOs");
-        // Check the exact-half fast path and an odd width that must keep
-        // the general sampling path. Both map the second column to x=2.
-        for width in [4u32, 5] {
-            check_prepare_footprint(&mut gpu, &pipelines, width);
-        }
+        GpuHarness::run_case(|gpu| {
+            let pipelines = Pipelines::new(&gpu.device).expect("compile PSOs");
+            // Both the exact-half path and the odd-width path map column two to x=2.
+            for width in [4u32, 5] {
+                check_prepare_footprint(gpu, &pipelines, width);
+            }
+        });
     }
 
     fn check_prepare_footprint(gpu: &mut GpuHarness, pipelines: &Pipelines, width: u32) {
@@ -4055,15 +4039,6 @@ mod tests {
             },
         );
 
-        let guide_pairs = [
-            guide_srv_to_uav_pair(&pool.linear_depth[1]),
-            guide_srv_to_uav_pair(&pool.motion_vectors_3d),
-            guide_srv_to_uav_pair(&pool.normals_rough),
-            guide_srv_to_uav_pair(&pool.specular_albedo),
-            guide_srv_to_uav_pair(&pool.spec_signal_in),
-        ];
-        let to_uav: Vec<Texture> = guide_pairs.iter().map(|p| p[0]).collect();
-        let to_srv: Vec<Texture> = guide_pairs.iter().map(|p| p[1]).collect();
 
         // Also set `is_reset = true` -> verify `.b` depth delta is forced to 0.0 on reset!
         let prep_params = PrepareParams {
@@ -4076,10 +4051,8 @@ mod tests {
             gi_channel_y: false,
         };
 
-        gpu.run(|_, list, list7| {
-            record_textures7(list7, &to_uav);
-            dispatch_prepare(list, &heap, prep_table, &pipelines.prepare, prep_params);
-            record_textures7(list7, &to_srv);
+        gpu.run(|list| {
+            dispatch_prepare(list, &pool, 1, &heap, prep_table, &pipelines.prepare, prep_params);
         });
 
         let sig_out = unpack_rgba16f(&gpu.readback_tex2d(&pool.spec_signal_in, srv_state, 8));
