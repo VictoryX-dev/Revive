@@ -492,7 +492,8 @@ pub(crate) fn install_dxc(c: &mut Core, build_after: bool) -> Value {
         return view(c);
     }
     let cache_dir = c.effective_cache_dir();
-    let chain = build_after.then_some((&c.d.plan, cache_dir.as_path()));
+    let plan = build_after.then(|| c.shader_pack_plan());
+    let chain = plan.as_ref().map(|plan| (plan, cache_dir.as_path()));
     match c
         .preparation
         .start_dxc_install(runtime_dir.as_deref(), chain, c.wake.clone())
@@ -527,13 +528,7 @@ pub(crate) fn compile_shader_pack(c: &mut Core, install_dxc_only: bool) -> Value
         c.say(reason, "attn");
         return view(c);
     }
-    // The pack must be made for the shaders the game will ask for: the command does not read the
-    // settings file, and this is the one setting there that changes them.
-    let mut plan = c.d.plan.clone();
-    if let Some(v) = c.game_page.settings.get("bounced_light_fix").filter(|v| !v.eq_ignore_ascii_case("default")) {
-        let v = v.to_owned();
-        plan.env.entry("REVIVE_BOUNCED_LIGHT".into()).or_insert(v);
-    }
+    let plan = c.shader_pack_plan();
     match c
         .preparation
         .start_shader_pack(&plan, &cache_dir, dxc.as_deref(), c.wake.clone())
@@ -1412,6 +1407,32 @@ pub(crate) fn session_seeds_view(c: &mut Core) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pack_builds_follow_saved_lighting_unless_the_plan_overrides_it() {
+        let dir = std::env::temp_dir().join(format!("revive-wu-light-{}", std::process::id()));
+        let mut core = crate::core::Core::for_test(Default::default(), Default::default(), &dir);
+        const KEY: &str = "REVIVE_BOUNCED_LIGHT";
+        let data = dir.join("custom-data");
+        core.d.plan.env.insert("REVIVE_DATA_DIR".into(), data.display().to_string());
+        let path = crate::gamesettings::settings_path(&data);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "bounced_light_fix = on\nbounced_light_fix = default").unwrap();
+        assert!(!core.shader_pack_plan().env.contains_key(KEY));
+        // No visit to Settings. A stale UI value must not override the saved file.
+        core.game_page.settings.set("bounced_light_fix", "on", None);
+        let bytes = "\u{feff}bounced_light_fix = 0 ; saved\nbounced_light_fix = invalid"
+            .encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(core.shader_pack_plan().env[KEY], "off");
+        assert!(!core.d.plan.env.contains_key(KEY));
+        core.d.plan.env.insert(KEY.into(), "1".into());
+        assert_eq!(core.shader_pack_plan().env[KEY], "1");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        std::fs::remove_dir(data).unwrap();
+        let _ = std::fs::remove_dir(dir);
+    }
 
     #[test]
     fn shader_pack_availability_checks_runtime_shaders_and_dxc() {

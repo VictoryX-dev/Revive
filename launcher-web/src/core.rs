@@ -982,6 +982,29 @@ impl Core {
         self.env_path("REVIVE_DATA_DIR").unwrap_or_else(|| self.data_dir())
     }
 
+    /// Direct and post-install pack builds need the same shader choice as
+    /// gameplay, even before the launcher has opened the Settings page.
+    pub(crate) fn shader_pack_plan(&self) -> crate::profile::LaunchPlan {
+        let mut plan = self.d.plan.clone();
+        const KEY: &str = "REVIVE_BOUNCED_LIGHT";
+        if plan.env.contains_key(KEY) {
+            return plan;
+        }
+        let path = crate::gamesettings::settings_path(&self.runtime_data_dir());
+        if let Ok(bytes) = std::fs::read(path)
+            && let Some(def) = crate::gamesettings::SETTINGS.iter().find(|s| s.key == "bounced_light_fix")
+        {
+            let text = decode_ini_bytes(&bytes);
+            let choice = text.lines().rev().filter_map(ini_entry)
+                .filter(|(key, _)| *key == def.key)
+                .find_map(|(_, value)| crate::gamesettings::parse_value(def, value));
+            if let Some(Some(i)) = choice {
+                plan.env.insert(KEY.into(), def.choices[i].text.into());
+            }
+        }
+        plan
+    }
+
     pub fn pipeline_folder(&self) -> PathBuf {
         if let Some(folder) = self.env_path("REVIVE_PIPELINE_CACHE_DIR") {
             return folder;

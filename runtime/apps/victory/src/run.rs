@@ -109,6 +109,9 @@ pub fn prepare_pipelines(exe: &Path, drawn_only: bool) -> Result<()> {
     let shaders = cfg.cache_subdir("shaders")?;
     #[cfg(windows)]
     hold_writer_locks(&shaders, &pipelines)?;
+    // This command skips normal settings startup. Resolve the saved choice
+    // before device creation, where an explicit environment override wins.
+    vx_gpu::bounced_light::ask(vx_hle::settings::chosen_bounced_light(&settings));
     d3d12x::configure_graphics_pipeline_residency(false);
     d3d12x::use_shader_cache(shaders, pipelines);
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;

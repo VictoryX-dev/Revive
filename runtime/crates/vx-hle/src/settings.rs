@@ -558,6 +558,34 @@ mod layer_tests {
     }
 }
 
+/// Read only the shader choice for offline preparation. As in `load`, the
+/// last valid setting wins and an explicit default restores the card policy.
+pub fn chosen_bounced_light(settings: &Path) -> Option<bool> {
+    let text = read_text(settings).ok()?;
+    let def = SETTINGS.iter().find(|s| s.target == Target::BouncedLight)?;
+    let pick = text.lines().rev().filter_map(file::entry).find_map(|(key, value)| {
+        if key == def.key { parse(def, value) } else { None }
+    })??;
+    Some(def.choices[pick].value >= 0.5)
+}
+
+#[test]
+fn offline_lighting_uses_the_last_valid_choice_without_rewriting_settings() {
+    let path = std::env::temp_dir().join(format!("revive-offline-light-{}.ini", std::process::id()));
+    for (lines, expected) in [
+        ("heat_mirage = on", None),
+        ("bounced_light_fix = ON ; saved", Some(true)),
+        ("bounced_light_fix = on\nbounced_light_fix = 0\nbounced_light_fix = invalid", Some(false)),
+        ("bounced_light_fix = on\nbounced_light_fix = default", None),
+    ] {
+        std::fs::write(&path, lines).unwrap();
+        assert_eq!(chosen_bounced_light(&path), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lines);
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(chosen_bounced_light(&path), None);
+}
+
 /// The console chosen in the settings menu for the next start: true for
 /// Series S, false for Series X, none if not chosen.
 pub fn chosen_console(settings: &Path) -> Option<bool> {
