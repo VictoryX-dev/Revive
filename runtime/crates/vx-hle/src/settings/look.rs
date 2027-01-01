@@ -118,7 +118,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction", "ray_regeneration", "+mip_bias", "+fsr_version"]),
-            ("look.section.detail", &["taa", "texture_detail", "heat_mirage", "bounced_light_fix", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "+native_taa", "texture_detail", "heat_mirage", "bounced_light_fix", "+mesh_count", "+graphics_preset"]),
         ],
     ),
     (
@@ -649,7 +649,7 @@ fn view(s: &State) -> View {
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
                         value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        control: if off_on { Control::Switch(o.values[at].1 == "menu.choice.on") } else { Control::Choice },
                         values,
                         dim: fixed || (o.key == "ds_speaker_volume" && !crate::modules::gameinput::dualsense_speaker_available()),
                         pending: false,

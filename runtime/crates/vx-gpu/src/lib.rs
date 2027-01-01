@@ -173,6 +173,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::mark_native_taa_active;
 pub use host::{
     alt_enter, on_alt_enter, on_background_thread, on_clear_background_thread,
     on_clear_background_thread_handle, on_every_report, on_failure, on_frame_thread, on_report,

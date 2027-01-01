@@ -126,6 +126,26 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("REVIVE_MFG_UNLOCKER") },
     Start {
+        key: "mesh_count",
+        store: Store::Menu,
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("off", "menu.choice.off"),
+            ("heap", "look.mesh_count.heap"),
+            ("all", "look.mesh_count.all"),
+        ],
+        first: Some("REVIVE_MESH_COUNT"),
+    },
+    Start {
+        key: "native_taa",
+        store: Store::Menu,
+        values: &[
+            ("off", "menu.choice.off"),
+            ("on", "menu.choice.on"),
+        ],
+        first: Some("REVIVE_NATIVE_TAA"),
+    },
+    Start {
         key: "fg_backend",
         store: Store::Menu,
         values: &[("ngx", "look.fg_backend.own"), ("streamline", "Streamline")],
@@ -792,6 +812,37 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_count_and_native_taa_round_trip_between_launcher_and_menu() {
+        let dir = std::env::temp_dir().join(format!("vx-extra-mesh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        std::fs::write(super::super::menu_path(&s.path), "mesh_count = off\nnative_taa = on\n").unwrap();
+        let mesh = start("mesh_count").unwrap();
+        let taa = start("native_taa").unwrap();
+        assert_eq!(STARTS[mesh].values[current(&s, mesh)].0, "off");
+        assert_eq!(STARTS[taa].values[current(&s, taa)].0, "on");
+        for value in ["heap", "all"] {
+            set(&mut s, mesh, value_index(&STARTS[mesh], value).unwrap());
+            assert_eq!(super::super::menu_value(&s.path, "mesh_count").as_deref(), Some(value));
+            assert_eq!(super::super::menu_value(&s.path, "native_taa").as_deref(), Some("on"));
+        }
+        for (i, default) in [(mesh, "auto"), (taa, "off")] {
+            set(&mut s, i, default_index(i));
+            assert_eq!(super::super::menu_value(&s.path, STARTS[i].key), None);
+            assert_eq!(STARTS[i].values[current(&s, i)].0, default);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
     /// changes its line and keeps the others, instead of writing a file of

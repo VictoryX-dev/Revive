@@ -350,6 +350,23 @@ pub fn run(
     // Which processors title threads run on, before anything starts one.
     vx_hle::modules::placement::start();
     // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
+    let native_taa = apply_native_taa(
+        std::env::var_os("REVIVE_NATIVE_TAA").as_deref(),
+        vx_hle::settings::menu_value(&settings, "native_taa").as_deref(),
+        || check_native_taa(
+            console,
+            vx_hle::settings::requested_resolution(),
+            !vx_hle::dlss::off_requested(),
+            vx_hle::settings::title_taa_disabled(),
+        ),
+        // SAFETY: this is the mapped title before its startup. The hook
+        // checks the original hash, image extent and stock scale first.
+        || unsafe { crate::hooks::native_taa(&hash, image.base(), image.info().size_of_image as usize) },
+    )?;
+    if native_taa {
+        vx_gpu::mark_native_taa_active();
+        println!("resolution     native TAA active at 2560x1440 (title temporal resolve, scale 1.0)");
+    }
     if let Some(res) = vx_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if is_ultrawide_resolution(res.0, res.1) {
@@ -413,7 +430,7 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
+    dlss(&hash, &image, native_taa)?;
     if vx_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = vx_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = vx_core::NATIVE_OUTPUT.get()
@@ -505,6 +522,7 @@ pub fn run(
     // and leaves anything else alone), then the harness's thread starts.
     #[cfg(all(windows, target_arch = "x86_64"))]
     if vx_hle::bench::enabled() {
+        crate::hooks::benchmark_camera_source(&hash, image.base());
         let size = image.info().size_of_image as usize;
         let hook: extern "system" fn(i32, usize) = vx_hle::title_queue_hook;
         // SAFETY: the image stays mapped and nothing of it has run yet; the
@@ -661,11 +679,16 @@ fn bvh_builder(image: &vx_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
-fn dlss(hash: &str, image: &vx_loader::LoadedImage) -> Result<()> {
+fn dlss(hash: &str, image: &vx_loader::LoadedImage, native_taa: bool) -> Result<()> {
     use vx_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = vx_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
-    if !dlss::wanted() {
+    if native_taa || !dlss::wanted() {
+        // A saved Off normally permits a live switch. This run's scene
+        // scale is fixed, so keep the title path until the next launch.
+        if native_taa {
+            dlss::not_used("native TAA is active until restart");
+        }
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
@@ -1083,7 +1106,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| vx_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 22] = [
+        ("mesh_count", "REVIVE_MESH_COUNT", mesh_count_choice),
         ("controls", "REVIVE_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1285,6 +1309,86 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("REVIVE_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+fn mesh_count_choice(value: &str) -> Option<&'static str> {
+    match value {
+        "off" => Some("0"),
+        "heap" => Some("heap"),
+        "all" => Some("1"),
+        _ => None, // Auto uses the selected device and actual startup settings.
+    }
+}
+
+// Saved preferences can outlive a display, preset or build. Only an explicit
+// environment request is strict. An actual write failure always propagates.
+fn apply_native_taa(
+    override_value: Option<&std::ffi::OsStr>,
+    saved: Option<&str>,
+    check: impl FnOnce() -> Result<()>,
+    apply: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if !override_value.map_or(saved == Some("on"), |v| v == "1") {
+        return Ok(false);
+    }
+    let reason = match check() {
+        Err(err) => err,
+        Ok(()) if apply()? => return Ok(true),
+        Ok(()) => anyhow::anyhow!("native TAA requires the original retail temporal scale"),
+    };
+    if override_value.is_some() {
+        return Err(reason);
+    }
+    tracing::warn!("settings: skipping saved native TAA for this run: {reason}");
+    Ok(false)
+}
+
+// Limit the initial comparison to a verified display mode. The wide path
+// already sets the temporal scale and must never be patched a second time.
+fn check_native_taa(console: Console, output: Option<(u32, u32)>, pc_upscaler: bool, taa_disabled: bool) -> Result<()> {
+    anyhow::ensure!(!pc_upscaler, "native TAA requires Upscaler Off");
+    anyhow::ensure!(!taa_disabled, "native TAA requires temporal anti-aliasing enabled or at default");
+    anyhow::ensure!(
+        console == Console::SeriesX && output == Some((2560, 1440)),
+        "native TAA is experimental on Series X at 2560x1440 only"
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_mesh_count_choices_match_runtime_overrides() {
+    for (choice, expected) in [("auto", None), ("off", Some("0")), ("heap", Some("heap")), ("all", Some("1"))] {
+        assert_eq!(mesh_count_choice(choice), expected);
+    }
+}
+
+#[test]
+fn native_taa_precedence_and_compatibility() {
+    use std::ffi::OsStr;
+    let on = Some(OsStr::new("1"));
+    let saved = Some("on");
+    let unsupported = || anyhow::bail!("unsupported display");
+    assert!(!apply_native_taa(None, None, || panic!(), || panic!()).unwrap());
+    assert!(!apply_native_taa(Some(OsStr::new("0")), saved, || panic!(), || panic!()).unwrap());
+    assert!(apply_native_taa(on, Some("off"), || Ok(()), || Ok(true)).unwrap());
+    assert!(apply_native_taa(None, saved, || Ok(()), || Ok(true)).unwrap());
+    assert!(!apply_native_taa(None, saved, unsupported, || panic!()).unwrap());
+    assert!(apply_native_taa(on, saved, unsupported, || panic!()).is_err());
+    assert!(!apply_native_taa(None, saved, || Ok(()), || Ok(false)).unwrap());
+    assert!(apply_native_taa(on, saved, || Ok(()), || Ok(false)).is_err());
+    assert!(apply_native_taa(None, saved, || Ok(()), || anyhow::bail!("write failed")).is_err());
+}
+
+#[test]
+fn native_taa_requires_a_supported_output_and_no_pc_upscaler() {
+    let output = Some((2560, 1440));
+    assert!(check_native_taa(Console::SeriesX, output, false, false).is_ok());
+    assert!(check_native_taa(Console::SeriesX, output, false, true).is_err());
+    assert!(check_native_taa(Console::SeriesS, output, false, false).is_err());
+    assert!(check_native_taa(Console::SeriesX, output, true, false).is_err());
+    for unsupported in [None, Some((3840, 2160)), Some((3440, 1440))] {
+        assert!(check_native_taa(Console::SeriesX, unsupported, false, false).is_err());
     }
 }
 

@@ -948,6 +948,28 @@ pub const START_OPTIONS: &[StartOption] = &[
         first: Some("REVIVE_MFG_UNLOCKER"),
     },
     StartOption {
+        key: "mesh_count",
+        label: "Skip empty mesh draws",
+        help: "Auto checks all eligible draws on native Windows with an RX 9070 XT, Series X, native 1440p TAA \
+               and frame generation off. \
+               Heap only checks draws in the graphics heap. All checks every eligible draw and may be slower. \
+               Both require mesh shader support.",
+        values: &[("auto", "auto"), ("off", "off"), ("heap", "Heap only"), ("all", "All")],
+        default: "auto",
+        keep: false,
+        first: Some("REVIVE_MESH_COUNT"),
+    },
+    StartOption {
+        key: "native_taa",
+        label: "Native 1440p TAA (experimental)",
+        help: "Draws at full resolution with the game's own edge smoothing. Requires Series X, 2560×1440, \
+               Upscaler set to Off and Edge smoothing (TAA) enabled. Ignored for other settings.",
+        values: &[("off", "off"), ("on", "on")],
+        default: "off",
+        keep: false,
+        first: Some("REVIVE_NATIVE_TAA"),
+    },
+    StartOption {
         key: "fg_backend",
         label: "Frame generation pacing",
         help: "Who presents and paces DLSS's generated frames: the runtime's own pacer, or NVIDIA Streamline \
@@ -1237,7 +1259,7 @@ mod tests {
             assert_eq!(first, o.first, "{key}: what goes first");
             seen += 1;
         }
-        assert_eq!(seen, 19, "start options kept in the menu's file");
+        assert_eq!(seen, 21, "start options kept in the menu's file");
         assert!(hud_seen >= 10, "the HUD's options in the menu ({hud_seen})");
         // The look's keys.
         assert!(menu.contains("value(s, \"style\").as_deref() != Some(\"new\")"));

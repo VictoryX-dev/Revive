@@ -32,13 +32,19 @@ const cats = [
     r('g:upscaler_sharpening', 'Sharpening', 'Crispness after upscaling. Too much looks grainy.', { type: 'slider', value: '0.2', options: [o('default', 'Auto'), o('0', '0'), o('0.2', '0.2'), o('0.4', '0.4'), o('0.6', '0.6')] }),
     r('g:ray_regeneration', 'FSR Ray Regeneration', 'Uses AMD FidelityFX Ray Regeneration on ray-traced reflections before FSR upscaling (needs fidelityfx\\amd_fidelityfx_denoiser_dx12.dll). AMD Radeon RX 9000 (RDNA 4) only.', { type: 'seg', value: 'default', options: [o('default', 'Auto'), o('off', 'Off'), o('on', 'On')] }, { marks: marks(false, false, false), sdk: { kind: 'fidelityfx', name: 'FidelityFX 2.4.0', dll: 'amd_fidelityfx_denoiser_dx12.dll', ready: true } }),
     r('g:frame_generation', 'Frame generation', 'Adds frames between real ones: smoother, a little more input delay.', { type: 'seg', value: 'off', options: [o('default', 'Auto'), o('off', 'Off'), o('2x', '2x')] }, { marks: marks(true) }),
-  ], more: [], more_changed: 0 },
+  ], more: [
+    r('s:native_taa', 'Native 1440p TAA (experimental)', 'Full resolution on Series X at 2560×1440. Turn off upscaling and leave TAA enabled.',
+      { type: 'seg', value: 'off', options: [o('off', 'Off'), o('on', 'On')] }),
+  ], more_changed: 0 },
   { name: 'World & detail', icon: 'layers', about: 'What the game draws: the console it targets and its textures.', main: [
     r('o:console', 'Console', 'Which console the game thinks it runs on. Auto picks by your card\'s memory.', { type: 'seg', value: 'series-x', options: [o('auto', 'Auto'), o('series-x', 'Series X'), o('series-s', 'Series S')] }, { marks: marks(true), rec: { label: 'Auto', value: 'auto' } }),
   ], more: [], more_changed: 0, untested: true },
-  { name: 'Performance', icon: 'gauge', about: 'Memory budgets and the checks at the start.', main: [
+  { name: 'Performance', icon: 'gauge', about: 'Memory budgets, mesh draws and checks at startup.', main: [
     r('o:stream_budget', 'Stream budget', 'Memory for streamed textures. Auto suits your card; lower only if textures stall.', { type: 'budget', value: 'auto', mb: 2000, min: 500, max: 6236, options: [o('auto', 'Auto'), o('custom', 'Custom')] }),
-  ], more: [], more_changed: 0 },
+  ], more: [
+    r('s:mesh_count', 'Skip empty mesh draws', 'Auto needs native Windows, RX 9070 XT, Series X, native 1440p TAA and frame generation off.',
+      { type: 'seg', value: 'auto', options: [o('auto', 'Auto'), o('off', 'Off'), o('heap', 'Heap only'), o('all', 'All')] }),
+  ], more_changed: 0 },
   { name: 'Performance overlay', icon: 'chart', about: 'The FPS and frame-time overlay (F9 in the game).', main: [
     r('o:perf_overlay', 'FPS overlay at start', 'Shows FPS and frame times from the start. F9 shows or hides it in the game.', { type: 'seg', value: 'game', options: [o('game', 'Game menu'), o('on', 'On'), o('off', 'Off')] }),
   ], more: [], more_changed: 0, hud: true },

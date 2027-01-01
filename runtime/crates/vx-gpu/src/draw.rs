@@ -7334,6 +7334,13 @@ impl State {
             if entries.peek().is_none() {
                 continue;
             }
+            // A full capture wins if a hash also matches a broader selector.
+            if entries.clone().all(|w| w.arguments_only) {
+                if let Some(view) = arguments.take() {
+                    crate::capture::draw_bytes(list, op, stage.shader.hash.clone(), Vec::new(), vec![view]);
+                }
+                continue;
+            }
             let follows: Vec<&crate::capture::Follow> = entries.flat_map(|w| &w.follows).collect();
             let (notes, mut views) = if p.compute {
                 (vec!["a dispatch: only its arguments are read".to_owned()], Vec::new())
@@ -11185,6 +11192,80 @@ pub(crate) struct IndirectPreclamp {
     pub(crate) expand_rects: bool,
 }
 
+/// Only a bare, single DISPATCH_MESH without a caller count can use its
+/// X word for min(1, X). At X=0 there are no groups and no root writes.
+/// At X>0 the original command, including all three dimensions, runs once.
+fn mesh_self_count((kind, stride, max): (u32, u32, u32), at: u64, original: bool, counted: bool) -> bool {
+    (kind, stride, max) == (10, 12, 1) && at & 3 == 0 && original && !counted
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MeshCount {
+    Off,
+    Heap,
+    All,
+}
+
+impl MeshCount {
+    fn resolve(value: Option<&str>, auto: bool) -> Self {
+        match value {
+            None | Some("auto") if auto => Self::All,
+            Some("heap") => Self::Heap,
+            Some("1") => Self::All,
+            _ => Self::Off,
+        }
+    }
+
+    fn accepts(self, fed: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Heap => fed,
+            Self::All => true,
+        }
+    }
+}
+
+// Both facts must be established before the first eligible draw. A missing
+// adapter description or an unverified output path keeps Auto off.
+static MEASURED_ADAPTER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static NATIVE_TAA: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub(crate) fn set_mesh_adapter(native: bool, vendor: u32, device: u32, name: &str) {
+    if measured_mesh_adapter(native, vendor, device, name) {
+        let _ = MEASURED_ADAPTER.set(());
+    }
+}
+
+fn measured_mesh_adapter(native: bool, vendor: u32, device: u32, name: &str) -> bool {
+    // The non-XT shares this device ID. Extend only after paired gameplay runs.
+    native && vendor == 0x1002 && device == 0x7550
+        && name.trim().eq_ignore_ascii_case("AMD Radeon RX 9070 XT")
+}
+
+/// Called only after verifying and applying the 1440p Series X native TAA scale.
+pub fn mark_native_taa_active() {
+    let _ = NATIVE_TAA.set(());
+}
+
+fn mesh_count_enabled(fed: bool) -> bool {
+    static MODE: std::sync::OnceLock<MeshCount> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let auto = MEASURED_ADAPTER.get().is_some()
+            && NATIVE_TAA.get().is_some()
+            && crate::dlssfg::asked() == 0;
+        let value = std::env::var_os("REVIVE_MESH_COUNT");
+        let mode = MeshCount::resolve(value.as_ref().map(|v| v.to_str().unwrap_or("")), auto);
+        tracing::info!(?mode, auto, "indirect mesh count policy");
+        mode
+    });
+    if !mode.accepts(fed) {
+        return false;
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!(?mode, fed, "GPU X count active for indirect mesh dispatches"));
+    true
+}
+
 /// Whether an upcoming `ExecuteIndirect` is the temporal water reflection
 /// resolve (`water::RESOLVE`), whose indirect argument address is redirected
 /// by `-64` bytes at execution time and therefore must break `list::thin`
@@ -11648,6 +11729,12 @@ impl State {
                 return true;
             }
         }
+        let count_from_x = mesh_self_count(
+            (kind, stride, max),
+            at,
+            unclamped && parts.is_none(),
+            count.is_some() || clamped_count.is_some(),
+        ) && mesh_count_enabled(args.fed());
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -11661,7 +11748,7 @@ impl State {
                 label: "indirect arguments".to_owned(),
                 address: arguments,
                 len,
-                note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
+                note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them, count_from_x={count_from_x}"),
                 host: if !unclamped {
                     Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
@@ -11689,14 +11776,14 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
-                    &signature,
-                    max,
-                    &bounded,
-                    at,
-                    clamped_count.as_ref().map(|(buf, _)| buf),
-                    clamped_count.as_ref().map_or(0, |(_, off)| *off),
-                )
+                // Both inputs are read from the same resident INDIRECT_ARGUMENT
+                // span. The CPU mirror can be stale after a GPU culling pass.
+                let (counter, offset) = if count_from_x {
+                    (Some(&bounded), at)
+                } else {
+                    (clamped_count.as_ref().map(|(buf, _)| buf), clamped_count.as_ref().map_or(0, |(_, off)| *off))
+                };
+                list.list.ExecuteIndirect(&signature, max, &bounded, at, counter, offset)
             }
         };
         list.bump_indirect_epoch();
@@ -12401,6 +12488,13 @@ fn describe(view: Option<&View>) -> String {
             r[11],
             u64::from(d[10]) | u64::from(d[11]) << 32
         ),
+        // A taken buffer's current constants exist only on the GPU. Showing
+        // stale title bytes here also triggers a false stale-read diagnostic.
+        Some(View::Constant(address, size))
+            if *size >= 16 && crate::regions::touches_taken(*address as usize, 16) =>
+        {
+            format!("Constant({address:#x}, {size}) [GPU buffer]")
+        }
         // The first four values, as a colour rectangle's constants are.
         Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
@@ -14220,6 +14314,55 @@ mod promoted_stage_cache_tests {
         state.hold_bundle_batch(1, 112, 25, 32);
         assert_eq!(state.bundle_slots.remaining, 25..64);
         assert_eq!(state.singles.1.len(), 7);
+    }
+
+    #[test]
+    fn automatic_mesh_count_is_limited_to_the_measured_adapter() {
+        let name = "AMD Radeon RX 9070 XT";
+        assert!(measured_mesh_adapter(true, 0x1002, 0x7550, name));
+        assert!(!measured_mesh_adapter(false, 0x1002, 0x7550, name));
+        assert!(!measured_mesh_adapter(true, 0x10de, 0x7550, name));
+        assert!(!measured_mesh_adapter(true, 0x1002, 0x744c, name));
+        for other in ["AMD Radeon RX 9070", "AMD Radeon RX 9070 XT Other", ""] {
+            assert!(!measured_mesh_adapter(true, 0x1002, 0x7550, other));
+        }
+        for auto in [true, false] {
+            for value in [None, Some("auto")] {
+                assert_eq!(MeshCount::resolve(value, auto).accepts(false), auto);
+            }
+            for value in ["0", "", "unknown"] {
+                assert_eq!(MeshCount::resolve(Some(value), auto), MeshCount::Off);
+            }
+            assert_eq!(MeshCount::resolve(Some("1"), auto), MeshCount::All);
+            assert_eq!(MeshCount::resolve(Some("heap"), auto), MeshCount::Heap);
+        }
+    }
+
+    #[test]
+    fn mesh_count_heap_mode_excludes_gpu_only_records() {
+        let heap = MeshCount::resolve(Some("heap"), false);
+        assert!(heap.accepts(true));
+        assert!(!heap.accepts(false));
+        for fed in [true, false] {
+            assert!(!MeshCount::Off.accepts(fed));
+            assert!(MeshCount::resolve(Some("1"), false).accepts(fed));
+        }
+    }
+
+    #[test]
+    fn mesh_self_count_preserves_original_dispatches() {
+        for at in [0, 4, 16, 0x1_0000_0004] {
+            assert!(mesh_self_count((10, 12, 1), at, true, false));
+        }
+        for shape in [(0, 12, 1), (1, 12, 1), (2, 12, 1), (10, 16, 1), (10, 12, 0), (10, 12, 2)] {
+            assert!(!mesh_self_count(shape, 16, true, false));
+        }
+        assert!(!mesh_self_count((10, 12, 1), 2, true, false));
+        assert!(!mesh_self_count((10, 12, 1), 16, false, false));
+        assert!(!mesh_self_count((10, 12, 1), 16, true, true));
+        for x in [0u32, 1, 7, 65535, u32::MAX] {
+            assert_eq!(x.min(1) * x, x);
+        }
     }
 
     #[test]

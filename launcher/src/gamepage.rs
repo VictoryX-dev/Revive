@@ -130,6 +130,10 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
             "Fixes dark or blue-tinted walls, overly dark, flickering or incorrect-looking shadows, and ghosting on some NVIDIA cards. On by default for cards known to need it. If you see these problems on another card, try turning it on.",
         ),
         "taa" => Some("Smooths jagged edges. Off is sharper but shimmers."),
+        "native_taa" => Some("Full resolution on Series X at 2560×1440. Turn off upscaling and leave TAA enabled."),
+        "mesh_count" => {
+            Some("Auto needs native Windows, RX 9070 XT, Series X, native 1440p TAA and frame generation off.")
+        }
         "motion_blur" => Some("Blur on fast movement."),
         "gamma" => Some("Brightness curve of dark and light areas."),
         "sync_interval" => Some("Waits for the screen's refresh. Only used with no frame-rate cap."),
@@ -925,6 +929,42 @@ pub(crate) fn collapsible_card(
 #[cfg(test)]
 mod save_provenance_tests {
     use super::*;
+
+    #[test]
+    fn mesh_and_native_taa_are_independent_start_options() {
+        let dir = std::env::temp_dir().join(format!("rv-graphics-start-{}", std::process::id()));
+        let settings = gamesettings::settings_path(&dir);
+        let menu = gamesettings::menu_path(&dir);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let picture = "[picture]\nresolution = 3840x2160\nupscaler = fsr\ntaa = 0\n";
+        std::fs::write(&settings, picture).unwrap();
+        std::fs::write(&menu, "style = new\nconsole = series-s\n").unwrap();
+
+        let mut gp = GamePage::default();
+        assert_eq!(gp.start_current(&dir, "mesh_count"), "auto");
+        assert_eq!(gp.start_current(&dir, "native_taa"), "off");
+        assert!(gp.propose_start("mesh_count", "off"));
+        assert!(gp.propose_start("native_taa", "on"));
+        assert_eq!(gp.save(&dir).unwrap(), 2);
+        assert_eq!(gp.menu.get("mesh_count"), Some("off"));
+        assert_eq!(gp.menu.get("native_taa"), Some("on"));
+        assert_eq!(gp.menu.get("console"), Some("series-s"));
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), picture);
+
+        let env = BTreeMap::from([("REVIVE_MESH_COUNT".to_owned(), "heap".to_owned())]);
+        let fixed = Fixed { env: &env, args: &[] };
+        assert!(GamePage::start_overridden("mesh_count", &fixed));
+        assert!(!GamePage::start_overridden("native_taa", &fixed));
+
+        gp.reset_to_defaults();
+        assert_eq!(gp.start_current(&dir, "mesh_count"), "auto");
+        assert_eq!(gp.start_current(&dir, "native_taa"), "off");
+        gp.save(&dir).unwrap();
+        assert_eq!(gp.menu.get("mesh_count"), None);
+        assert_eq!(gp.menu.get("native_taa"), None);
+        assert_eq!(gp.menu.get("style"), Some("new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_bounced_light_fix_starts_by_card_and_warns_only_where_it_is_needed() {

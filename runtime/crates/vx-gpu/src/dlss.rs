@@ -199,6 +199,16 @@ fn ensure_xess_prepared() {
     });
 }
 
+/// Only an explicit Off choice allows the native TAA startup path. An
+/// unavailable SDK falling back to the title's own upscaler is not a request.
+pub fn off_requested() -> bool {
+    if std::env::var_os("REVIVE_UPSCALER").is_some() {
+        !wanted()
+    } else {
+        effective_asked_upscaler() == OWN
+    }
+}
+
 fn effective_asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT if env_xess_requested() => XESS,

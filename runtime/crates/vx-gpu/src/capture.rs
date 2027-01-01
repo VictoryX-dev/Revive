@@ -491,6 +491,7 @@ pub(crate) fn dump_targets(frame: u64) {
 pub(crate) struct BytesWanted {
     pub(crate) hash: String,
     pub(crate) follows: Vec<Follow>,
+    pub(crate) arguments_only: bool,
 }
 
 /// `target@source.word[>>shift][&mask][*scale][#len][^count/stride]`: `len`
@@ -546,7 +547,24 @@ pub(crate) struct Pick {
 #[cfg(feature = "diagnostics")]
 pub(crate) const FOLLOW_MOST: u64 = 1 << 20;
 
-/// `REVIVE_DUMP_DRAW_BYTES=<hash>[:<follow>...][,...]`, parsed once.
+/// A single `:args` suffix reserves the readback slots for indirect arguments.
+/// A malformed or empty prefix must never select every program.
+#[cfg(feature = "diagnostics")]
+fn argument_selector(entry: &str) -> Option<&str> {
+    let hash = entry.strip_suffix(":args")?;
+    (!hash.is_empty() && hash.len() <= 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn indirect_argument_capture_requires_a_hash_and_no_follows() {
+    assert_eq!(argument_selector("ABcd:args"), Some("ABcd"));
+    for entry in ["abcd", ":args", "xyz:args", "abcd:u1@u0.0:args", "abcd:args:u1@u0.0", "0123456789abcdef0:args"] {
+        assert_eq!(argument_selector(entry), None, "{entry}");
+    }
+}
+
+/// `REVIVE_DUMP_DRAW_BYTES=<hash>[:args|:<follow>...][,...]`, parsed once.
 #[cfg(feature = "diagnostics")]
 fn bytes_switch() -> &'static [BytesWanted] {
     static WANTED: std::sync::OnceLock<Vec<BytesWanted>> = std::sync::OnceLock::new();
@@ -624,6 +642,14 @@ fn bytes_switch() -> &'static [BytesWanted] {
         };
         let mut out = Vec::new();
         for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if let Some(hash) = argument_selector(entry) {
+                out.push(BytesWanted { hash: hash.to_ascii_lowercase(), follows: Vec::new(), arguments_only: true });
+                continue;
+            }
+            if entry.split(':').any(|part| part == "args") {
+                tracing::warn!(entry, "REVIVE_DUMP_DRAW_BYTES: expected a hexadecimal hash prefix followed by :args");
+                continue;
+            }
             let mut parts = entry.split(':');
             let hash = parts.next().unwrap_or_default().to_ascii_lowercase();
             let mut follows = Vec::new();
@@ -641,12 +667,12 @@ fn bytes_switch() -> &'static [BytesWanted] {
                     ),
                 }
             }
-            out.push(BytesWanted { hash, follows });
+            out.push(BytesWanted { hash, follows, arguments_only: false });
         }
         if !out.is_empty() {
             tracing::debug!(
                 programs = out.len(),
-                "REVIVE_DUMP_DRAW_BYTES: in dumped frames, the draws of these programs get the first bytes of each \
+                "REVIVE_DUMP_DRAW_BYTES: in dumped frames, record indirect arguments or the first bytes of each \
                  buffer they read, host copy and title memory, in frame-<n>-bytes.txt"
             );
         }

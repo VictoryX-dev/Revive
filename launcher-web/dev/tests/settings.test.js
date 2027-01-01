@@ -498,6 +498,24 @@ const tests = {
     await until(() => sets().some(([k, val]) => k === 'sdk:install' && val === 'dlss'), 'clicking row link triggers DLSS 4 install');
     editView = null;
   },
+  async 'mesh draws and native TAA change only their own startup setting'() {
+    calls.length = 0;
+    for (const [category, key, values, choice] of [
+      ['Performance', 's:mesh_count', ['auto', 'off', 'heap', 'all'], 'heap'],
+      ['Upscaling & frames', 's:native_taa', ['off', 'on'], 'on'],
+    ]) {
+      await openCat(category);
+      const row = `.fold-body [data-row="${key}"]`;
+      const head = $(row).closest('.fold-body').parentElement.querySelector('.fold-head');
+      if (head.getAttribute('aria-expanded') === 'false') head.click();
+      await until(() => $(row).closest('.fold-body').inert === false, 'more options');
+      eq($$(`${row} [data-v]`).map(b => b.dataset.v), values);
+      eq($(`${row} [aria-pressed="true"]`).dataset.v, values[0]);
+      $(`${row} [data-v="${choice}"]`).click();
+      await until(() => $(`${row} .mark.unsaved`), key);
+    }
+    eq(sets(), [['s:mesh_count', 'heap'], ['s:native_taa', 'on']]);
+  },
 };
 
 async function run() {

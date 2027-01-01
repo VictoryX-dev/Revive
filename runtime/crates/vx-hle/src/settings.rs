@@ -611,9 +611,6 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `REVIVE_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -634,6 +631,17 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Whether this run explicitly disables the game's TAA. Leaving the setting
+/// to the title does not count as disabling it.
+pub fn title_taa_disabled() -> bool {
+    state().as_ref().is_some_and(|s| {
+        s.opts.iter().any(|o| o.def.key == "taa" && o.written() == Some(0.0))
+    })
+}
+
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none, and says in the log what it changes. Call before the
+/// title runs.
 pub fn load(path: PathBuf) {
     // Apply the saved speaker setting before the first pad connects. Auto
     // leaves connection defaults and the launcher's optional BT level intact.
@@ -1268,6 +1276,7 @@ mod tests {
                 live: false,
                 applied: false,
             });
+            assert_eq!(super::title_taa_disabled(), pick == Some(0));
             let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
             let block = copy.as_mut_ptr().cast::<u8>();
             // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.

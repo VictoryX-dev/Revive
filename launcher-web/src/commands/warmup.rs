@@ -1038,7 +1038,8 @@ fn upscaler_status(c: &mut Core) -> Value {
 
     let (active, dll, tone) = match effective {
         "off" => (
-            "Native / TAA (upscaler off)".to_owned(),
+            // Only the runtime can confirm that the optional native TAA path activated.
+            "Game rendering (PC upscaler off)".to_owned(),
             if c.d.facts.fsr_loader && c.d.facts.fsr_upscaler {
                 format!("{fsr_tier} SDK available")
             } else {

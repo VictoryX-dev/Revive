@@ -401,6 +401,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "REVIVE_MFG_UNLOCKER",
     "REVIVE_MFG_UNLOCKER_DLL",
     "REVIVE_XEFG_QUEUE",
+    // The indirect count buffer is selected at submission and the scene
+    // scale at startup. Neither changes shader code or a pipeline descriptor.
+    "REVIVE_MESH_COUNT",
+    "REVIVE_NATIVE_TAA",
     // batch B3: the title's crash guards and its lock's spin, patched in the title's code
     // before it runs; none reaches a pipeline description.
     "REVIVE_RECORD_POOL",

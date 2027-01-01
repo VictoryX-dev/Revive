@@ -230,12 +230,38 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
+// The same scene scale is used by the title's TAA for standard and wide output.
+const TAA_SCENE_SCALE: usize = 0x028f_1e7e;
+const TITLE_TAA_SCALE: [u8; 4] = (2.0f32 / 3.0).to_le_bytes();
+
+/// Keep the title's temporal resolve and render at output size. The title
+/// takes the larger of this value and its own minimum for the output scale.
+///
+/// # Safety
+/// The retail image is mapped at `base` for `size` bytes before title startup.
+pub(crate) unsafe fn native_taa(hash: &str, base: usize, size: usize) -> anyhow::Result<bool> {
+    // SAFETY: the caller supplies the mapped image and its full extent.
+    let matches = unsafe { retail_sites(hash, base, size, &[(TAA_SCENE_SCALE, &TITLE_TAA_SCALE)]) };
+    if !matches {
+        return Ok(false);
+    }
+    // SAFETY: verified above. Only the mapped scale changes, before title threads start.
+    unsafe {
+        vx_loader::patch(
+            base + TAA_SCENE_SCALE,
+            &TITLE_TAA_SCALE,
+            &1.0f32.to_le_bytes(),
+        )?
+    };
+    Ok(true)
+}
+
 /// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
     let mode = base + 0x0615_c100;
-    let scale = base + 0x028f_1e7e;
+    let scale = base + TAA_SCENE_SCALE;
     let (pool, stock_pool) = if series_s {
         (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
     } else {
@@ -246,7 +272,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         let stock_mode = (mode as *const [u8; 16]).read_unaligned();
         anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
             "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
-        let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+        let stock_scale = TITLE_TAA_SCALE;
         anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
         anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
         let copy = base + SETTINGS_COPY as usize;
@@ -2055,9 +2081,9 @@ fn camera() -> Option<vx_hle::dlssfg::Camera> {
     }
 }
 
-/// Gives frame generation the title's camera, if this build's viewport
-/// records are known; false if not. Call before the title runs.
-pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
+/// Locate the title's viewport records before the title runs. Both camera
+/// readers use the same mapped image, regardless of the upscaler choice.
+fn init_viewports(blake3_hex: &str, base: usize) -> bool {
     let Some(viewports) = vx_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
         return false;
     };
@@ -2065,9 +2091,22 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
         return false;
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
-    vx_hle::dlssfg::set_camera_source(camera);
-    vx_hle::bench::set_camera_source(camera_direction);
     true
+}
+
+pub fn camera_source(blake3_hex: &str, base: usize) {
+    if init_viewports(blake3_hex, base) {
+        vx_hle::dlssfg::set_camera_source(camera);
+    }
+}
+
+/// Glides and spots need the camera even when the title does its own TAA.
+pub fn benchmark_camera_source(blake3_hex: &str, base: usize) {
+    if init_viewports(blake3_hex, base) {
+        vx_hle::bench::set_camera_source(camera_direction);
+    } else {
+        tracing::warn!("BENCH_CAMERA: viewport unavailable, camera alignment disabled");
+    }
 }
 
 /// The title's camera heading and pitch in degrees, for the benchmark runner's camera

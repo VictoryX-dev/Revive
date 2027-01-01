@@ -92,6 +92,7 @@ static CATEGORIES: [Category; 8] = [
         ],
         more: &[
             G("taa"),
+            S("native_taa"),
             G("motion_blur"),
             G("motion_blur_limit"),
             G("motion_blur_scale"),
@@ -112,9 +113,9 @@ static CATEGORIES: [Category; 8] = [
     Category {
         name: "Performance",
         icon: Icon::Gauge,
-        about: "Memory budgets and the checks at the start.",
+        about: "Memory budgets, mesh draws and checks at startup.",
         main: &[L(Own::StreamBudget), S("stream_budget"), S("card_budget"), S("advisor")],
-        more: &[],
+        more: &[S("mesh_count")],
     },
     Category {
         name: "Performance overlay",
