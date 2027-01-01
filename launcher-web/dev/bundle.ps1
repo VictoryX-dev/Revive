@@ -16,7 +16,7 @@ function Fix-Assets([string]$s) {
   $s
 }
 
-# --- CSS: base, shell, pages (with @import inlined)
+# --- CSS: base, shell, themes, pages (with @import inlined)
 function Read-Css([string]$path) {
   $dir = Split-Path $path
   $css = [IO.File]::ReadAllText($path)
@@ -25,7 +25,7 @@ function Read-Css([string]$path) {
   })
   $css
 }
-$css = (Read-Css "$Root\frontend\css\base.css") + "`n" + (Read-Css "$Root\frontend\css\shell.css") + "`n" + (Read-Css "$Root\frontend\pages\pages.css")
+$css = (Read-Css "$Root\frontend\css\base.css") + "`n" + (Read-Css "$Root\frontend\css\shell.css") + "`n" + (Read-Css "$Root\frontend\css\themes.css") + "`n" + (Read-Css "$Root\frontend\pages\pages.css")
 $css = Fix-Assets $css
 
 # --- JS modules
