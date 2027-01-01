@@ -42,7 +42,7 @@ const cats = [
   { name: 'Performance', icon: 'gauge', about: 'Memory budgets, mesh draws and checks at startup.', main: [
     r('o:stream_budget', 'Stream budget', 'Memory for streamed textures. Auto suits your card; lower only if textures stall.', { type: 'budget', value: 'auto', mb: 2000, min: 500, max: 6236, options: [o('auto', 'Auto'), o('custom', 'Custom')] }),
   ], more: [
-    r('s:mesh_count', 'Skip empty mesh draws', 'Auto needs native Windows, RX 9070 XT, Series X, native 1440p TAA and frame generation off.',
+    r('s:mesh_count', 'Skip empty mesh draws', 'Auto checks all eligible mesh draws on any compatible GPU. Off restores the original behavior.',
       { type: 'seg', value: 'auto', options: [o('auto', 'Auto'), o('off', 'Off'), o('heap', 'Heap only'), o('all', 'All')] }),
   ], more_changed: 0 },
   { name: 'Performance overlay', icon: 'chart', about: 'The FPS and frame-time overlay (F9 in the game).', main: [

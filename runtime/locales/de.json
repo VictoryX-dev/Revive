@@ -252,7 +252,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Maus nach vorn bewegen blickt nach unten.",
         "look.start.invert_y.label": "Maus-Y-Achse umkehren",
-        "look.start.mesh_count.about": "Automatisch wählt „Alle“ unter Windows mit RX 9070 XT, Series X und nativem 1440p-TAA bei deaktivierter Frame-Generierung. „Nur Heap“ prüft Aufrufe im Grafik-Heap. „Alle“ prüft alle geeigneten Aufrufe und kann langsamer sein. Beide erfordern Mesh-Shader.",
+        "look.start.mesh_count.about": "Auf kompatiblen GPUs prüfen „Auto“ und „Alle“ jeden geeigneten Mesh-Aufruf. „Nur Heap“ beschränkt die Prüfung auf den Grafik-Heap. Bei wenigen leeren Aufrufen kann die Prüfung das Rendern bremsen. „Aus“ stellt das ursprüngliche Verhalten wieder her.",
         "look.start.mesh_count.label": "Leere Mesh-Aufrufe überspringen",
         "look.start.mfg_unlocker.about": "Lädt den Multi-Frame-Generation-Unlocker (winmm.dll im Ordner mfg), für Karten ohne DLSS-Multi-Frame-Generierung. Benötigt die Dateien von NVIDIA Streamline (sl.interposer.dll und ihre Plugins) im Ordner streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

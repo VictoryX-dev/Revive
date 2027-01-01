@@ -248,7 +248,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Mover o mouse para frente olha para baixo.",
         "look.start.invert_y.label": "Inverter eixo Y do mouse",
-        "look.start.mesh_count.about": "O modo automático escolhe “Todas” no Windows com RX 9070 XT, Series X e TAA nativo em 1440p, com a geração de quadros desativada. “Só heap” verifica as chamadas no heap gráfico. “Todas” verifica todas as chamadas compatíveis e pode ser mais lento. Ambos exigem shaders de malha.",
+        "look.start.mesh_count.about": "Em GPUs compatíveis, “Automático” e “Todas” verificam cada chamada de malha elegível. “Só heap” limita a verificação ao heap gráfico. Quando há poucas chamadas vazias, a verificação pode tornar a renderização mais lenta. “Desativado” restaura o comportamento original.",
         "look.start.mesh_count.label": "Pular chamadas de malha vazias",
         "look.start.mfg_unlocker.about": "Carrega o desbloqueador de geração de múltiplos quadros (winmm.dll na pasta mfg), para placas sem a geração de múltiplos quadros do DLSS. Requer os arquivos do NVIDIA Streamline (sl.interposer.dll e seus plugins) na pasta streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

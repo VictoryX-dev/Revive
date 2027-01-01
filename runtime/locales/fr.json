@@ -252,7 +252,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Pousser la souris vers l’avant regarde vers le bas.",
         "look.start.invert_y.label": "Inverser l’axe Y de la souris",
-        "look.start.mesh_count.about": "Le mode auto choisit « Tous » sous Windows avec une RX 9070 XT, Series X et le TAA natif en 1440p, avec la génération d’images désactivée. « Tas seul » vérifie les tracés du tas graphique. « Tous » vérifie tous les tracés compatibles et peut ralentir le jeu. Les deux nécessitent des mesh shaders.",
+        "look.start.mesh_count.about": "Sur les GPU compatibles, « Auto » et « Tous » vérifient chaque tracé de maillage admissible. « Tas seul » limite la vérification au tas graphique. Si peu de tracés sont vides, la vérification peut ralentir le rendu. « Désactivé » rétablit le comportement initial.",
         "look.start.mesh_count.label": "Ignorer les tracés de maillage vides",
         "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images (winmm.dll dans le dossier mfg), pour les cartes sans génération multi-images DLSS. Nécessite les fichiers NVIDIA Streamline (sl.interposer.dll et ses plugins) dans le dossier streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

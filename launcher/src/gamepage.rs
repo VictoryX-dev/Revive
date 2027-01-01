@@ -132,7 +132,7 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
         "taa" => Some("Smooths jagged edges. Off is sharper but shimmers."),
         "native_taa" => Some("Full resolution on Series X at 2560×1440. Turn off upscaling and leave TAA enabled."),
         "mesh_count" => {
-            Some("Auto needs native Windows, RX 9070 XT, Series X, native 1440p TAA and frame generation off.")
+            Some("Auto checks all eligible mesh draws on any compatible GPU. Off restores the original behavior.")
         }
         "motion_blur" => Some("Blur on fast movement."),
         "gamma" => Some("Brightness curve of dark and light areas."),
@@ -941,11 +941,23 @@ mod save_provenance_tests {
         std::fs::write(&menu, "style = new\nconsole = series-s\n").unwrap();
 
         let mut gp = GamePage::default();
-        assert_eq!(gp.start_current(&dir, "mesh_count"), "auto");
+        for vendor in [crate::hw::VENDOR_AMD, crate::hw::VENDOR_NVIDIA, crate::hw::VENDOR_INTEL] {
+            gp.vendor = vendor;
+            assert!(gp.start_visible("mesh_count"));
+            assert_eq!(gp.start_current(&dir, "mesh_count"), "auto");
+        }
         assert_eq!(gp.start_current(&dir, "native_taa"), "off");
         assert!(gp.propose_start("mesh_count", "off"));
+        assert_eq!(gp.save(&dir).unwrap(), 1);
+
+        // A fresh launch honors Off without touching the upscaler or native TAA.
+        let mut gp = GamePage::default();
+        assert_eq!(gp.start_current(&dir, "mesh_count"), "off");
+        assert_eq!(gp.start_current(&dir, "native_taa"), "off");
+        assert_eq!(gp.menu.get("native_taa"), None);
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), picture);
         assert!(gp.propose_start("native_taa", "on"));
-        assert_eq!(gp.save(&dir).unwrap(), 2);
+        assert_eq!(gp.save(&dir).unwrap(), 1);
         assert_eq!(gp.menu.get("mesh_count"), Some("off"));
         assert_eq!(gp.menu.get("native_taa"), Some("on"));
         assert_eq!(gp.menu.get("console"), Some("series-s"));

@@ -249,7 +249,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Fareyi ileri itmek aşağı bakar.",
         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
-        "look.start.mesh_count.about": "Otomatik mod, Windows’ta RX 9070 XT, Series X ve yerel 1440p TAA ile “Tümü” seçeneğini kullanır (kare oluşturma kapalıyken). “Yalnızca öbek” grafik öbeğindeki çizimleri denetler. “Tümü” uygun tüm çizimleri denetler ve daha yavaş olabilir. İkisi de mesh shader desteği gerektirir.",
+        "look.start.mesh_count.about": "Uyumlu GPU’larda “Oto” ve “Tümü” uygun tüm mesh çizimlerini denetler. “Yalnızca öbek” denetimi grafik öbeğiyle sınırlar. Boş çizim sayısı azsa denetim görüntü oluşturmayı yavaşlatabilir. “Kapalı” özgün davranışı geri getirir.",
         "look.start.mesh_count.label": "Boş mesh çizimlerini atla",
         "look.start.mfg_unlocker.about": "Çoklu kare üretimi kilit açıcıyı yükler (mfg klasöründeki winmm.dll); DLSS çoklu kare üretimi olmayan kartlar için. streamline klasöründe NVIDIA Streamline dosyaları (sl.interposer.dll ve eklentileri) gerekir.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

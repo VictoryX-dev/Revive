@@ -249,7 +249,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Moving the mouse forward looks down.",
         "look.start.invert_y.label": "Invert mouse Y axis",
-        "look.start.mesh_count.about": "Auto selects All on Windows with an RX 9070 XT, Series X and native 1440p TAA, with frame generation off. Heap only checks draws in the graphics heap. All checks every eligible draw and may be slower. Both require mesh shaders.",
+        "look.start.mesh_count.about": "On compatible GPUs, Auto and All check every eligible mesh draw. “Heap only” limits checks to the graphics heap. Checks can slow rendering when few draws are empty. Off restores the original behavior.",
         "look.start.mesh_count.label": "Skip empty mesh draws",
         "look.start.mfg_unlocker.about": "Enables the built-in multi-frame generation unlocker (2x to 6x on RTX 40/50) and loads an external mfg\\ DLL if present (RTX 30/20, needs NVIDIA Streamline's files in the streamline folder).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

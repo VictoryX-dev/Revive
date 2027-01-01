@@ -248,7 +248,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Ruch myszy do przodu kieruje widok w dół.",
         "look.start.invert_y.label": "Odwróć oś Y myszy",
-        "look.start.mesh_count.about": "Tryb automatyczny wybiera „Wszystkie” w systemie Windows z RX 9070 XT, Series X i natywnym TAA 1440p przy wyłączonym generowaniu klatek. „Tylko sterta” sprawdza wywołania na stercie graficznej. „Wszystkie” sprawdza każde obsługiwane wywołanie i może działać wolniej. Oba tryby wymagają shaderów siatki.",
+        "look.start.mesh_count.about": "Na zgodnych kartach graficznych tryby „Auto” i „Wszystkie” sprawdzają każde obsługiwane wywołanie siatki. „Tylko sterta” ogranicza sprawdzanie do sterty graficznej. Gdy pustych wywołań jest niewiele, sprawdzanie może spowolnić renderowanie. „Wył.” przywraca pierwotne działanie.",
         "look.start.mesh_count.label": "Pomiń puste wywołania siatki",
         "look.start.mfg_unlocker.about": "Włącza wbudowane odblokowanie generowania wielu klatek (2x do 6x na RTX 40/50) i wczytuje zewnętrzną bibliotekę DLL z folderu mfg\\, jeśli istnieje (RTX 30/20, wymaga plików NVIDIA Streamline w folderze streamline).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

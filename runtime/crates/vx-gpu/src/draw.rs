@@ -11195,8 +11195,10 @@ pub(crate) struct IndirectPreclamp {
 /// Only a bare, single DISPATCH_MESH without a caller count can use its
 /// X word for min(1, X). At X=0 there are no groups and no root writes.
 /// At X>0 the original command, including all three dimensions, runs once.
-fn mesh_self_count((kind, stride, max): (u32, u32, u32), at: u64, original: bool, counted: bool) -> bool {
-    (kind, stride, max) == (10, 12, 1) && at & 3 == 0 && original && !counted
+/// Check the final record after any GPU sanitization. The mesh sanitizer
+/// preserves the layout and writes X=0 for invalid slots.
+fn mesh_self_count((kind, stride, max): (u32, u32, u32), at: u64, unsplit: bool, counted: bool) -> bool {
+    (kind, stride, max) == (10, 12, 1) && at & 3 == 0 && unsplit && !counted
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11207,11 +11209,12 @@ enum MeshCount {
 }
 
 impl MeshCount {
-    fn resolve(value: Option<&str>, auto: bool) -> Self {
+    fn resolve(value: Option<&str>) -> Self {
+        // The host pipeline already checked mesh shader support. Auto uses
+        // the command's eligibility, independent of adapter and output mode.
         match value {
-            None | Some("auto") if auto => Self::All,
+            None | Some("auto" | "1") => Self::All,
             Some("heap") => Self::Heap,
-            Some("1") => Self::All,
             _ => Self::Off,
         }
     }
@@ -11225,44 +11228,19 @@ impl MeshCount {
     }
 }
 
-// Both facts must be established before the first eligible draw. A missing
-// adapter description or an unverified output path keeps Auto off.
-static MEASURED_ADAPTER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-static NATIVE_TAA: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-pub(crate) fn set_mesh_adapter(native: bool, vendor: u32, device: u32, name: &str) {
-    if measured_mesh_adapter(native, vendor, device, name) {
-        let _ = MEASURED_ADAPTER.set(());
-    }
-}
-
-fn measured_mesh_adapter(native: bool, vendor: u32, device: u32, name: &str) -> bool {
-    // The non-XT shares this device ID. Extend only after paired gameplay runs.
-    native && vendor == 0x1002 && device == 0x7550
-        && name.trim().eq_ignore_ascii_case("AMD Radeon RX 9070 XT")
-}
-
-/// Called only after verifying and applying the 1440p Series X native TAA scale.
-pub fn mark_native_taa_active() {
-    let _ = NATIVE_TAA.set(());
-}
-
-fn mesh_count_enabled(fed: bool) -> bool {
+fn mesh_count_enabled(fed: bool, sanitized: bool) -> bool {
     static MODE: std::sync::OnceLock<MeshCount> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        let auto = MEASURED_ADAPTER.get().is_some()
-            && NATIVE_TAA.get().is_some()
-            && crate::dlssfg::asked() == 0;
         let value = std::env::var_os("REVIVE_MESH_COUNT");
-        let mode = MeshCount::resolve(value.as_ref().map(|v| v.to_str().unwrap_or("")), auto);
-        tracing::info!(?mode, auto, "indirect mesh count policy");
+        let mode = MeshCount::resolve(value.as_ref().map(|v| v.to_str().unwrap_or("")));
+        tracing::info!(?mode, "indirect mesh count policy");
         mode
     });
     if !mode.accepts(fed) {
         return false;
     }
     static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| tracing::info!(?mode, fed, "GPU X count active for indirect mesh dispatches"));
+    FIRST.call_once(|| tracing::info!(?mode, fed, sanitized, "GPU X count active for indirect mesh dispatches"));
     true
 }
 
@@ -11626,7 +11604,6 @@ impl State {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
             list.bump_indirect_epoch();
         }
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
         let (bounded, at, clamped_count, unclamped) = if let Some((b, a, c)) = preclamped {
             (b, a, c, false)
         } else {
@@ -11732,9 +11709,9 @@ impl State {
         let count_from_x = mesh_self_count(
             (kind, stride, max),
             at,
-            unclamped && parts.is_none(),
+            parts.is_none() && !expand_rects,
             count.is_some() || clamped_count.is_some(),
-        ) && mesh_count_enabled(args.fed());
+        ) && mesh_count_enabled(args.fed(), !unclamped);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -11776,8 +11753,9 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                // Both inputs are read from the same resident INDIRECT_ARGUMENT
-                // span. The CPU mirror can be stale after a GPU culling pass.
+                // Count from the exact GPU span executed below. In particular,
+                // read the sanitizer's scratch output, never the source sentinel
+                // or a CPU mirror that may predate GPU culling.
                 let (counter, offset) = if count_from_x {
                     (Some(&bounded), at)
                 } else {
@@ -14317,35 +14295,15 @@ mod promoted_stage_cache_tests {
     }
 
     #[test]
-    fn automatic_mesh_count_is_limited_to_the_measured_adapter() {
-        let name = "AMD Radeon RX 9070 XT";
-        assert!(measured_mesh_adapter(true, 0x1002, 0x7550, name));
-        assert!(!measured_mesh_adapter(false, 0x1002, 0x7550, name));
-        assert!(!measured_mesh_adapter(true, 0x10de, 0x7550, name));
-        assert!(!measured_mesh_adapter(true, 0x1002, 0x744c, name));
-        for other in ["AMD Radeon RX 9070", "AMD Radeon RX 9070 XT Other", ""] {
-            assert!(!measured_mesh_adapter(true, 0x1002, 0x7550, other));
-        }
-        for auto in [true, false] {
-            for value in [None, Some("auto")] {
-                assert_eq!(MeshCount::resolve(value, auto).accepts(false), auto);
-            }
-            for value in ["0", "", "unknown"] {
-                assert_eq!(MeshCount::resolve(Some(value), auto), MeshCount::Off);
-            }
-            assert_eq!(MeshCount::resolve(Some("1"), auto), MeshCount::All);
-            assert_eq!(MeshCount::resolve(Some("heap"), auto), MeshCount::Heap);
-        }
-    }
-
-    #[test]
-    fn mesh_count_heap_mode_excludes_gpu_only_records() {
-        let heap = MeshCount::resolve(Some("heap"), false);
-        assert!(heap.accepts(true));
-        assert!(!heap.accepts(false));
+    fn automatic_mesh_count_uses_all_eligible_draws_and_respects_off() {
         for fed in [true, false] {
-            assert!(!MeshCount::Off.accepts(fed));
-            assert!(MeshCount::resolve(Some("1"), false).accepts(fed));
+            for value in [None, Some("auto"), Some("1")] {
+                assert!(MeshCount::resolve(value).accepts(fed));
+            }
+            for value in ["0", "off", "", "unknown"] {
+                assert!(!MeshCount::resolve(Some(value)).accepts(fed));
+            }
+            assert_eq!(MeshCount::resolve(Some("heap")).accepts(fed), fed);
         }
     }
 

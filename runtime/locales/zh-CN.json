@@ -252,7 +252,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "向前移动鼠标会向下看。",
         "look.start.invert_y.label": "反转鼠标 Y 轴",
-        "look.start.mesh_count.about": "在 Windows 上使用 RX 9070 XT、Series X 和原生 1440p TAA 时，自动模式会选择“全部”（需关闭帧生成）。“仅图形堆”只检查图形堆中的绘制命令。“全部”会检查所有符合条件的绘制命令，速度可能更慢。两者均需要网格着色器支持。",
+        "look.start.mesh_count.about": "在兼容的 GPU 上，“自动”和“全部”会检查每条符合条件的网格绘制命令。“仅图形堆”只检查图形堆中的命令。空绘制命令较少时，检查可能会减慢渲染速度。选择“关”可恢复原有行为。",
         "look.start.mesh_count.label": "跳过空网格绘制",
         "look.start.mfg_unlocker.about": "加载多帧生成解锁器（mfg 文件夹中的 winmm.dll），用于不支持 DLSS 多帧生成的显卡。需要在 streamline 文件夹中放入 NVIDIA Streamline 的文件（sl.interposer.dll 及其插件）。",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

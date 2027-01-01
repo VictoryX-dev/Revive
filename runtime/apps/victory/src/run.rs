@@ -364,7 +364,6 @@ pub fn run(
         || unsafe { crate::hooks::native_taa(&hash, image.base(), image.info().size_of_image as usize) },
     )?;
     if native_taa {
-        vx_gpu::mark_native_taa_active();
         println!("resolution     native TAA active at 2560x1440 (title temporal resolve, scale 1.0)");
     }
     if let Some(res) = vx_hle::settings::requested_resolution() {
@@ -1317,7 +1316,7 @@ fn mesh_count_choice(value: &str) -> Option<&'static str> {
         "off" => Some("0"),
         "heap" => Some("heap"),
         "all" => Some("1"),
-        _ => None, // Auto uses the selected device and actual startup settings.
+        _ => None, // Auto checks eligibility at the point of execution.
     }
 }
 

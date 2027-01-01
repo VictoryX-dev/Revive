@@ -249,7 +249,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Muovendo il mouse in avanti si guarda in basso.",
         "look.start.invert_y.label": "Inverti asse Y del mouse",
-        "look.start.mesh_count.about": "La modalità automatica sceglie «Tutte» su Windows con RX 9070 XT, Series X e TAA nativo a 1440p, con la generazione di fotogrammi disattivata. «Solo heap» controlla le chiamate nell’heap grafico. «Tutte» controlla tutte quelle compatibili e può rallentare il gioco. Entrambe richiedono i mesh shader.",
+        "look.start.mesh_count.about": "Sulle GPU compatibili, «Auto» e «Tutte» controllano ogni chiamata mesh idonea. «Solo heap» limita i controlli all’heap grafico. Se ci sono poche chiamate vuote, i controlli possono rallentare il rendering. «Disattivo» ripristina il comportamento originale.",
         "look.start.mesh_count.label": "Salta le chiamate mesh vuote",
         "look.start.mfg_unlocker.about": "Attiva lo sblocco integrato della generazione multi-frame (da 2x a 6x su RTX 40/50) e carica una DLL mfg\\ esterna se presente (RTX 30/20, richiede i file di NVIDIA Streamline nella cartella streamline).",
         "look.start.mfg_unlocker.label": "MFG Unlocker",

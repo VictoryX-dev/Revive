@@ -950,10 +950,9 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "mesh_count",
         label: "Skip empty mesh draws",
-        help: "Auto checks all eligible draws on native Windows with an RX 9070 XT, Series X, native 1440p TAA \
-               and frame generation off. \
-               Heap only checks draws in the graphics heap. All checks every eligible draw and may be slower. \
-               Both require mesh shader support.",
+        help: "Auto and All check every eligible draw on GPUs with mesh shader support. \
+               Heap only limits checks to the graphics heap. If performance drops, \
+               choose Off to restore the original behavior.",
         values: &[("auto", "auto"), ("off", "off"), ("heap", "Heap only"), ("all", "All")],
         default: "auto",
         keep: false,

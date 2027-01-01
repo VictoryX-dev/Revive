@@ -3248,10 +3248,6 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         crate::queues::configure(native, adapter_desc.as_ref().map(|d| (d.VendorId, d.DeviceId)));
-        if let Some(d) = &adapter_desc {
-            let name = d.Description.split(|&c| c == 0).next().unwrap_or_default();
-            crate::draw::set_mesh_adapter(native, d.VendorId, d.DeviceId, &String::from_utf16_lossy(name));
-        }
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();

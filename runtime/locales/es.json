@@ -250,7 +250,7 @@
         "look.start.hud_theme.label": "Theme",
         "look.start.invert_y.about": "Mover el ratón hacia delante mira hacia abajo.",
         "look.start.invert_y.label": "Invertir el eje Y del ratón",
-        "look.start.mesh_count.about": "El modo automático elige «Todos» en Windows con RX 9070 XT, Series X y TAA nativo a 1440p, con la generación de fotogramas desactivada. «Solo heap» comprueba las llamadas del heap gráfico. «Todos» comprueba todas las compatibles y puede ser más lento. Ambos requieren sombreadores de malla.",
+        "look.start.mesh_count.about": "En GPU compatibles, «Auto» y «Todos» comprueban cada llamada de malla apta. «Solo heap» limita la comprobación al heap gráfico. Si hay pocas llamadas vacías, la comprobación puede ralentizar el renderizado. «No» restaura el comportamiento original.",
         "look.start.mesh_count.label": "Omitir dibujos de malla vacíos",
         "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma (winmm.dll en la carpeta mfg), para tarjetas sin generación multifotograma de DLSS. Necesita los archivos de NVIDIA Streamline (sl.interposer.dll y sus plugins) en la carpeta streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
