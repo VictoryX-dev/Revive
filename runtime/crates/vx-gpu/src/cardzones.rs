@@ -127,6 +127,28 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("REVIVE_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+// Count accepted jobs before standing-structure reuse or recording can
+// discard them. Card timestamp stretches can contain many builds, so they
+// can't tell us how large the CPU destination searches are.
+static RT_BATCHES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static RT_JOBS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rt_batch(jobs: usize) {
+    if !times() || jobs == 0 {
+        return;
+    }
+    let bin = match jobs {
+        1 => 0,
+        2..=16 => 1,
+        17..=63 => 2,
+        64..=255 => 3,
+        256..=1023 => 4,
+        _ => 5,
+    };
+    RT_BATCHES[bin].fetch_add(1, Ordering::Relaxed);
+    RT_JOBS.fetch_add(jobs as u64, Ordering::Relaxed);
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -579,6 +601,51 @@ pub(crate) fn behind(queue: usize, what: u8) {
     }
 }
 
+// Preserve the low three WAIT_ bits for the existing totals. The five
+// reasons passed to Host::order fit in the same atomic byte. The relay
+// uses its own WAIT_FETCH bit and does not go through Host::order.
+const WAIT_KINDS: u8 = WAIT_COPY | WAIT_OTHER | WAIT_FETCH;
+const ORDER_BIT: u8 = WAIT_KINDS + 1;
+const ORDER_REASONS: [(usize, &str); 5] = [
+    (crate::queues::WHY_TITLE, "title fence"),
+    (crate::queues::WHY_SHARED, "shared resource"),
+    (crate::queues::WHY_SEND, "layer transfers"),
+    (crate::queues::WHY_UNTOLD, "untracked access"),
+    (crate::queues::WHY_SETUP, "setup lists"),
+];
+
+fn order_mask(why: usize) -> u8 {
+    let bit = ORDER_REASONS.iter().position(|&(reason, _)| reason == why);
+    WAIT_OTHER | bit.map_or(0, |i| ORDER_BIT << i)
+}
+
+/// One issued wait, possibly one of several before the first list.
+/// Elided waits must not reach here.
+pub(crate) fn behind_other(queue: usize, why: usize) {
+    if times() {
+        WAITS[queue].fetch_or(order_mask(why), Ordering::Relaxed);
+    }
+}
+
+fn order_label(mask: u8) -> String {
+    let mut parts = Vec::new();
+    if mask & WAIT_COPY != 0 {
+        parts.push("copy queue");
+    }
+    if mask & WAIT_FETCH != 0 {
+        parts.push("relay fetch");
+    }
+    for (i, &(_, name)) in ORDER_REASONS.iter().enumerate() {
+        if mask & (ORDER_BIT << i) != 0 {
+            parts.push(name);
+        }
+    }
+    if mask & !WAIT_KINDS == 0 {
+        parts.push("other queue");
+    }
+    parts.join(" + ")
+}
+
 /// What a submission stood behind, for the report: the waits `behind`
 /// (`WAIT_` bits) put on its queue ahead of it.
 fn behind_name(behind: u8) -> &'static str {
@@ -876,6 +943,10 @@ struct Gaps {
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
     sent_behind: [Sum; 8],
+    /// Subdivision of the rows containing WAIT_OTHER. Each gap contributes
+    /// once, even if several fences were queued. This labels dependencies
+    /// observed before a gap, not time proven to be blocked on a fence.
+    sent_order: std::collections::HashMap<u8, Sum>,
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
@@ -887,6 +958,15 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+}
+
+impl Gaps {
+    fn note_waits(&mut self, mask: u8, ticks: u64) {
+        self.sent_behind[usize::from(mask & WAIT_KINDS)].add(ticks);
+        if mask & WAIT_OTHER != 0 {
+            self.sent_order.entry(mask).or_default().add(ticks);
+        }
+    }
 }
 
 impl Sum {
@@ -930,8 +1010,8 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
-                gaps.sent_behind[behind].add(s.start - cut);
+                let behind = usize::from(s.sent.behind & WAIT_KINDS);
+                gaps.note_waits(s.sent.behind, s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
@@ -969,6 +1049,15 @@ pub(crate) fn report(first_window: bool) {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let batches = RT_BATCHES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    let jobs = RT_JOBS.swap(0, Ordering::Relaxed);
+    if jobs != 0 || batches.iter().any(|&n| n != 0) {
+        tracing::info!(
+            jobs,
+            ?batches,
+            "RT input batches before reuse (jobs per batch: 1, 2-16, 17-63, 64-255, 256-1023, 1024+)"
+        );
+    }
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -1028,6 +1117,9 @@ pub(crate) fn report(first_window: bool) {
                 ));
             }
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
+        }
+        for (mask, s) in gaps.sent_order {
+            gap(s, format!("{BETWEEN}: queued dependencies: {}{tag}", order_label(mask)));
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.
@@ -1154,6 +1246,42 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use crate::queues::{WHY_SEND, WHY_SHARED, WHY_TITLE, WHY_UNTOLD};
+
+    #[test]
+    fn mixed_waits_keep_their_total_and_attribute_each_gap_once() {
+        let mut gaps = Gaps::default();
+        let both = WAIT_COPY | order_mask(WHY_SEND) | order_mask(WHY_TITLE);
+        let other = WAIT_COPY | order_mask(WHY_SHARED);
+        gaps.note_waits(both, 12);
+        gaps.note_waits(other, 7);
+        gaps.note_waits(both, 3);
+        gaps.note_waits(WAIT_COPY, 6);
+        gaps.note_waits(0, 9);
+        let mixed = gaps.sent_behind[usize::from(WAIT_COPY | WAIT_OTHER)];
+        assert_eq!((mixed.ticks, mixed.stretches), (22, 3));
+        assert_eq!(gaps.sent_order.len(), 2);
+        assert_eq!(gaps.sent_order[&both].ticks, 15);
+        assert_eq!(gaps.sent_order[&other].ticks, 7);
+        assert_eq!(order_label(both), "copy queue + title fence + layer transfers");
+        assert_eq!(order_label(other), "copy queue + shared resource");
+        assert_eq!(order_label(WAIT_FETCH | order_mask(WHY_UNTOLD)), "relay fetch + untracked access");
+    }
+
+    #[test]
+    fn each_order_reason_keeps_the_other_queue_bit() {
+        for (why, name) in ORDER_REASONS {
+            let mask = order_mask(why);
+            assert_eq!(mask & WAIT_KINDS, WAIT_OTHER);
+            assert_eq!(order_label(mask), name);
+        }
+        assert_eq!(order_mask(usize::MAX), WAIT_OTHER);
     }
 }
 

@@ -12612,7 +12612,7 @@ impl Host {
         self.clear_queue_twin_sync(queue);
         drop(waited);
         crate::queues::waited(queue, why);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
+        crate::cardzones::behind_other(queue, why);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {

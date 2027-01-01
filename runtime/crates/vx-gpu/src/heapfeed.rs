@@ -632,7 +632,7 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Since the last frame line: per [`Event`], copies queued and their bytes;
+/// Since the last frame line: per [`Event`], direct or staged writes and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
@@ -1062,12 +1062,25 @@ impl IntoIterator for OutsidePieces {
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     let mut out = OutsidePieces::new();
+    visit_outside(from, to, skip, |piece| out.push(piece));
+    out
+}
+
+/// Direct writes can consume each piece under the same ownership read lock.
+/// Staged writes collect them first so they can mutably borrow the feed.
+#[inline]
+fn visit_outside(
+    from: usize,
+    to: usize,
+    skip: &[(usize, usize)],
+    mut visit: impl FnMut((usize, usize)),
+) {
     if from >= to {
-        return out;
+        return;
     }
     if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
-        out.push((from, to));
-        return out;
+        visit((from, to));
+        return;
     }
     let mut at = from;
     for &(a, b) in skip {
@@ -1078,7 +1091,7 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
             break;
         }
         if a > at {
-            out.push((at, a));
+            visit((at, a));
         }
         at = at.max(b);
         if at >= to {
@@ -1086,9 +1099,8 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
         }
     }
     if at < to {
-        out.push((at, to));
+        visit((at, to));
     }
-    out
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -2285,7 +2297,7 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
-/// For the frame line, when the heap is fed: per frame, the copies queued
+/// For the frame line, when the heap is fed: per frame, the writes
 /// and their megabytes by [`Event`], the ranges refused and dropped, and
 /// the microseconds announcements held the feed's lock. (What the copy
 /// queue was sent, and the submissions put behind it: `crate::host`
@@ -2312,11 +2324,18 @@ pub(crate) fn line(frames: f64) {
     .map(e);
     let waits: [u64; 3] = std::array::from_fn(|i| LOCK_WAITS[i].swap(0, Ordering::Relaxed));
     let sends: [u64; 2] = std::array::from_fn(|i| SEND_WAITS[i].swap(0, Ordering::Relaxed));
+    // Both paths count written ranges. Only staging can send copy commands,
+    // and several staged ranges can coalesce into one command.
+    let writes = if direct().is_some() {
+        "direct writes"
+    } else {
+        "staged writes"
+    };
     if crate::cardzones::times() {
         let copies: f64 = (0..EVENTS).map(|k| n(c[2 * k])).sum();
         let bytes: f64 = (0..EVENTS).map(|k| mb(c[2 * k + 1])).sum();
         tracing::info!(
-            "the fed graphics heap per frame (REVIVE_CARD_TIMES): copies queued {copies:.0} ({bytes:.2} MB), at cache \
+            "the fed graphics heap per frame (REVIVE_CARD_TIMES): {writes} {copies:.0} ({bytes:.2} MB), at cache \
              write-backs {:.0} ({:.2} MB); the feed's lock held by announcements {:.0} us, waited for by announcements \
              {:.0} us in {:.1} waits (the longest {} us since the last line); sends that waited for copies still \
              taken with the lock let go {:.2}, {:.0} us",
@@ -2331,7 +2350,7 @@ pub(crate) fn line(frames: f64) {
         );
     }
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: {writes} (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
@@ -2619,6 +2638,21 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn direct_feed_visits_each_writable_piece_once_in_order() {
+        // Include both edges of every card range, and more pieces than fit inline.
+        let own = [(1, 3), (4, 5), (7, 8), (9, 10), (11, 12)];
+        for from in 0..=13 {
+            for to in from..=13 {
+                let mut expected = old_outside(from, to, &own).into_iter();
+                visit_outside(from, to, &own, |piece| {
+                    assert_eq!(expected.next(), Some(piece), "{from}..{to}");
+                });
+                assert_eq!(expected.next(), None, "{from}..{to}");
+            }
+        }
     }
 
     #[test]
@@ -3172,7 +3206,6 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
-        // 1. outside() on 4 cards_own ranges x 2,000,000 announcements.
         const ANNOUNCE: usize = 2_000_000;
         let skip = [
             (0x10_0000, 0x20_0000),
@@ -3180,38 +3213,47 @@ mod tests {
             (0x80_0000, 0x90_0000),
             (0xC0_0000, 0xD0_0000),
         ];
-        let ranges = [
+        let single = [
             (0x25_0000, 0x25_1000),
             (0x35_0000, 0x45_0000),
             (0x01_0000, 0x02_0000),
             (0xE0_0000, 0xE1_0000),
         ];
-
-        let t0 = Instant::now();
-        let mut old_bytes = 0usize;
-        for i in 0..ANNOUNCE {
-            let (from, to) = ranges[i & 3];
-            for (a, b) in old_outside(black_box(from), black_box(to), black_box(&skip)) {
-                old_bytes += b - a;
+        // Zero, two, three and five pieces. The last spills the inline list.
+        let split = [
+            (0x10_0000, 0x20_0000),
+            (0x08_0000, 0x28_0000),
+            (0x08_0000, 0x58_0000),
+            (0x08_0000, 0xD8_0000),
+        ];
+        for (case, ranges) in [("single", single), ("mixed", split)] {
+            let start = Instant::now();
+            let mut collected = 0usize;
+            for i in 0..ANNOUNCE {
+                let (from, to) = black_box(ranges[i & 3]);
+                for piece in outside(from, to, black_box(&skip)) {
+                    let (a, b) = black_box(piece);
+                    collected += b - a;
+                }
             }
-        }
-        let old_outside_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let collected_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-        let t1 = Instant::now();
-        let mut new_bytes = 0usize;
-        for i in 0..ANNOUNCE {
-            let (from, to) = ranges[i & 3];
-            for (a, b) in outside(black_box(from), black_box(to), black_box(&skip)) {
-                new_bytes += b - a;
+            let start = Instant::now();
+            let mut visited = 0usize;
+            for i in 0..ANNOUNCE {
+                let (from, to) = black_box(ranges[i & 3]);
+                visit_outside(from, to, black_box(&skip), |piece| {
+                    let (a, b) = black_box(piece);
+                    visited += b - a;
+                });
             }
+            let direct_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(visited, collected);
+            println!(
+                "heapfeed {case} ({ANNOUNCE} ranges): collected={collected_ms:.2} ms direct={direct_ms:.2} ms ({:.2}x)",
+                collected_ms / direct_ms
+            );
         }
-        let new_outside_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(old_bytes, new_bytes);
-
-        println!(
-            "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
-            old_outside_ms / new_outside_ms
-        );
     }
 
     #[test]
@@ -3600,7 +3642,7 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
     #[cfg(feature = "diagnostics")]
     let mut checked = if check_on() { Some(feed()) } else { None };
     let mut kept = 0;
-    for (a, b) in outside(from, to, &own) {
+    visit_outside(from, to, &own, |(a, b)| {
         #[cfg(feature = "diagnostics")]
         if let Some(Feed {
             model: Some(model),
@@ -3618,13 +3660,13 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
             kept += b - a;
             count(2 * event as usize, 1);
             count(2 * event as usize + 1, (b - a) as u64);
-            continue;
+            return;
         }
         direct_write(base, a - hs, b - hs, |dst| take(a, dst, b - a));
         kept += b - a;
         count(2 * event as usize, 1);
         count(2 * event as usize + 1, (b - a) as u64);
-    }
+    });
     if kept < to - from {
         count(REFUSED, 1);
         count(REFUSED + 1, (to - from - kept) as u64);

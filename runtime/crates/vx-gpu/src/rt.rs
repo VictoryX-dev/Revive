@@ -5744,6 +5744,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// One structure of a call, as the host builds it.
 struct Job {
     dest: u64,
+    /// An earlier accepted job in this batch writes the same destination.
+    /// Recompute after filtering, before using the standing generation.
+    repeated_dest: bool,
     top: bool,
     flags: u32,
     count: u32,
@@ -5881,13 +5884,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let reuse_static = static_reuse_enabled();
     let cache_static_builds = reuse_static && blas_cache_cap() > 0;
     let mut jobs = Vec::with_capacity(count as usize);
+    let mut dests = DestBatch::new(count as usize);
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else {
             continue;
         };
         let posts = post_asks(d);
-        let repeated_dest = jobs.iter().any(|j: &Job| j.dest == dest);
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -5903,7 +5906,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // this call builds before: its source is that build, not the one standing now.
             if let Some((standing, _)) = source {
                 let flags = inherited_update_flags(job.flags, standing, job.top, job.geom_sig, amd);
-                if flags != job.flags && !repeated_dest {
+                if flags != job.flags && !dests.contains(dest) {
                     let asked = (job.flags, job.info);
                     job.flags = flags;
                     size_job(ready, &mut job);
@@ -5948,8 +5951,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let Some(placement) = placement else { continue };
             job.placement = placement;
             job.scratch = Some(scratch);
+            // Only a job that passed scratch and placement can be a prior writer.
+            job.repeated_dest = dests.repeat(dest);
             if cache_static_builds && let Some(sig) = job.static_sig.as_deref() {
-                if !repeated_dest && standing_static_is_reusable(dest, sig) {
+                if !job.repeated_dest && standing_static_is_reusable(dest, sig) {
                     job.deferred_key = true;
                 } else {
                     key_content(&mut job);
@@ -6086,10 +6091,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let compact_rehydrates = rehydrate_compact();
     let fast_trace = static_blas_fast_trace();
     let reuse_static = static_reuse_enabled();
+    let mut accepted_dests = DestBatch::new(dests.len());
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        let repeated_dest = jobs.iter().any(|prev: &Job| prev.dest == dest);
         if let Some(mut job) = job(dest, d + 8) {
             // A rehydrate is always a full build. Reapply the static policy after
             // dropping PERFORM_UPDATE and before sizing with the final compaction flag.
@@ -6117,7 +6122,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             // Its flags are final: a static one is keyed by what it is built from, for the
             // structures kept by content ([`BLAS_CACHE`]), unless a matching standing structure
             // already allows skipping this job in place.
-            let skip_prekey = !repeated_dest
+            job.repeated_dest = accepted_dests.repeat(dest);
+            let skip_prekey = !job.repeated_dest
                 && job
                     .static_sig
                     .as_deref()
@@ -6442,6 +6448,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     };
     let mut job = Job {
         dest,
+        repeated_dest: false,
         top,
         flags,
         count,
@@ -7252,6 +7259,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() {
         return;
     }
+    crate::cardzones::rt_batch(jobs.len());
     let Some(ready) = made() else { return };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
@@ -7614,15 +7622,50 @@ struct PublishedInto<'a> {
 
 /// The destinations of one batch: a repeat must see the builds before it
 /// published ([`record_jobs`] publishes the batch so far first).
-#[derive(Default)]
-struct DestBatch {
-    seen: crate::host::FastSet<u64>,
+enum DestBatch {
+    Small(smallvec::SmallVec<[u64; 16]>),
+    Large(crate::host::FastSet<u64>),
 }
 
 impl DestBatch {
+    fn new(count: usize) -> Self {
+        if count <= 16 {
+            Self::Small(smallvec::SmallVec::new())
+        } else {
+            Self::Large(crate::host::FastSet::with_capacity_and_hasher(
+                count,
+                Default::default(),
+            ))
+        }
+    }
+
+    fn contains(&self, dest: u64) -> bool {
+        match self {
+            Self::Small(seen) => seen.contains(&dest),
+            Self::Large(seen) => seen.contains(&dest),
+        }
+    }
+
     /// True if `dest` was in the batch before.
     fn repeat(&mut self, dest: u64) -> bool {
-        !self.seen.insert(dest)
+        match self {
+            Self::Small(seen) => {
+                if seen.contains(&dest) {
+                    return true;
+                }
+                seen.push(dest);
+                false
+            }
+            Self::Large(seen) => !seen.insert(dest),
+        }
+    }
+
+    /// Retaining jobs preserves order but can remove the first writer.
+    fn refresh(jobs: &mut [Job]) {
+        let mut dests = Self::new(jobs.len());
+        for job in jobs {
+            job.repeated_dest = dests.repeat(job.dest);
+        }
     }
 }
 
@@ -7770,6 +7813,7 @@ fn record_jobs(
     // Drain any amortized batch of fence-completed static `rehydrated()` BLAS compactions
     // into persistent `SLABS` (1 atomic load fast path when queue is empty).
     drain_rehydrate_compactions(&l4, l);
+    let original_len = jobs.len();
     // Standing in-place skip (`REVIVE_RT_STATIC_REUSE`): when [`MAP`] at `job.dest` already
     // holds a submitted, unmutated non-updatable structure with an identical [`StaticPieceSig`],
     // valid `PieceToken`s, and a live backing resource, skip `DECODE` / `POSITIONS` / `TRIANGLES`
@@ -7819,6 +7863,9 @@ fn record_jobs(
     if jobs.is_empty() {
         return false;
     }
+    if jobs.len() != original_len {
+        DestBatch::refresh(&mut jobs);
+    }
     let amd = host_is_amd();
     // Every job's standing generation, snapshotted once under ONE `MAP` read lock for both
     // kept-index reuse and batched build sizing.
@@ -7837,19 +7884,19 @@ fn record_jobs(
     // ([`Kept`]) and decodes none (ported from `larpcity/larp` #6364, GPL-3.0-or-later).
     for i in 0..jobs.len() {
         let j = &jobs[i];
-        let standing =
-            if j.flags & PERFORM_UPDATE != 0 && !jobs[..i].iter().any(|e| e.dest == j.dest) {
-                snapshot[i].as_ref().filter(|s| {
-                    resolved_build_flags(j.flags, Some(s.update_source()), j.top, j.geom_sig, amd)
-                        & PERFORM_UPDATE
-                        != 0
-                })
-            } else {
-                None
-            };
+        let standing = if j.flags & PERFORM_UPDATE != 0 && !j.repeated_dest && !j.decodes.is_empty()
+        {
+            snapshot[i].as_ref().filter(|s| {
+                resolved_build_flags(j.flags, Some(s.update_source()), j.top, j.geom_sig, amd)
+                    & PERFORM_UPDATE
+                    != 0
+            })
+        } else {
+            None
+        };
         let kept = standing
             .and_then(|s| s.indices.clone())
-            .filter(|k| !j.decodes.is_empty() && k.takes(&j.decodes));
+            .filter(|k| k.takes(&j.decodes));
         jobs[i].kept = kept;
     }
     for job in &mut jobs {
@@ -7915,6 +7962,7 @@ fn record_jobs(
             false
         });
         // Rebuild compact snapshot aligned with retained `jobs`.
+        DestBatch::refresh(&mut jobs);
         snapshot = {
             let guard = map_read();
             jobs.iter()
@@ -8113,7 +8161,6 @@ fn record_jobs(
         let mut accepted: Vec<AcceptedBuild<'_>> = Vec::with_capacity(jobs.len());
         let mut fresh = FreshCopies::default();
         let multiple = jobs.len() > 1;
-        let mut dests = DestBatch::default();
         let mut published_into = PublishedInto {
             list: l.id(),
             writes: &mut writes,
@@ -8133,7 +8180,7 @@ fn record_jobs(
             // Re-resolve after placement. Do not hold `MAP` across host calls.
             // A destination already in this batch is read again once the
             // builds before it are published.
-            let previous = if dests.repeat(job.dest) {
+            let previous = if job.repeated_dest {
                 fresh.0.clear();
                 publish_builds(&mut accepted, &mut published_into, &mut access);
                 current(job.dest)
@@ -14469,7 +14516,7 @@ mod cpu_overhaul_tests {
             !still_previous(m.get(&0x200).map(|s| &**s), None),
             "a newer writer stands"
         );
-        let mut dests = DestBatch::default();
+        let mut dests = DestBatch::new(3);
         assert!(!dests.repeat(0x100));
         assert!(!dests.repeat(0x200));
         assert!(dests.repeat(0x100));
@@ -16344,6 +16391,141 @@ mod static_piece_reuse_tests {
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIFactory4};
 
+    fn test_job(dest: u64) -> Job {
+        Job {
+            dest,
+            repeated_dest: false,
+            top: false,
+            flags: 0,
+            count: 1,
+            geometries: vec![D3D12_RAYTRACING_GEOMETRY_DESC::default()],
+            decodes: Vec::new(),
+            packed: Vec::new(),
+            kept: None,
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: Default::default(),
+            placement: super::Placement::Slab,
+            scratch: None,
+            posts: Vec::new(),
+            geom_sig: 0,
+            inputs: (0, 0),
+            content: None,
+            deferred_key: false,
+            static_sig: None,
+            alias: None,
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn repeated_destinations_follow_only_surviving_jobs() {
+        for count in [0, 1, 2, 15, 16, 17, 64, 4096] {
+            let mut seen = super::DestBatch::new(count);
+            let mut jobs: Vec<Job> = Vec::new();
+            for i in 0..count {
+                let period = if count <= 17 { 5 } else { 23 };
+                let dest = 0x10000 + ((i * 13) % period) as u64 * 256;
+                let prior = jobs.iter().any(|j| j.dest == dest);
+                assert_eq!(seen.contains(dest), prior);
+                // Reject a job after the read-only lookup, before accepting it.
+                if i % 11 == 2 {
+                    continue;
+                }
+                let mut j = test_job(dest);
+                j.repeated_dest = seen.repeat(dest);
+                assert_eq!(j.repeated_dest, prior);
+                jobs.push(j);
+            }
+            // Drop early writers in two stages as the sizing and scratch
+            // paths do, including a change from indexed to inline storage.
+            for keep in [32, 12] {
+                jobs.drain(..jobs.len().saturating_sub(keep));
+                super::DestBatch::refresh(&mut jobs);
+                for (i, j) in jobs.iter().enumerate() {
+                    let prior = jobs[..i].iter().any(|prev| prev.dest == j.dest);
+                    assert_eq!(j.repeated_dest, prior);
+                }
+            }
+        }
+    }
+
+    // Only the duplicate lookups, with Job's real stride. Keep builds, sizing
+    // and GPU work out of the timings. The update case assumes unchanged flags.
+    #[test]
+    #[ignore = "CPU microbenchmark, run in release with --nocapture"]
+    fn benchmark_rt_batch_destinations() {
+        use std::hint::black_box;
+
+        fn old(jobs: &mut [Job]) -> [usize; 3] {
+            let mut hits = [0; 3];
+            for (i, j) in jobs.iter().enumerate() {
+                hits[0] += jobs[..i].iter().any(|e| e.dest == j.dest) as usize;
+            }
+            for (i, j) in jobs.iter().enumerate() {
+                if j.flags & PERFORM_UPDATE != 0 {
+                    hits[1] += jobs[..i].iter().any(|e| e.dest == j.dest) as usize;
+                }
+            }
+            let mut seen = crate::host::FastSet::default();
+            for j in jobs {
+                hits[2] += !seen.insert(j.dest) as usize;
+            }
+            hits
+        }
+
+        fn indexed(jobs: &mut [Job]) -> [usize; 3] {
+            super::DestBatch::refresh(jobs);
+            let mut hits = [0; 3];
+            for j in jobs.iter() {
+                hits[0] += j.repeated_dest as usize;
+                if j.flags & PERFORM_UPDATE != 0 {
+                    hits[1] += j.repeated_dest as usize;
+                }
+            }
+            for j in jobs {
+                hits[2] += j.repeated_dest as usize;
+            }
+            hits
+        }
+
+        for n in [1, 8, 16, 17, 64, 256, 1024, 4096] {
+            for (flags, mixed) in [(0, false), (PERFORM_UPDATE, false), (PERFORM_UPDATE, true)] {
+                let mut jobs: Vec<_> = (0..n)
+                    .map(|i| {
+                        let slot = if mixed && i % 4 == 3 { i - 1 } else { i };
+                        let mut j = test_job(0x10000 + slot as u64 * 256);
+                        j.flags = flags;
+                        j
+                    })
+                    .collect();
+                assert_eq!(old(&mut jobs), indexed(&mut jobs));
+                let reps = (500_000usize / (n * n)).clamp(2, 10_000);
+                let mut samples = [[0; 11]; 2];
+                for round in 0..11 {
+                    for k in [round % 2, 1 - round % 2] {
+                        let run = if k == 0 { old } else { indexed };
+                        let start = std::time::Instant::now();
+                        for _ in 0..reps {
+                            black_box(run(black_box(&mut jobs)));
+                        }
+                        samples[k][round] = start.elapsed().as_nanos() / reps as u128;
+                    }
+                }
+                samples.iter_mut().for_each(|s| s.sort_unstable());
+                eprintln!(
+                    "destinations n={n} flags={flags} mixed={mixed} old_ns={} indexed_ns={}",
+                    samples[0][5], samples[1][5]
+                );
+            }
+        }
+    }
+
     fn warp_device_and_buffer() -> Option<(ID3D12Device, ID3D12Resource)> {
         // SAFETY: enumerates WARP software adapter and creates a 4 KiB buffer for unit testing.
         unsafe {
@@ -16704,32 +16886,11 @@ mod static_piece_reuse_tests {
 
         // `finalize_static_sig` rejects disabled switch, TLAS, non-empty `posts`, `ALLOW_UPDATE`, `PERFORM_UPDATE`.
         let mk_job = |top: bool, flags: u32, posts: Vec<u64>| Job {
-            dest: 0x5000,
             top,
             flags,
-            count: 1,
-            geometries: vec![D3D12_RAYTRACING_GEOMETRY_DESC::default()],
-            decodes: Vec::new(),
-            packed: Vec::new(),
-            kept: None,
-            positions: Vec::new(),
-            transforms: Vec::new(),
-            instances: None,
-            array: None,
-            info: Default::default(),
-            placement: super::Placement::Slab,
-            scratch: None,
             posts,
-            geom_sig: 0,
-            inputs: (0, 0),
-            content: None,
-            deferred_key: false,
             static_sig: Some(Arc::new(sig_a.clone())),
-            alias: None,
-            #[cfg(feature = "diagnostics")]
-            described: Vec::new(),
-            #[cfg(feature = "diagnostics")]
-            sources: Vec::new(),
+            ..test_job(0x5000)
         };
 
         let mut ok_job = mk_job(false, PREFER_FAST_TRACE | ALLOW_COMPACTION, Vec::new());
