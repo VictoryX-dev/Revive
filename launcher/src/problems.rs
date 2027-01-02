@@ -235,11 +235,12 @@ pub static FIXES: &[Fix] = &[
         key: "clamp_indirect",
         symptom: "Sanitize GPU indirect draw & dispatch counts (NVIDIA crash guard)",
         help: "Copies and sanitizes GPU ExecuteIndirect draw, mesh and counted dispatch arguments in device \
-               scratch memory so unfilled sentinel records cannot halt NVIDIA GPUs (0x887A0006). \"All \
-               dispatches\" also clamps single uncounted compute dispatches.",
+               scratch memory so unfilled sentinel records cannot halt NVIDIA GPUs (0x887A0006). Can cost a lot \
+               of frame rate, so it is off unless you turn it on. \"All dispatches\" also clamps single \
+               uncounted compute dispatches.",
         env: "REVIVE_CLAMP_INDIRECT",
         choices: &[("on", "1"), ("all dispatches", "all"), ("off", "0")],
-        default: "auto (NVIDIA on)",
+        default: "off",
         expert: true,
         rebuild: false,
     },
@@ -271,8 +272,8 @@ pub static FIXES: &[Fix] = &[
         help: "Caps each placed alias-pool D3D12 heap so fragmented WDDM video memory does not spill a single \
                multi-gigabyte heap into system RAM and collapse frame rate.",
         env: "REVIVE_ALIAS_HEAP_MAX_MB",
-        choices: &[("256 MB", "256"), ("off (single heap)", "0")],
-        default: "512 MB",
+        choices: &[("128 MB", "128"), ("256 MB", "256"), ("512 MB", "512"), ("off (single heap)", "0")],
+        default: "128 MB on NVIDIA up to 12 GB, 512 MB elsewhere",
         expert: true,
         rebuild: false,
     },

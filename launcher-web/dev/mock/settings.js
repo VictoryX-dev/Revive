@@ -55,6 +55,30 @@ const cats = [
   { name: 'In-game menu', icon: 'menu', about: 'The menu over the game (F10): its look and language.', main: [
     r('s:style', 'Menu look', 'ReVIve\'s look or the classic panel for the F10 menu.', { type: 'seg', value: 'new', options: [o('new', 'ReVIve'), o('classic', 'Classic')] }, { marks: marks(false, false, false) }),
   ], more: [], more_changed: 0 },
+  { name: 'Fixes & tweaks', icon: 'bandage', about: 'Corrects mistakes in the game\'s own missions. Each one is optional and off at first.', saves: true, main: [
+    r('s:fix_lost_lines', 'Restore lost lines', 'Spoken lines that never played are heard, and a few no longer repeat without end.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_mission_mixups', 'Clear mission mix-ups', 'In missions, orders meant for one person, car or lift no longer go to another.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_stuck_moments', 'Keep things moving', 'Trains run again after one mission, and a partner you call turns up.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_stunt_jumps', 'Keep stunt jumps on', 'Stunt jumps no longer stay off after one mission when you leave its car at the wrong moment.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_script_time', 'Steady mission timing', 'Button prompts, waits and reactions in missions last as long at a high frame rate as at 30 FPS.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_full_picks', 'Full random choice', 'Random picks of a line, a place or a move can also give the last one on their list.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_minigame_controls', 'Full minigame controls', 'The twin-stick arcade shooter also aims and fires straight up and down.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+  ], more: [
+    r('s:fix_hideout_talks', 'Talks at hideouts', 'At six hideouts the talk starts half the time; in the original game it never does. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_wanted_limit', 'Five stars after missions', 'After eight missions the wanted level stops at five stars again, not at six. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_unsure_timing', 'Steady timing in more places', 'More waits and steps last as long at a high frame rate as at 30 FPS. Some could become too slow.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_second_group', 'Player against both groups', 'In one encounter you are set against a second group too, not twice against the first. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_own_dispute', 'Everyone their own dispute', 'In one encounter with cars, the second and third person end by their own dispute, not the first one\'s. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_sleep_scene', 'Both ways to go to sleep', 'Going to sleep shows its other scene, the one with the alarm, half the time. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_soft_triggers', 'Easier breathing', 'Meditation accepts both triggers pressed most of the way, not only fully. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_tiring_prompt', 'Prompts that do not tire', 'In one fight challenge each button prompt starts as easy as the first. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_tv_call', 'Television after a call', 'The television comes on as soon as a phone call ends, not when the phone closes.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_water_level', 'All water levels', 'A water level chosen at random can also be the normal one, not only low or high. May be intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_third_mood', 'Third mood in talks', 'In story talks a third mood can come even when the two leads are not on good terms. Probably intended.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_hideout_remark', 'One more hideout remark', 'At one more hideout a general remark is heard half the time. The usual reminder can follow right after it.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_moved_furniture', 'Clear the old furniture', 'When the safehouse furniture is moved, the old set goes at once. Another set may then stay.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+    r('s:fix_middle_lift', 'Hold the middle lift', 'In one mission the middle lift waits when you leave your companion in it. Risky: it may stay open and stop the mission.', { type: 'toggle', value: false }, { marks: marks(false, false, true) }),
+  ], more_changed: 0 },
   { name: 'Launcher & look', icon: 'window', about: 'What this launcher does at the start of the game, and how it looks.', main: [
     r('o:intro', 'Play the intro video', 'Off goes straight to the game.', { type: 'toggle', value: false }),
     r('o:trainer', 'Controller in mod menus', 'Mod menus get controller support. On by default.', { type: 'toggle', value: true }),
@@ -199,7 +223,7 @@ export default {
     const x = find(key);
     if (x) {
       if (key === 's:ds_speaker_volume') Object.assign(x, speakerVolume(value));
-      else if (x.control.type === 'toggle') x.control.value = value === 'true';
+      else if (x.control.type === 'toggle') x.control.value = value === 'true' || value === '1';
       else x.control.value = value;
       if (key === 'o:plain_background') shellState.plain_background = value === 'true';
       if ((key.startsWith('g:') || key.startsWith('s:')) && !x.marks.unsaved) { x.marks.unsaved = true; shellState.unsaved += 1; }
@@ -242,4 +266,7 @@ export default {
   reset_all_settings: (_, m) => { m.toast('Every setting is back to its default. Press Save to write the game settings.'); return view(); },
   export_settings: (_, m) => { m.toast('Settings exported to C:\\Users\\u\\revive-settings.toml.'); return view(); },
   import_settings: () => view(),
+  saves_backup_zip: (_, m) => m.toast('Saves backed up to C:\\Users\\u\\SaveGameBackup-2027-01-31-20-15-09.zip.'),
+  saves_pick_zip: () => ({ path: 'C:\\Users\\u\\SaveGameBackup-2027-01-31-20-15-09.zip', name: 'SaveGameBackup-2027-01-31-20-15-09.zip', files: 62, size: '4.5 MB' }),
+  saves_restore_zip: (_, m) => m.toast('Saves restored. The ones they replaced are in Tools, under the save backups.'),
 };

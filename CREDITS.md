@@ -129,6 +129,15 @@ identify the controller, renderer and launcher work adapted here.
     carry float bits as `f32` joins, which drops the bitcasts on a loop's edges
     (`retype_float_phis`; a join that takes a signalling-NaN constant or is read as an
     integer stays `i32`).
+- **From Tequila v1.1.0** (commit 156812b6; GPL-3.0-or-later; parts of it from VODKA v0.9.0 and
+  larp-more-better, as its own credits say), all on NVIDIA cards only and with no switch back:
+  uploads in a list ahead of the frame's own instead of on the copy queue
+  (`host.rs` `uploads_ahead`); ray tracing builds side by side on scratch of their own, with
+  waits between them that name what they wait for (`rt_nvidia.rs`); the driver's command memory
+  taken before the title starts (`allocators.rs` `take_memory_ahead`) and its background shader
+  compiles ended then; what Streamline's frame generation is given and when it starts afresh
+  (`slfg/handover.rs`); and per-program shader profiles
+  (`vx-shader/src/emit/by_hash/nvidia_profiles.rs`).
 
 ## Fixes from jaxe
 
@@ -490,6 +499,7 @@ identify the controller, renderer and launcher work adapted here.
 | **fast-bcpack**, https://github.com/SergeAx/fast-bcpack, by **Sergey Aksenov** (`@SergeAx`, `skuza-oss/vodka#470`) | MIT OR Apache-2.0 | AVX2/scalar BCPack BC1–BC7 texture decompression (`runtime/crates/vx-formats/src/bcpack.rs`). |
 | **NVIDIA Image Scaling (NIS)** | MIT | `runtime/crates/vx-gpu/src/nis` (licence in the folder). |
 | **AMD FidelityFX SDK**, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | MIT (API); AMD's licence (DLLs) | The API larp calls; the signed DLLs ship only in release packages. |
+| **MFG Unlocker**, https://github.com/dashdogy/MFG-Unlocker, by **dashdogy** | MIT | Nothing in the source. The external mod that lets DLSS frame generation run on RTX 20 and RTX 30 cards; the launcher can download its v1.8.2 release, with NVIDIA Streamline v2.14.16 (MIT). Neither is bundled. |
 | Rust crates | see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Dependencies of the runtime and the launcher. |
 
 ## Ideas from victory-bogdy
@@ -610,8 +620,9 @@ retains its attribution comment):
   native SSE2 thunk patching and decoded instruction cache on Intel CPUs
   (`REVIVE_PATCH_INSERTQ`, `REVIVE_INSN_CACHE`), parallel EcoQoS-exempt descriptor heap pass
   (`9837a4c`, `REVIVE_PARALLEL_HEAP_PASS`, adapted with normal thread priority and
-  golden-ratio chunk striding), and 256-byte padded D3D12 phone-photo readback row-pitch
-  correction (`5caa26f`).
+  golden-ratio chunk striding), 256-byte padded D3D12 phone-photo readback row-pitch
+  correction (`5caa26f`), and the idea of depth and motion vector copies that take turns for
+  Streamline's frame generation (`35e9f0df`; written anew).
 - **larp-more-better** (`https://github.com/larp-more-better/larp-more-better`,
   GPL-3.0-or-later): full-resolution RT water reflection temporal resolve indirect record
   recovery (`draw/water.rs`) and `256×` `DepthBias` scaling for `D16_UNORM_S8_UINT` hosted as
@@ -631,6 +642,8 @@ retains its attribution comment):
   MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc.), and two lossless DXIL bitcode
   passes in `vx-shader` (`REVIVE_HOIST_BRANCH_READS` single-predecessor diamond pure read-only
   load hoisting and `REVIVE_ONE_LANE_ATOMICS` wave-coalesced 1-increment UAV counter atomics).
+  Its v3.2.0 mission script fixes are ported to `runtime/apps/victory/src/script_fixes.rs` and
+  `script_fixes/` (`REVIVE_FIX_*`, off by default).
 - **AMD FidelityFX SDK v2.4.0 (`ffx_denoiser.h` v1.2.1)**
   (`https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`, MIT License, Copyright (c)
   2024–2025 Advanced Micro Devices, Inc.): C ABI descriptor layouts, surface format codes, and

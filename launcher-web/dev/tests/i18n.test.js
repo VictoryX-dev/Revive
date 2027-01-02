@@ -65,7 +65,7 @@ const tests = {
     eq(calls.find(([c]) => c === 'apply_profile')[1], { name: 'Quality' });
   },
   async 'the row in Settings and the one in the top bar are the same choice'() {
-    $('[data-key="cat-7"]').click();
+    $('[data-key="cat-8"]').click();
     const row = await until(() => $('[data-row="web:language"] .select > button'), 'the row');
     row.click();
     $$('.select-menu button').find((b) => b.textContent === 'Deutsch').click();

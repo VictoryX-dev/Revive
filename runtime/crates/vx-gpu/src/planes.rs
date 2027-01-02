@@ -376,6 +376,22 @@ impl Layer {
     }
 }
 
+/// Draws into `cover`, a render target of one channel, how much of what is under
+/// it `plane` hides, by its alpha as [`record`] lays it over a picture of `size`:
+/// for Streamline's frame generation (`crate::slfg`). Over what `cover` holds.
+pub(crate) fn record_cover(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    cover: &ID3D12Resource,
+    size: [u32; 2],
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    /// A view that reads its texture's alpha in all four channels.
+    const ALPHA_ALONE: u32 = 3 | 3 << 3 | 3 << 6 | 3 << 9 | 1 << 12;
+    record_as(host, list, cover, size, DXGI_FORMAT_R8_UNORM, plane, viewed, Layer::Overlay, ALPHA_ALONE)
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -386,6 +402,22 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     layer: Layer,
 ) -> bool {
+    record_as(host, list, back, size, format, plane, viewed, layer, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+}
+
+/// [`record`], with the channels of `plane` read as `mapping` says.
+#[allow(clippy::too_many_arguments)]
+fn record_as(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    layer: Layer,
+    mapping: u32,
+) -> bool {
     let blend = layer == Layer::Overlay;
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -393,7 +425,7 @@ pub(crate) fn record(
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: mapping,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
@@ -410,7 +442,8 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
+        // (How much a plane covers is no colour to be encoded for the display.)
+        let hdr = crate::hdr::hdr_active() && format != DXGI_FORMAT_R8_UNORM;
         let exposure_mul = layer.exposure(exposure_ev());
         let linear = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let paper_white = if linear { crate::hdr::linear_ui_white() } else { crate::hdr::paper_white() };

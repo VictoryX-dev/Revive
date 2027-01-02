@@ -502,6 +502,22 @@ pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Res
     });
 }
 
+/// Whether a texture the title released waits for [`released`]'s thread.
+pub(crate) fn released_waits() -> bool {
+    !RELEASED.lock().is_empty()
+}
+
+/// Does at once what [`released`]'s thread does within two seconds: until then each texture it is to let go
+/// of holds the alias pool's heap it is placed in (`crate::poolheap`). No submission in flight may read the
+/// slots. How many textures.
+pub(crate) fn let_go_released_now() -> usize {
+    let gone = std::mem::take(&mut *RELEASED.lock());
+    if !gone.is_empty() {
+        let _ = let_go_released(&gone);
+    }
+    gone.len()
+}
+
 /// Makes null the host slots of every shader heap that show one of `gone`; how many.
 fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]) -> u32 {
     use windows::core::Interface;

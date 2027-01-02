@@ -838,9 +838,10 @@ fn in_grace(until_ms: u64, now_ms: u64) -> bool {
 /// title's resources share pages (`crate::poolheap`), as far as is known
 /// now: on a UMA host, on a card whose budget is under [`share_under`], and
 /// from the first placement of the pool whose members need it
-/// ([`share_pool_of`]). `REVIVE_ALIAS_SHARE=1` or `0` (also
-/// `true`/`on`/`yes` or `false`/`off`/`no`) says it for the run, whatever the
-/// card. Ported from `larpcity/larp#6272` (GPL-3.0-or-later).
+/// ([`share_pool_of`]); not on the NVIDIA cards of [`keeps_targets_apart`].
+/// `REVIVE_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or
+/// `false`/`off`/`no`) says it for the run, whatever the card. Ported from
+/// `larpcity/larp#6272` (GPL-3.0-or-later).
 pub(crate) fn share_pool() -> bool {
     share_pool_why().is_some()
 }
@@ -893,7 +894,17 @@ fn by_card() -> Option<&'static str> {
     } else {
         0
     };
-    let decision = share_decision(asked, uma_opt, legacy_uma, effective, budget, crate::host::on_wine())?;
+    let wine = crate::host::on_wine();
+    let mut decision = share_decision(asked, uma_opt, legacy_uma, effective, budget, wine)?;
+    if let ShareSource::Budget { budget, .. } = decision.source
+        && decision.share
+        && keeps_targets_apart(true, budget, wine)
+        // Without the host, which card it is is not known yet: undecided.
+        && keeps_targets_apart(crate::host::host()?.is_discrete_nvidia(), budget, wine)
+    {
+        let _ = TARGETS_APART.set(());
+        decision.share = false;
+    }
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::Override => tracing::info!(
@@ -947,6 +958,7 @@ fn by_card() -> Option<&'static str> {
 pub(crate) fn may_share_by_need() -> bool {
     static DISCRETE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     share_asked().is_none()
+        && TARGETS_APART.get().is_none()
         && figures().is_some()
         && !crate::host::on_wine()
         && !crate::host::uma_opt()
@@ -969,6 +981,22 @@ pub(crate) fn share_pool_of(own: u64, figures: Option<Figures>) -> Option<&'stat
 }
 
 static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Set once [`by_card`] found a card of [`keeps_targets_apart`]: it does not
+/// share by need either, later in the run.
+static TARGETS_APART: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Whether a card's render targets keep memory of their own though its budget
+/// is under [`SHARE_UNDER`]: discrete NVIDIA cards of 11 and 12 GB (a budget
+/// of 10 GiB or more) on native Windows. On an RTX 3080 Ti shared targets
+/// brought out a violet, blue or green tint and black patches; the same place
+/// was clean without sharing.
+/// Smaller cards have no room for it and share as ever. The limit of 10 GiB
+/// is the one of neon-agi/tequila and skuza-oss/vodka (GPL-3.0-or-later).
+fn keeps_targets_apart(discrete_nvidia: bool, budget: u64, wine: bool) -> bool {
+    const FROM: u64 = 10 << 30;
+    discrete_nvidia && !wine && (FROM..SHARE_UNDER).contains(&budget)
+}
 
 fn shares_by_need(by_need: bool, f: Figures, own: u64) -> Option<&'static str> {
     if !by_need || f.budget == 0 || f.budget >= SHARE_BY_NEED_UNDER {
@@ -1285,7 +1313,7 @@ mod tests {
         BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, DEFAULT_WATERMARK_PCT, Figures, LOWER_FRAMES, MOST_PRESSURE,
         Pressure, RAISE_FRAMES, RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on,
         parse_place_at_reset, parse_place_percent, parse_watermark_pct, place_limit, reserve_for, reserve_placement,
-        sample, share_decision, shares_by_need, uma_budget_cap, uma_figures,
+        keeps_targets_apart, sample, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::Release};
@@ -1759,6 +1787,18 @@ mod tests {
         assert!(!share_decision(None, false, false, 0, Some(15 * GB), false).unwrap().share);
         // a UMA host out of scope (Intel, APU under Wine) shares as ever
         assert!(share_decision(None, false, true, 0, None, false).unwrap().share);
+    }
+
+    #[test]
+    fn only_nvidia_cards_of_11_and_12_gb_keep_their_targets_apart() {
+        for budget in [10 * GB, 11_316 * MB, 12 * GB - 1] {
+            assert!(keeps_targets_apart(true, budget, false));
+            assert!(!keeps_targets_apart(false, budget, false), "AMD and Intel as ever");
+            assert!(!keeps_targets_apart(true, budget, true), "Wine as ever");
+        }
+        for budget in [7_200 * MB, 9_400 * MB, 10 * GB - 1, 12 * GB, 15 * GB, 23 * GB] {
+            assert!(!keeps_targets_apart(true, budget, false));
+        }
     }
 
     #[test]

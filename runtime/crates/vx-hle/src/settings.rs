@@ -235,6 +235,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     } else {
         vx_core::env::var(var).ok()?
     };
+    // Blank or `auto` leaves the model to the settings file.
+    if matches!(s.target, Target::DlssModel | Target::RrModel)
+        && (text.trim().is_empty() || text.trim().eq_ignore_ascii_case("auto"))
+    {
+        return None;
+    }
     let value = match s.target {
         // One of the option's own values, by its text (as `settings.ini`
         // takes it), or a part of the output's size.
@@ -306,6 +312,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // A letter or NGX's number, also of a model the option does not offer.
+        Target::DlssModel => vx_gpu::dlss::named_preset(&text).map(f64::from),
+        Target::RrModel => vx_gpu::rr::named_preset(&text).map(f64::from),
         Target::NvapiCvv | Target::BouncedLight | Target::RayReconstruction | Target::RayRegeneration | Target::HeatMirage => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
@@ -358,6 +367,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => vx_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::BouncedLight => vx_gpu::bounced_light::ask(value.map(|v| v >= 0.5)),
         Target::RayReconstruction => vx_gpu::rr::ask(value.map(|v| v >= 0.5)),
+        Target::DlssModel => vx_gpu::dlss::ask_preset(value.map(|v| v as u32)),
+        Target::RrModel => vx_gpu::rr::ask_preset(value.map(|v| v as u32)),
         Target::RayRegeneration => vx_gpu::native_denoiser::ask_ffx(value.map(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::HeatMirage => crate::heatmirage::set(value.map(|v| v >= 0.5)),
@@ -401,6 +412,17 @@ fn display_choice(target: Target, text: &str) -> String {
     key.map_or_else(|| text.to_owned(), |k| vx_core::i18n::text(k).to_owned())
 }
 
+/// Whether the menu shows an option: Ray Reconstruction, where the card has it, only while DLSS
+/// upscales, and a DLSS model only while what it is for is in use.
+fn shown(def: &Setting) -> bool {
+    match def.target {
+        Target::DlssModel => vx_gpu::dlss::in_use(),
+        Target::RrModel => vx_gpu::rr::model_choosable(),
+        Target::RayReconstruction => vx_gpu::rr::choosable(),
+        _ => true,
+    }
+}
+
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
@@ -418,6 +440,7 @@ fn ours_status(target: Target) -> String {
         Target::BouncedLight => vx_gpu::bounced_light::status(),
         Target::RayReconstruction => vx_gpu::rr::status(),
         Target::RayRegeneration => vx_gpu::native_denoiser::ffx_status(),
+        Target::DlssModel | Target::RrModel => String::new(),
         Target::Language | Target::FirstPerson | Target::HeatMirage | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -934,6 +957,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::BouncedLight
             | Target::RayReconstruction
+            | Target::DlssModel
+            | Target::RrModel
             | Target::RayRegeneration
             | Target::FirstPerson
             | Target::HeatMirage
@@ -985,6 +1010,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::BouncedLight
             | Target::RayReconstruction
+            | Target::DlssModel
+            | Target::RrModel
             | Target::RayRegeneration
             | Target::FirstPerson
             | Target::HeatMirage

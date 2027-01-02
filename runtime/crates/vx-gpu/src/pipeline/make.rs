@@ -52,6 +52,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::affinity;
+use crate::overlay::task::{Done, Task};
+use crate::overlay::time_left::{Shown, TimeLeft};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -60,6 +62,8 @@ use super::split::{self, Step};
 #[path = "make/prepare.rs"]
 mod prepare;
 pub use prepare::prepare_known;
+#[path = "make/work.rs"]
+mod work;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -101,6 +105,9 @@ pub(crate) struct Pending {
     given_up: AtomicBool,
     /// Whether this pipeline's current queue membership is counted in [`HOLD_WAITING`].
     counts_for_hold: AtomicBool,
+    /// Its share of the work before play ([`work`]), until it is made, and whether that was counted: once.
+    work: AtomicU64,
+    planned: AtomicBool,
     /// Handed to the lane made in play ([`defer_to_play`]): once.
     play_listed: AtomicBool,
     /// A worker took it from that lane ([`Queue::pop_play`]) and has not
@@ -165,6 +172,8 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             given_up: AtomicBool::new(false),
             counts_for_hold: AtomicBool::new(false),
+            work: AtomicU64::new(0),
+            planned: AtomicBool::new(false),
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
             foreseen: AtomicBool::new(false),
@@ -193,6 +202,8 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             given_up: AtomicBool::new(false),
             counts_for_hold: AtomicBool::new(false),
+            work: AtomicU64::new(0),
+            planned: AtomicBool::new(false),
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
             foreseen: AtomicBool::new(false),
@@ -2520,10 +2531,13 @@ fn listed() {
         let pretranslate_began = Instant::now();
         let mut seen_shaders: FxHashSet<usize> = FxHashSet::default();
         let mut pretranslated = 0usize;
+        // All of it at once: the time left is not one of the chunks so far.
+        hold_compute.iter().for_each(work::plan);
         for chunk in hold_compute.chunks(PRETRANSLATE_CHUNK) {
             pretranslated += pretranslate_chunk_shaders(chunk, &mut seen_shaders, pretranslate_threads);
             for p in chunk {
                 queue(p);
+                work::unplan(p);
             }
         }
         if pretranslated > 0 {
@@ -2640,6 +2654,12 @@ pub(crate) fn world_built() -> bool {
     PHASES_DONE.load(Ordering::Relaxed) || !PHASES_HOOKED.load(Ordering::Relaxed)
 }
 
+/// Whether the title is held at its menu or loads its world, not in play: a
+/// first start makes the world's pipelines only then ([`listed`]).
+fn before_play() -> bool {
+    HOLD.load(Ordering::Relaxed) || !world_built()
+}
+
 /// With pipelines waiting and none made for this long, the title is held for
 /// them no more ([`progress`], [`wait_until_all_made`]): prevents an infinite
 /// hang at the menu if a worker stalls.
@@ -2694,6 +2714,7 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// One left the queue made.
 fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    work::done(p);
     if p.counts_for_hold.swap(false, Ordering::AcqRel) {
         HOLD_WAITING.fetch_sub(1, Ordering::Relaxed);
     }
@@ -2727,10 +2748,11 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("vx-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
-        let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-        let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut task = Task::new();
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, Option<Shown>)> = None;
+        let mut time_left = TimeLeft::new();
+        let mut said = Shown::Estimating;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
@@ -2789,9 +2811,11 @@ fn progress() {
             };
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
-            let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
-            let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            // One passed over at the menu has its entry on disk: a cached one too.
+            let cached =
+                super::blobs::LOADED.load(Ordering::Relaxed) + super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+            let compiled = super::blobs::MADE.load(Ordering::Relaxed);
+            let loading_cache = task.loading(Instant::now(), Done { cached, compiled });
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 let settle = if LISTED_COUNT.load(Ordering::Relaxed) > 0 {
@@ -2839,8 +2863,9 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
-                    batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-                    batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    // The next batch has a task and a pace of its own.
+                    task = Task::new();
+                    (time_left, said) = (TimeLeft::new(), Shown::Estimating);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -2849,9 +2874,16 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                let panel = progress_panel(made, of, loading_cache);
+            // Not told in play, once the title's world is built.
+            let (work_done, work_left) = work::counts();
+            let left = before_play().then(|| time_left.update(Instant::now(), work_done, work_left));
+            if let Some(now) = left.filter(|&now| now != said) {
+                said = now;
+                tracing::info!(made, of, work_done, work_left, time_left = ?now, "pipelines: the time left shown");
+            }
+            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache, left)) {
+                shown = Some((made, of, loading_cache, left));
+                let panel = progress_panel(made, of, loading_cache, left);
                 // In ReVIve's look where the skin paints it (this thread is not the present's).
                 match crate::overlay::corner_skin().and_then(|skin| skin(&panel, crate::overlay::corner_scale_now())) {
                     Some(picture) => crate::overlay::show_picture_at_top(std::sync::Arc::new(picture)),
@@ -2867,9 +2899,10 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it, the panel widened
-/// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+/// The progress panel: the count, a bar under it and, before play,
+/// the time left in the middle under the bar, the panel widened for a
+/// title longer than the English one ([`crate::overlay::Panel::fit`]).
+fn progress_panel(made: u64, of: u64, loading_cache: bool, left: Option<Shown>) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
@@ -2881,7 +2914,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     let percent = if of == 0 { 100 } else { made * 100 / of };
     let title_upper = title.to_uppercase();
     let title_w = vx_core::i18n::display_width(&title_upper) as u16;
-    Panel {
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
@@ -2900,8 +2933,11 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
             },
             Row { band: Band::Meter { parts: vec![(filled, crate::overlay::brand::skin().accent)], mark: None, thick: 4 }, spans: Vec::new() },
         ],
+    };
+    if let Some(left) = left {
+        panel.rows.push(Row { band: Band::Centred, spans: vec![Span { column: 0, text: left.text(), tone: Tone::Dim }] });
     }
-    .fit(COLUMNS)
+    panel.fit(COLUMNS)
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -3208,6 +3244,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let background = is_background_tier(p, priority);
+    if !background {
+        work::plan(p);
+    }
     let mut queue = QUEUE.lock();
     if let Some(new) = queue.push_in_lane(p, priority, background) {
         if new {

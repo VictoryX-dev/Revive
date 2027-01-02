@@ -508,6 +508,19 @@ impl OptProfile {
 
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
+/// What takes the place of [`PROFILES`] on NVIDIA cards with 32-lane waves.
+const NVIDIA_PROFILES: &[(u64, OptProfile)] = include!("by_hash/nvidia_profiles.rs");
+
+/// The built-in profile of program `h`, on an NVIDIA card with 32-lane waves (`nvidia`) or not.
+fn builtin_profile(h: u64, nvidia: bool) -> OptProfile {
+    let of = |table: &[(u64, OptProfile)]| table.iter().find(|e| e.0 == h).map(|e| e.1);
+    nvidia
+        .then(|| of(NVIDIA_PROFILES))
+        .flatten()
+        .or_else(|| of(PROFILES))
+        .unwrap_or_default()
+}
+
 /// Whether `hash` has an explicit per-shader `OptProfile` pin in
 /// `by_hash/profiles.rs` (including `NoHoist*`, `*Remat*`, and `Standard`
 /// hot-loop register-pressure guards).
@@ -525,10 +538,7 @@ impl EnvProfiles {
         if let Some(profile) = self.map.get(&h).copied().or(self.wildcard) {
             return profile;
         }
-        PROFILES
-            .iter()
-            .find(|e| e.0 == h)
-            .map_or(OptProfile::Auto, |e| e.1)
+        builtin_profile(h, super::host_nvidia() && super::host_uses_wave32())
     }
 
     fn digest(&self) -> [u8; 32] {
@@ -1172,10 +1182,14 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
+            (
+                "NVIDIA_PROFILES",
+                NVIDIA_PROFILES.iter().map(|e| e.0).collect(),
+            ),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
@@ -1328,6 +1342,25 @@ mod tests {
         let env = parse_profile_spec(&format!("{pinned:016x}=auto, *=agg"));
         assert_eq!(env.resolve(pinned), OptProfile::Auto);
         assert_eq!(env.resolve(1), OptProfile::Aggressive);
+    }
+
+    #[test]
+    fn nvidia_profiles_take_the_place_of_the_others_on_nvidia_only() {
+        for &(h, profile) in NVIDIA_PROFILES {
+            assert_eq!(builtin_profile(h, true), profile);
+            let others = PROFILES
+                .iter()
+                .find(|e| e.0 == h)
+                .map_or(OptProfile::Auto, |e| e.1);
+            assert_eq!(builtin_profile(h, false), others);
+            assert_ne!(profile, others, "{h:016x}: no entry of its own needed");
+        }
+        for &(h, profile) in PROFILES
+            .iter()
+            .filter(|e| NVIDIA_PROFILES.iter().all(|n| n.0 != e.0))
+        {
+            assert_eq!(builtin_profile(h, true), profile);
+        }
     }
 
     #[test]

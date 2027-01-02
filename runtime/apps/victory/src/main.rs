@@ -27,6 +27,7 @@ mod pipe_relay;
 mod poolfull;
 mod record_room;
 mod run;
+mod script_fixes;
 mod shader;
 mod shader_pack;
 mod spinfix;

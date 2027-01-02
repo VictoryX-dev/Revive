@@ -256,6 +256,85 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
     Ok(pooled)
 }
 
+/// Lists whose command memory NVIDIA's driver takes before the title starts,
+/// by the RAM that is free then, 0.2 MiB each: those of every frame on its way
+/// hold theirs, 1,870 at the most on a quiet street, and a fight has more.
+fn lists_ahead(free_ram: Option<u64>) -> u32 {
+    match free_ram.map_or(0, |free| free >> 30) {
+        0..12 => 0,
+        12..24 => 800,
+        _ => 3_000,
+    }
+}
+
+/// The lists [`take_memory_ahead`] opens on each of its allocators.
+const AHEAD_EACH: u32 = 5;
+
+/// NVIDIA cards only (the caller, `crate::host::ready_for_play`, sees to it).
+///
+/// NVIDIA's driver has one pool of command memory for all allocators, in the
+/// PC's memory: it asks the graphics kernel for 1 MiB more, enough for five
+/// lists, whenever a list is opened and nothing is free in it, gets an
+/// allocator's share back at its reset, and gives none of it up (measured by
+/// Tequila on 621.14). So each time a scene had more lists on their way than
+/// any before, a thread that recorded one waited for the kernel, up to 60 ms
+/// while playing. Here, on a thread of its own before the title starts, as many
+/// lists are open at once as a heavy scene has, and the driver has their memory
+/// from then on. Not under Wine, whose driver keeps its memory another way.
+///
+/// Ported from Tequila 1.1.0's `allocators.rs` (`prewarm`, GPL-3.0-or-later).
+pub(crate) fn take_memory_ahead() {
+    let lists = lists_ahead(crate::host::available_physical_ram());
+    if lists == 0 || crate::host::on_wine() {
+        return;
+    }
+    let work = move || {
+        let Some(host) = crate::host::host() else { return };
+        let start = std::time::Instant::now();
+        // SAFETY: objects of this thread's own. No list is ever sent, and each
+        // is closed before its allocator takes the next one or is reset.
+        let made = unsafe {
+            (|| -> windows::core::Result<u32> {
+                let kind = KINDS[DIRECT];
+                let first: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &first, None)?;
+                list.Close()?;
+                let mut held = vec![first];
+                let mut opened = 0;
+                while opened < lists {
+                    let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                    for _ in 0..AHEAD_EACH {
+                        list.Reset(&allocator, None)?;
+                        list.Close()?;
+                    }
+                    opened += AHEAD_EACH;
+                    held.push(allocator);
+                }
+                held.iter().try_for_each(|a| a.Reset())?;
+                Ok(opened)
+            })()
+        };
+        match made {
+            Ok(lists) => tracing::info!(
+                lists,
+                ms = start.elapsed().as_millis() as u64,
+                "command memory: the driver has it for this many lists ahead"
+            ),
+            Err(error) => tracing::info!(%error, "command memory: none ahead"),
+        }
+    };
+    let _ = std::thread::Builder::new().name("vx-command-memory".into()).spawn(work);
+}
+
+#[cfg(test)]
+#[test]
+fn command_memory_ahead_goes_by_the_free_ram() {
+    assert_eq!(lists_ahead(None), 0);
+    assert_eq!(lists_ahead(Some(11 << 30)), 0);
+    assert_eq!(lists_ahead(Some(12 << 30)), 800);
+    assert_eq!(lists_ahead(Some(24 << 30)), 3_000);
+}
+
 /// Opens the closed list `list`, of `kind`, for recording on one of this
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.

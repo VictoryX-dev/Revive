@@ -117,7 +117,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction", "ray_regeneration", "+mip_bias", "+fsr_version"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_model", "upscaler_sharpening", "ray_reconstruction", "rr_model", "ray_regeneration", "+mip_bias", "+fsr_version"]),
             ("look.section.detail", &["taa", "+native_taa", "texture_detail", "heat_mirage", "bounced_light_fix", "+mesh_count", "+graphics_preset"]),
         ],
     ),
@@ -201,7 +201,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            super::shown(s.opts[o].def).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
@@ -2101,7 +2101,7 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
             Band::Bars(_) => 44.0 * u,
             Band::Rule => 9.0 * u,
             Band::Meter { thick, .. } => (f32::from(thick) + 5.0) * u,
-            Band::Plain | Band::Selected => 22.0 * u,
+            Band::Plain | Band::Selected | Band::Centred => 22.0 * u,
         })
         .collect();
     let height = (heights.iter().sum::<f32>() + pad / 2.0).round();
@@ -2198,6 +2198,13 @@ pub(super) fn paint_panel(panel: &vx_gpu::overlay::Panel, scale: f32) -> Option<
                 if let Some(m) = mark {
                     let x = left + f32::from(*m) / 65535.0 * track;
                     c.rect(x, y, x + 1.5 * u, y + rh, white(), 1.0, true);
+                }
+            }
+            Band::Centred => {
+                for s in &row.spans {
+                    let f = body(14.0);
+                    let tw = c.width(&s.text, f);
+                    c.text((left + right - tw) / 2.0, mid, &s.text, f, colour(s.tone));
                 }
             }
             Band::Plain | Band::Selected => {
@@ -2435,6 +2442,22 @@ mod tests {
         out
     }
 
+    /// The time left stands in the middle of the progress panel, and no language's runs out of it.
+    #[test]
+    fn a_centred_row_is_in_the_middle() {
+        use vx_gpu::overlay::{Band, Panel, Row, Span, Tone};
+        for text in ["About 6 min left", "Tiempo restante: unos 100 min", "剩余不到 1 分钟"] {
+            let row = |spans| Row { band: Band::Centred, spans };
+            let paint = |spans| paint_panel(&Panel { columns: 40, rows: vec![row(spans)] }, 1.5).expect("painted");
+            let (w, _, empty) = paint(Vec::new());
+            let (_, _, full) = paint(vec![Span { column: 0, text: text.into(), tone: Tone::Dim }]);
+            let inked: Vec<usize> = (0..full.len()).filter(|&i| full[i] != empty[i]).map(|i| i % w as usize).collect();
+            let (first, last) = (*inked.iter().min().expect("ink"), *inked.iter().max().unwrap());
+            let (left, right) = (first as i32, w as i32 - 1 - last as i32);
+            assert!((left - right).abs() <= 6 && left > 20, "{text}: {left} px left of it, {right} px right");
+        }
+    }
+
     /// PNG pictures of the menu over a bright and a dark frame (a tab with a row picked, the
     /// list of a row's values open, the reset question) and of the pipelines' progress panel,
     /// written where `REVIVE_MENU_PREVIEWS` says (nothing is written without it).
@@ -2471,6 +2494,7 @@ mod tests {
                 },
                 Row { band: Band::Plain, spans: vec![span(0, "42%", Tone::Heading), span(27, "37470 / 89215", Tone::Value)] },
                 Row { band: Band::Meter { parts: vec![(27525, skin().accent)], mark: None, thick: 4 }, spans: Vec::new() },
+                Row { band: Band::Centred, spans: vec![span(0, "About 6 min left", Tone::Dim)] },
             ],
         };
         let (pw, ph, px) = paint_panel(&progress, 1.0).expect("painted");

@@ -49,6 +49,13 @@ pub struct GpuInfo {
     pub uma: bool,
 }
 
+impl GpuInfo {
+    /// An NVIDIA RTX card: the ones DLSS runs on (a GTX has no cores for it).
+    pub fn is_rtx(&self) -> bool {
+        self.vendor_id == VENDOR_NVIDIA && self.name.to_ascii_lowercase().contains("rtx")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuFamily {
     AmdRdna4,

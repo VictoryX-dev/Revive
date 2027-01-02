@@ -484,6 +484,10 @@ pub fn run(
         // SAFETY: as above.
         unsafe { crate::batch_list_fill::install(&hash, image.base(), size) };
     }
+    // Mistakes of the title's own mission scripts (`REVIVE_FIX_*`, all off by default),
+    // before the title loads a script.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::script_fixes::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Direct 1:1 mouse camera (`REVIVE_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };
@@ -497,6 +501,8 @@ pub fn run(
     // The title's thread priorities retuned (`REVIVE_TITLE_PRIO=lmb`, off by
     // default), on the known build only.
     vx_hle::modules::placement::title_prio::install(&hash, image.base());
+    // NVIDIA cards: the driver's command memory taken ahead, its background work ended.
+    vx_gpu::ready_for_play();
     // The render thread's fence poll asleep on the fence instead of spinning
     // `Sleep(0)` (`REVIVE_FENCE_POLL_SLEEP`, on by default; `0` leaves `Sleep(0)`);
     // every byte is compared first.
@@ -1226,6 +1232,15 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             unsafe { std::env::set_var(var, to) };
             vx_hle::settings::set_by_menu(var);
             println!("settings       menu: {var}={to}");
+        }
+    }
+    // The mission fixes: each off unless the menu's file has it on.
+    for (key, var) in crate::script_fixes::FIXES {
+        if std::env::var_os(var).is_none() && value(key).as_deref() == Some("1") {
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(var, "1") };
+            vx_hle::settings::set_by_menu(var);
+            println!("settings       menu: {var}=1");
         }
     }
     hud_from_menu(&value);

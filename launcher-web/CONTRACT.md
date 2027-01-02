@@ -16,7 +16,10 @@ SDKs (NVIDIA DLSS 4, Intel XeSS 3, AMD FidelityFX 2.4.0, AMD AGS 6.3.1, Microsof
 1.620.2, SDL3 3.4.22) and pinned Microsoft DirectXShaderCompiler `1.8.2502` are downloaded only on
 explicit user click (`src/sdk_install.rs`, `src/preparation.rs`), verified against pinned FIPS 180-4
 SHA-256 digests before atomic installation into `<runtime_dir>\<subdir>` or
-`%LOCALAPPDATA%\ReVIve\sdk\{dlss,xess,fidelityfx,ags,dxc}`.
+`%LOCALAPPDATA%\ReVIve\sdk\{dlss,xess,fidelityfx,ags,dxc}`. On NVIDIA RTX 20 and RTX 30 cards only,
+Settings (Upscaling & frames) also offers MFG Unlocker v1.8.2 (MIT, an unofficial third-party mod) with NVIDIA
+Streamline v2.14.16 (MIT), from their own GitHub releases and with the same checks, into
+`<runtime_dir>\mfg` and `<runtime_dir>\streamline`. Nothing of them is bundled.
 
 ## Design system: Nordic Slate & Cherry
 

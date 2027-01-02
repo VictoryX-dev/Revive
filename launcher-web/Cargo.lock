@@ -2440,6 +2440,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "blake3",
+ "flate2",
  "image",
  "rfd",
  "serde",

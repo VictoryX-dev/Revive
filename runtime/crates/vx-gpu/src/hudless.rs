@@ -69,7 +69,7 @@ pub(crate) fn wanted() -> bool {
     }
     capture_wanted(
         OFF.load(Ordering::Relaxed),
-        crate::dlssfg::generated_each() != 0,
+        crate::dlssfg::generated_each() != 0 || crate::slfg::generating(),
         PLANES_OVER.load(Ordering::Relaxed) && SKIP_PLANES.load(Ordering::Relaxed),
     )
 }

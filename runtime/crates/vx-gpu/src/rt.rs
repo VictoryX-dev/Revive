@@ -7357,7 +7357,7 @@ mod indexed_table_tests {
 /// (BLAS <-> TLAS) or overlapping result/scratch VA ranges require an inter-build UAV barrier
 /// (ported from `skuza-oss/vodka`, GPL-3.0-or-later).
 #[derive(Default)]
-struct BuildBatch {
+pub(crate) struct BuildBatch {
     top: Option<bool>,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
@@ -7373,6 +7373,21 @@ impl BuildBatch {
         scratch: u64,
         scratch_size: u64,
     ) -> bool {
+        self.push_with(top, dest, result_size, scratch, scratch_size, || false)
+    }
+
+    /// [`BuildBatch::push`], but a build that meets the earlier ones in its scratch alone may
+    /// be given other scratch: `redirect` says whether it was, and nothing precedes it then
+    /// (`crate::rt_nvidia`).
+    pub(crate) fn push_with(
+        &mut self,
+        top: bool,
+        dest: u64,
+        result_size: u64,
+        scratch: u64,
+        scratch_size: u64,
+        redirect: impl FnOnce() -> bool,
+    ) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
         let scratch_end = scratch.saturating_add(scratch_size.max(1));
         let overlaps = |ranges: &BTreeMap<u64, u64>, at: u64, end: u64| {
@@ -7381,11 +7396,16 @@ impl BuildBatch {
                 .next_back()
                 .is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
+        let dependency = self.top.is_some_and(|old| old != top)
             || overlaps(&self.results, dest, dest_end)
-            || overlaps(&self.scratch, scratch, scratch_end)
             || overlaps(&self.results, scratch, scratch_end)
             || overlaps(&self.scratch, dest, dest_end);
+        let conflict = !dependency && overlaps(&self.scratch, scratch, scratch_end);
+        if conflict && redirect() {
+            self.results.insert(dest, dest_end);
+            return false;
+        }
+        let barrier = dependency || conflict;
         if barrier {
             self.results.clear();
             self.scratch.clear();
@@ -7984,14 +8004,19 @@ fn record_jobs(
         .iter()
         .any(|j| j.kept.is_none() && !j.decodes.is_empty());
     let will_positions = out.is_some() && jobs.iter().any(|j| !j.positions.is_empty());
+    let nvidia = vx_shader::emit::host_nvidia();
     // Global UAV barrier before `DECODE`/`POSITIONS`: the decoders read title vertex/index
     // buffers whose prior compute writes (skinning/deformation) may alias or bypass
     // per-resource UAV tracking on AMD hardware.
     let mut pre_pass_barriered = if will_decode || will_positions {
         crate::cardzones::own(l, BUILD_INPUTS_ZONE);
         l.mark_work();
-        // SAFETY: an open command list; global UAV barrier orders all prior title UAV writes.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        if nvidia {
+            crate::rt_nvidia::before_builds(l);
+        } else {
+            // SAFETY: an open command list; global UAV barrier orders all prior title UAV writes.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        }
         true
     } else {
         false
@@ -8533,6 +8558,44 @@ fn record_jobs(
         };
         Some(scratch)
     };
+    // NVIDIA: builds that share the title's scratch run side by side on scratch of their own.
+    let scratch = match scratch {
+        None if nvidia => {
+            let builds: Vec<crate::rt_nvidia::Build> = descs
+                .iter()
+                .zip(&build_spans)
+                .map(
+                    |((desc, k, _), (result, scratch, _))| crate::rt_nvidia::Build {
+                        top: jobs[*k].top,
+                        dest: desc.DestAccelerationStructureData,
+                        result: *result,
+                        scratch: *scratch,
+                    },
+                )
+                .collect();
+            let own = crate::rt_nvidia::redirect(&builds, &mut scratch_at, |bytes| {
+                crate::rt_nvidia::recording_scratch(
+                    &crate::rt_nvidia::POOL,
+                    l.id(),
+                    bytes,
+                    |size| {
+                        buffer(
+                            size,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            "ray tracing scratch, side by side",
+                        )
+                    },
+                )
+            });
+            own.map(|own| {
+                let scratch = (*own).clone();
+                // The recording owns the use through its last submission.
+                l.hold(Box::new(own));
+                scratch
+            })
+        }
+        scratch => scratch,
+    };
     l.hold(Box::new(access));
     l.note_rt_write();
     l.mark_work();
@@ -8562,8 +8625,12 @@ fn record_jobs(
             InstanceWait::PriorWork => {
                 // Global UAV barrier: the instance pass reads the title's instance
                 // descriptor buffer (`source`), which prior compute shaders may have written.
-                // SAFETY: an open list; global UAV barrier orders prior title work and pool.
-                unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+                if nvidia {
+                    crate::rt_nvidia::before_builds(l);
+                } else {
+                    // SAFETY: an open list; global UAV barrier orders prior title work and pool.
+                    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+                }
                 pre_pass_barriered = true;
             }
             InstanceWait::SameArray => {
@@ -8635,7 +8702,11 @@ fn record_jobs(
     // read title geometry buffers (e.g. compute-skinned vertices) and may use title scratch.
     let mut before: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 16]> = smallvec::SmallVec::new();
     if !pre_pass_barriered {
-        before.push(uav_barrier());
+        if nvidia {
+            crate::rt_nvidia::before_builds(l);
+        } else {
+            before.push(uav_barrier());
+        }
     }
     // INSTANCES and TRIANGLES write disjoint live allocations from the same
     // pool. Neither reads the other's output. The final pool barrier covers both.
@@ -8678,6 +8749,34 @@ fn record_jobs(
         let post_gpu = post
             .as_ref()
             .map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        // NVIDIA: of several top levels built from nothing, the largest first, so that the
+        // others run beside it. Only where none waits for another and none is asked its size.
+        if nvidia && descs.len() > 1 && post.is_none() {
+            let mut batch = BuildBatch::default();
+            let apart = descs.iter().zip(&scratch_at).zip(&build_spans).all(
+                |(((d, k, _), at), (result, need, _))| {
+                    let flags = d.Inputs.Flags.0 as u32;
+                    let scratch = at.unwrap_or_else(|offset| base + offset);
+                    jobs[*k].top
+                        && flags & (ALLOW_COMPACTION | PERFORM_UPDATE) == 0
+                        && !batch.push(
+                            true,
+                            d.DestAccelerationStructureData,
+                            *result,
+                            scratch,
+                            *need,
+                        )
+                },
+            );
+            if apart
+                && let Some(first) =
+                    crate::rt_nvidia::largest_first(descs.iter().map(|(_, k, _)| jobs[*k].count))
+            {
+                descs.swap(0, first);
+                scratch_at.swap(0, first);
+                build_spans.swap(0, first);
+            }
+        }
         let mut batch = BuildBatch::default();
         let mut batch_res: smallvec::SmallVec<[ID3D12Resource; 8]> = smallvec::SmallVec::new();
         let mut postbuild_queries = PostbuildQueryBatch::default();
@@ -8702,13 +8801,17 @@ fn record_jobs(
                 scratch_va,
                 *scr_bytes,
             ) {
-                let barriers = build_barriers(
-                    &batch_res,
-                    scratch.as_ref(),
-                    title_scratch_unscoped,
-                    title_scratch_res.iter().copied(),
-                );
-                l4.ResourceBarrier(&barriers);
+                if nvidia {
+                    crate::rt_nvidia::between_builds(l);
+                } else {
+                    let barriers = build_barriers(
+                        &batch_res,
+                        scratch.as_ref(),
+                        title_scratch_unscoped,
+                        title_scratch_res.iter().copied(),
+                    );
+                    l4.ResourceBarrier(&barriers);
+                }
                 postbuild_queries.emit(&l4, post_gpu);
                 batch_res.clear();
                 C[C_INTER_BUILD_BARRIER].fetch_add(1, Ordering::Relaxed);
@@ -8726,25 +8829,29 @@ fn record_jobs(
         // (falling back to global only if a title scratch buffer lacked a resolved `Shadow`, or
         // when the distinct resource count exceeds `MOST_SCOPED`).
         // (`post.resource` is transitioned lazily in `give_sizes` only if a GPU copy reads it.)
-        let instances = !instances_prepared.arrays.is_empty();
-        let extras = title_scratch_res
-            .iter()
-            .copied()
-            .chain(copies.iter().filter_map(|(copy, _, _)| {
-                ((copy.host_shape().1 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                    != D3D12_RESOURCE_FLAG_NONE)
-                    .then_some(&copy.buffer)
-            }))
-            .chain((!writes.is_empty() || instances).then_some(&ready.copies._pool));
-        #[cfg(feature = "diagnostics")]
-        let extras = extras.chain(instances.then_some(&ready.counts));
-        let after = build_barriers(
-            &dest_resources,
-            scratch.as_ref(),
-            title_scratch_unscoped,
-            extras,
-        );
-        l4.ResourceBarrier(&after);
+        if nvidia {
+            crate::rt_nvidia::behind_builds(l);
+        } else {
+            let instances = !instances_prepared.arrays.is_empty();
+            let extras = title_scratch_res
+                .iter()
+                .copied()
+                .chain(copies.iter().filter_map(|(copy, _, _)| {
+                    ((copy.host_shape().1 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                        != D3D12_RESOURCE_FLAG_NONE)
+                        .then_some(&copy.buffer)
+                }))
+                .chain((!writes.is_empty() || instances).then_some(&ready.copies._pool));
+            #[cfg(feature = "diagnostics")]
+            let extras = extras.chain(instances.then_some(&ready.counts));
+            let after = build_barriers(
+                &dest_resources,
+                scratch.as_ref(),
+                title_scratch_unscoped,
+                extras,
+            );
+            l4.ResourceBarrier(&after);
+        }
         postbuild_queries.emit(&l4, post_gpu);
     }
     recording.attach(l);

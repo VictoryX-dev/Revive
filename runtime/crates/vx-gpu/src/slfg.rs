@@ -43,6 +43,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+mod handover;
+
+pub(crate) use handover::Presented;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -60,10 +63,6 @@ const PROJECT_ID: &CStr = c"4e1b7a3c-52d9-4f60-8c2e-91a7d3b5f04c";
 const ENGINE_VERSION: &CStr = c"ReVIve 0.1";
 /// Frame generation wants viewport 0.
 const VIEWPORT_FG: u32 = 0;
-/// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state of rest of
-/// the input copies of `crate::dlssfg`.
-const INPUT_STATE: u32 = 0x40;
-
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -718,8 +717,18 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
-    /// The input copies tagged last: kept until a later present.
-    kept: Vec<Box<dyn std::any::Any + Send>>,
+    /// The lists that give the inputs (`handover`); `None` until the first.
+    handover: Option<handover::Handover>,
+    /// The interface is moved apart from the scene: from the first frame with a
+    /// cover of it. Not frame by frame, as each change makes the feature anew.
+    apart: bool,
+    /// [`Self::apart`] as DLSS-G was last told.
+    apart_given: bool,
+    /// Tagged presents DLSS-G still stays off for, after an untagged one.
+    wait: u32,
+    recovery: handover::Recovery,
+    /// The last present.
+    last: Option<std::time::Instant>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -730,89 +739,136 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-/// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// Whether frame generation is on, as of the last present.
+pub(crate) fn generating() -> bool {
+    ON.load(Relaxed)
+}
+
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Before the present of frame `frame` (its Reflex number): the frame's
+/// constants and inputs, and frame generation switched as the layer's setting
+/// asks. Call only on a swap chain that is Streamline's ([`live`]), with the
+/// list that made the back buffer already sent.
+///
+/// Off for a frame without inputs or without the title's camera and for the two
+/// after it, and while the settings menu is open (its rows would be bent with
+/// the scene). After that, after a step of more than 100 ms and after the window
+/// was out of focus the next frame starts anew: nothing is generated between it
+/// and what was before. (Tequila 1.1.0's rules.)
+pub(crate) fn before_present(frame: u64, now: &Presented) {
     if !live() {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
+    let size = now.size;
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    if frame == 0 {
+    let at = std::time::Instant::now();
+    let step = state.last.replace(at).map(|last| at.saturating_duration_since(last));
+    let stalled = step.is_some_and(|step| crate::dlssfg::discontinuity(step, true));
+    let regained = state.recovery.focus(crate::dlssfg::focused_window(now.swap_chain));
+    let token = if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
-        return;
-    }
-    let Some(token) = frame_token(sl, index(frame)) else {
-        once!(warn, frame, "Streamline: no frame token");
+        None
+    } else {
+        let token = frame_token(sl, index(frame));
+        if token.is_none() {
+            once!(warn, frame, "Streamline: no frame token");
+        }
+        token
+    };
+    let menu = crate::overlay::menu_shown();
+    // (At every present, as in `crate::dlssfg::present`: no copy is left for a later frame.)
+    let before = crate::hudless::presented(&now.shown.texture);
+    crate::hudless::planes_over(!now.over.is_empty());
+    // (The frame's inputs are taken in any case: none is left for a later one.)
+    let inputs = if wanted != 0 { crate::dlssfg::for_streamline(stalled || regained) } else { None };
+    let (Some(token), false, true) = (token, menu, wanted != 0) else {
+        off(functions, state, wanted, size);
         return;
     };
+    let given = inputs.as_ref().map(|f| give(sl, state, token, now, f, before)).unwrap_or_default();
+    if given.tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    if !given.tagged {
+        state.wait = handover::AFTER_UNTAGGED;
+        off(functions, state, wanted, size);
+        return;
+    }
+    let (waits, left) = handover::waits(state.wait);
+    state.wait = left;
+    if regained || waits {
+        if regained {
+            state.recovery.rearmed(at);
+            state.wait = 0;
+            tracing::info!("Streamline: the window is in front again; DLSS Frame Generation starts anew");
+        }
+        off(functions, state, wanted, size);
+        return;
+    }
+    state.apart |= given.cover;
+    switch(functions, state, true, wanted, size);
+}
+
+/// DLSS-G off for this present, and the next one it is on for starts anew.
+fn off(functions: &Functions, state: &mut State, wanted: u32, size: [u32; 2]) {
+    crate::dlssfg::streamline_cut();
+    state.recovery.pause();
+    switch(functions, state, false, wanted, size);
+}
+
+/// Gives Streamline the constants and the inputs of a frame.
+fn give(
+    sl: &Sl,
+    state: &mut State,
+    token: *mut abi::FrameToken,
+    now: &Presented,
+    f: &crate::dlssfg::ForStreamline,
+    before: Option<ID3D12Resource>,
+) -> handover::Given {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
-    let tagged = match &inputs {
-        Some(f) => {
-            let constants = f.constants();
-            // SAFETY: constants for this frame and viewport.
-            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            }
-            let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-            let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            ];
-            // SAFETY: tags of live textures of ours in their state of rest;
-            // the lists that wrote them were submitted before this present.
-            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            }
-            once!(
-                info,
-                render = ?f.render,
-                motion_vectors = ?f.vectors_size,
-                back_buffer = ?size,
-                camera = f.camera,
-                near = constants.camera_near,
-                far = constants.camera_far,
-                fov = constants.camera_fov,
-                depth_inverted = constants.depth_inverted,
-                jitter = ?constants.jitter_offset,
-                mvec_scale = ?constants.mvec_scale,
-                "Streamline: the first frame with depth and motion vectors tagged"
-            );
-            code == 0
-        }
-        None => {
-            if state.on {
-                // No upscaling this frame (a menu, a load): what was tagged
-                // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-                // SAFETY: null tags.
-                unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            }
-            false
-        }
-    };
-    if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
-    if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
-        }
+    let constants = f.constants();
+    // SAFETY: constants for this frame and viewport.
+    let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+    if code != 0 {
+        once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+        return handover::Given::default();
     }
-    switch(functions, state, tagged, wanted, size);
+    if state.handover.is_none() {
+        state.handover = handover::Handover::new(now.host);
+    }
+    let Some(handover) = state.handover.as_mut() else { return handover::Given::default() };
+    let given = handover.give(now, f, before, |list, tags| {
+        // SAFETY: tags of live textures of ours in the states they name, on an
+        // open list that runs before this present.
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
+        if code != 0 {
+            once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+        }
+        code == 0
+    });
+    once!(
+        info,
+        render = ?f.render,
+        motion_vectors = ?f.vectors_size,
+        back_buffer = ?now.size,
+        near = constants.camera_near,
+        far = constants.camera_far,
+        fov = constants.camera_fov,
+        depth_inverted = constants.depth_inverted,
+        jitter = ?constants.jitter_offset,
+        mvec_scale = ?constants.mvec_scale,
+        without_interface = given.hudless,
+        interface_cover = given.cover,
+        tagged = given.tagged,
+        "Streamline: the first frame with its inputs handed over at the present"
+    );
+    given
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -840,9 +896,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    if on == state.on && generated == state.generated && (!on || state.apart == state.apart_given) {
         return;
     }
+    let apart = state.apart;
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
@@ -854,18 +911,21 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.color_width = size[0];
         options.color_height = size[1];
         options.on_error_callback = Some(present_error);
+        options.enable_user_interface_recomposition = u8::from(apart);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched, the interface apart: {apart}");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
         }
         state.on = on;
+        ON.store(on, Relaxed);
         state.generated = generated;
+        state.apart_given = apart;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -900,6 +960,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             );
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
+                ON.store(true, Relaxed);
+                state.apart_given = apart;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
@@ -921,8 +983,7 @@ pub(crate) fn after_present() {
         return;
     }
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
+    if !generating() {
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -934,6 +995,13 @@ pub(crate) fn after_present() {
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && s.recovery.stuck(state.num_frames_actually_presented, state.status, std::time::Instant::now())
+    {
+        tracing::warn!("Streamline: DLSS Frame Generation is on but shows no generated frame; switched off and on again");
+        // (Off for two presents, then on with a fresh start.)
+        s.wait = handover::AFTER_UNTAGGED;
+    }
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -951,12 +1019,21 @@ pub(crate) fn resizing() {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = state.as_mut() {
+        crate::dlssfg::streamline_cut();
+        s.recovery = handover::Recovery::default();
+        (s.apart, s.wait, s.last) = (false, 0, None);
+        if let Some(handover) = s.handover.as_mut() {
+            handover.resizing();
+        }
+    }
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
         s.on = false;
+        ON.store(false, Relaxed);
         s.generated = 0;
         FG_PER.store(1, Relaxed);
     }

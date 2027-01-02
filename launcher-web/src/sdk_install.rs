@@ -5,6 +5,9 @@
 //! (honoring system proxy settings and following HTTPS redirects) from each vendor's official
 //! GitHub / NuGet release and verifying every file against its pinned FIPS 180-4 SHA-256 digest
 //! in an isolated staging folder before committing atomically to the target directory.
+//!
+//! One download is not a vendor's: the MFG Unlocker, offered on NVIDIA RTX 20 and RTX 30 cards
+//! only, is an unofficial mod, taken from its author's GitHub release with the same checks.
 
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -395,6 +398,180 @@ pub fn is_ags_id(s: &str) -> bool {
         s.trim().to_ascii_lowercase().as_str(),
         "ags" | "amd-ags" | "amd_ags" | "ags6"
     )
+}
+
+// ---------------------------------------------------------------------------
+// Optional one-click DLSS frame generation unlock for NVIDIA RTX 20 and RTX 30 cards: the
+// unofficial MFG Unlocker (MIT) and NVIDIA's Streamline (MIT), which it works through. The
+// runtime unlocks RTX 40 itself (`vx-gpu`'s `mfg.rs`), and RTX 50 needs no unlock.
+
+pub const FG_ID: &str = "fg-unlock";
+pub const FG_NAME: &str = "MFG Unlocker";
+
+/// Where `revive-runtime.exe` looks for the unlocker, and the names it takes.
+pub const FG_UNLOCKER_SUBDIR: &str = "mfg";
+const FG_UNLOCKER_NAMES: &[&str] = &["winmm.dll", "MFGUnlocker.dll"];
+pub const FG_STREAMLINE_SUBDIR: &str = "streamline";
+const FG_STREAMLINE_DLLS: &[&str] = &[
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+];
+
+static FG_UNLOCKER_LICENSE: BundleSource = BundleSource::DirectFiles(&[DirectFile {
+    url: "https://raw.githubusercontent.com/dashdogy/MFG-Unlocker/v1.8.2/LICENSE",
+    target_name: "LICENSE-MFG-Unlocker.txt",
+    size: Some(1_071),
+    sha256: "433da96087fd9b91afd44c6350ca92da53167c9636a0a71e428f71036d8c372f",
+}]);
+
+static FG_UNLOCKER: BundleSource = BundleSource::ZipArchive {
+    url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.2/MFGUnlocker-v1.8.2.zip",
+    label: "MFGUnlocker-v1.8.2.zip",
+    files: &[ArchiveFile {
+        archive_name: "MFGUnlocker.dll",
+        target_name: "winmm.dll",
+        size: Some(20_100_096),
+        sha256: "b61d7f8441a369b2b2c795b73ed4a17d2ca379ed26ab48f45bd31c50a442089a",
+    }],
+};
+
+static FG_STREAMLINE: BundleSource = BundleSource::ZipArchive {
+    url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+    label: "streamline-sdk-v2.14.16.zip",
+    files: &[
+        ArchiveFile {
+            archive_name: "sl.interposer.dll",
+            target_name: "sl.interposer.dll",
+            size: Some(652_928),
+            sha256: "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf",
+        },
+        ArchiveFile {
+            archive_name: "sl.common.dll",
+            target_name: "sl.common.dll",
+            size: Some(843_904),
+            sha256: "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75",
+        },
+        ArchiveFile {
+            archive_name: "sl.dlss_g.dll",
+            target_name: "sl.dlss_g.dll",
+            size: Some(637_056),
+            sha256: "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f",
+        },
+        ArchiveFile {
+            archive_name: "sl.reflex.dll",
+            target_name: "sl.reflex.dll",
+            size: Some(388_736),
+            sha256: "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122",
+        },
+        ArchiveFile {
+            archive_name: "sl.pcl.dll",
+            target_name: "sl.pcl.dll",
+            size: Some(360_064),
+            sha256: "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770",
+        },
+        ArchiveFile {
+            archive_name: "license.txt",
+            target_name: "LICENSE-NVIDIA-Streamline.txt",
+            size: Some(1_591),
+            sha256: "7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d",
+        },
+    ],
+};
+
+/// Whether the card is one DLSS frame generation needs the external unlocker on: an NVIDIA
+/// RTX 20 or RTX 30 (a GTX 16 has no DLSS).
+pub fn needs_fg_unlock(gpu: Option<&crate::hw::GpuInfo>) -> bool {
+    gpu.is_some_and(|g| {
+        g.vendor_id == crate::hw::VENDOR_NVIDIA
+            && matches!(
+                g.family,
+                crate::hw::GpuFamily::NvidiaAmpere | crate::hw::GpuFamily::NvidiaTuring
+            )
+            && g.name.to_ascii_lowercase().contains("rtx")
+    })
+}
+
+/// Which of the two are there, as the runtime looks for them: (unlocker, Streamline).
+pub fn fg_unlock_present(runtime_dir: &Path, local_appdata: &Path) -> (bool, bool) {
+    let revive = local_appdata.join("ReVIve");
+    let unlocker = [
+        runtime_dir.join(FG_UNLOCKER_SUBDIR),
+        revive.join("mfg"),
+        revive.join("mfg-unlocker"),
+    ]
+    .iter()
+    .any(|dir| FG_UNLOCKER_NAMES.iter().any(|name| dir.join(name).is_file()));
+    let streamline = [FG_STREAMLINE_SUBDIR, "dlss"]
+        .iter()
+        .map(|sub| runtime_dir.join(sub))
+        .find(|dir| dir.join(FG_STREAMLINE_DLLS[0]).is_file())
+        .is_some_and(|dir| FG_STREAMLINE_DLLS.iter().all(|name| dir.join(name).is_file()));
+    (unlocker, streamline)
+}
+
+/// The unlock's entry in the list of SDK downloads (`Core::sdk_bundles_view`), on the cards that
+/// need it ([`needs_fg_unlock`]). `confirm` is asked before anything is downloaded.
+pub fn fg_bundle_view(runtime_dir: Option<&Path>, local_appdata: &Path, blocked: Option<&str>) -> serde_json::Value {
+    let (unlocker, streamline) = runtime_dir.map_or((false, false), |rt| fg_unlock_present(rt, local_appdata));
+    let blocked = blocked.or(runtime_dir.is_none().then_some("revive-runtime.exe was not found."));
+    serde_json::json!({
+        "kind": FG_ID,
+        "name": FG_NAME,
+        "version": "v1.8.2",
+        "title": "MFG Unlocker v1.8.2 + NVIDIA Streamline v2.14.16",
+        "features": "RTX 20 / 30 frame generation, unofficial",
+        "install_label": "Install MFG Unlocker",
+        "confirm": {
+            "title": "Install MFG Unlocker?",
+            "text": "This downloads about 283 MB from GitHub: MFG Unlocker v1.8.2 and NVIDIA Streamline v2.14.16. MFG Unlocker is an unofficial mod, made neither by NVIDIA nor by ReVIve: it changes NVIDIA's frame generation while the game runs, and can cause crashes or a wrong picture. It goes into the mfg and streamline folders beside revive-runtime.exe. Do not copy it into games with anti-cheat.",
+            "yes": "Download and install",
+        },
+        "vendor": "nvidia",
+        "source": "GitHub: dashdogy/MFG-Unlocker, NVIDIA-RTX/Streamline",
+        "upscaler": true,
+        "relevant": true,
+        "recommended": false,
+        "installed": unlocker && streamline,
+        "partial": false,
+        "can_install": blocked.is_none(),
+        "blocked_reason": blocked,
+        "target_dir": runtime_dir.map(|p| p.display().to_string()),
+        "uses_fallback": false,
+    })
+}
+
+/// What is still to be downloaded, each with its folder beside `revive-runtime.exe`: the only
+/// place the runtime looks for Streamline in, so there is no other folder to fall back to.
+fn fg_steps(runtime_dir: &Path, local_appdata: &Path) -> Result<Vec<(BundleSource, TargetResolution)>, String> {
+    let (unlocker, streamline) = fg_unlock_present(runtime_dir, local_appdata);
+    let mut steps = Vec::new();
+    for (there, sub, sources) in [
+        (
+            unlocker,
+            FG_UNLOCKER_SUBDIR,
+            &[FG_UNLOCKER_LICENSE, FG_UNLOCKER][..],
+        ),
+        (streamline, FG_STREAMLINE_SUBDIR, &[FG_STREAMLINE][..]),
+    ] {
+        if there {
+            continue;
+        }
+        let dir = runtime_dir.join(sub);
+        if !can_write_dir(&dir) {
+            return Err(format!("Cannot write to {}.", dir.display()));
+        }
+        steps.extend(sources.iter().map(|&source| {
+            let target = TargetResolution {
+                dir: dir.clone(),
+                used_fallback: false,
+            };
+            (source, target)
+        }));
+    }
+    Ok(steps)
 }
 
 // ---------------------------------------------------------------------------
@@ -942,11 +1119,20 @@ pub enum AgsOutcome {
     Failed { error: String },
 }
 
+/// How an installation of the frame generation unlock ended.
+#[derive(Clone, Debug)]
+pub enum FgOutcome {
+    Installed,
+    Cancelled,
+    Failed { error: String },
+}
+
 #[derive(Default)]
 struct SharedState {
     job: SdkJobSnapshot,
     completed: Option<SdkOutcome>,
     ags_completed: Option<AgsOutcome>,
+    fg_completed: Option<FgOutcome>,
     active_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -979,6 +1165,14 @@ impl SdkInstaller {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .ags_completed
+            .take()
+    }
+
+    pub fn poll_fg_completed(&self) -> Option<FgOutcome> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fg_completed
             .take()
     }
 
@@ -1141,6 +1335,66 @@ impl SdkInstaller {
                     guard.ags_completed = Some(AgsOutcome::Failed { error: err });
                 }
             }
+            drop(guard);
+            thread_wake();
+        });
+
+        wake();
+        Ok(())
+    }
+
+    /// Starts the one-click SHA-256-verified installation of what DLSS frame generation needs on
+    /// RTX 20 and RTX 30 cards: what of the two is missing, one after the other.
+    pub fn start_fg_unlock(&self, runtime_dir: &Path, local_appdata: &Path, wake: Wake) -> Result<(), String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let steps;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.job.active {
+                return Err("Another SDK download is already in progress.".into());
+            }
+            steps = fg_steps(runtime_dir, local_appdata)?;
+            if steps.is_empty() {
+                return Err(format!("{FG_NAME} is already installed."));
+            }
+            check_unlocked_dlls(&runtime_dir.join(FG_UNLOCKER_SUBDIR), FG_UNLOCKER_NAMES)?;
+            check_unlocked_dlls(&runtime_dir.join(FG_STREAMLINE_SUBDIR), FG_STREAMLINE_DLLS)?;
+            guard.fg_completed = None;
+            guard.active_cancel = Some(cancel.clone());
+            guard.job = SdkJobSnapshot {
+                active: true,
+                kind_id: Some(FG_ID),
+                phase: "downloading",
+                pct: Some(0.0),
+                step_label: "Connecting to GitHub…".into(),
+                ..Default::default()
+            };
+        }
+
+        let inner = self.inner.clone();
+        let thread_wake = wake.clone();
+        std::thread::spawn(move || {
+            let res = steps
+                .iter()
+                .try_for_each(|(source, target)| run_source_job(FG_ID, *source, target, &inner, &cancel, &thread_wake));
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_cancel = None;
+            guard.job.active = false;
+            let (phase, label, error, outcome) = match res {
+                Ok(()) => ("done", format!("Installed {FG_NAME}"), None, FgOutcome::Installed),
+                Err(JobError::Cancelled) => ("cancelled", "Download cancelled.".into(), None, FgOutcome::Cancelled),
+                Err(JobError::Failed(error)) => (
+                    "failed",
+                    "Installation failed.".into(),
+                    Some(error.clone()),
+                    FgOutcome::Failed { error },
+                ),
+            };
+            guard.job.phase = phase;
+            guard.job.pct = (phase == "done").then_some(100.0);
+            guard.job.step_label = label;
+            guard.job.error = error;
+            guard.fg_completed = Some(outcome);
             drop(guard);
             thread_wake();
         });
@@ -2025,6 +2279,107 @@ mod tests {
         let view_installed = ags_bundle_view(Some(&rt), &appdata, None, 0x1002, false, None);
         assert_eq!(view_installed["installed"], true);
         assert_eq!(view_installed["uses_fallback"], false);
+    }
+
+    #[test]
+    fn frame_generation_unlock_is_for_rtx_20_and_30_only() {
+        let needs = |vendor_id: u32, name: &str| {
+            needs_fg_unlock(Some(&crate::hw::GpuInfo {
+                vendor_id,
+                family: crate::hw::gpu_family(vendor_id, 0, name),
+                name: name.into(),
+                ..Default::default()
+            }))
+        };
+        assert!(needs(0x10DE, "NVIDIA GeForce RTX 3080 Ti"));
+        assert!(needs(0x10DE, "NVIDIA GeForce RTX 2070 SUPER"));
+        assert!(!needs(0x10DE, "NVIDIA GeForce GTX 1660 Ti"));
+        assert!(!needs(0x10DE, "NVIDIA GeForce RTX 4070"));
+        assert!(!needs(0x10DE, "NVIDIA GeForce RTX 5070 Ti"));
+        assert!(!needs(0x1002, "AMD Radeon RX 9070 XT"));
+        assert!(!needs(0x8086, "Intel(R) Arc(TM) B580 Graphics"));
+        assert!(!needs_fg_unlock(None));
+    }
+
+    #[test]
+    fn frame_generation_unlock_downloads_only_what_is_missing_from_its_own_pages() {
+        let root = TempDir::new("fg-unlock");
+        let (rt, appdata) = (root.0.join("runtime-pkg"), root.0.join("LocalAppData"));
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::create_dir_all(&appdata).unwrap();
+        assert_eq!(fg_unlock_present(&rt, &appdata), (false, false));
+
+        let steps = fg_steps(&rt, &appdata).unwrap();
+        assert_eq!(steps.len(), 3);
+        let hex = |h: &str| h.len() == 64 && h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        let mut streamline = Vec::new();
+        for (source, target) in &steps {
+            let unlocker = target.dir == rt.join("mfg");
+            assert!(unlocker || target.dir == rt.join("streamline"));
+            let urls: Vec<&str> = match source {
+                BundleSource::DirectFiles(files) => {
+                    assert!(files.iter().all(|f| hex(f.sha256) && f.size.is_some()));
+                    files.iter().map(|f| f.url).collect()
+                }
+                BundleSource::ZipArchive { url, files, .. } => {
+                    assert!(files.iter().all(|f| hex(f.sha256) && f.size.is_some()));
+                    if !unlocker {
+                        streamline.extend(files.iter().map(|f| f.target_name));
+                    }
+                    vec![*url]
+                }
+            };
+            for url in urls {
+                let from: &[&str] = if unlocker {
+                    &[
+                        "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.2/",
+                        "https://raw.githubusercontent.com/dashdogy/MFG-Unlocker/v1.8.2/",
+                    ]
+                } else {
+                    &["https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/"]
+                };
+                assert!(from.iter().any(|f| url.starts_with(f)), "{url}");
+            }
+        }
+        assert!(FG_STREAMLINE_DLLS.iter().all(|dll| streamline.contains(dll)));
+
+        std::fs::create_dir_all(rt.join("mfg")).unwrap();
+        std::fs::write(rt.join("mfg").join("winmm.dll"), b"dll").unwrap();
+        assert_eq!(fg_unlock_present(&rt, &appdata), (true, false));
+        assert_eq!(fg_steps(&rt, &appdata).unwrap().len(), 1);
+
+        std::fs::create_dir_all(rt.join("streamline")).unwrap();
+        for dll in FG_STREAMLINE_DLLS {
+            assert_eq!(fg_unlock_present(&rt, &appdata), (true, false), "before {dll}");
+            std::fs::write(rt.join("streamline").join(dll), b"dll").unwrap();
+        }
+        assert_eq!(fg_unlock_present(&rt, &appdata), (true, true));
+        assert!(fg_steps(&rt, &appdata).unwrap().is_empty());
+
+        let view = fg_bundle_view(Some(&rt), &appdata, None);
+        assert_eq!((&view["installed"], &view["can_install"]), (&true.into(), &true.into()));
+        assert!(view["confirm"]["text"].as_str().unwrap().contains("unofficial mod"));
+        let view = fg_bundle_view(Some(&rt), &appdata, Some("the game runs"));
+        assert_eq!((&view["can_install"], &view["blocked_reason"]), (&false.into(), &"the game runs".into()));
+    }
+
+    /// Downloads both for real (about 283 MB): run it by hand when a version changes.
+    #[test]
+    #[ignore = "downloads 283 MB"]
+    fn frame_generation_unlock_installs_from_the_real_pages() {
+        let root = TempDir::new("fg-unlock-real");
+        let (rt, appdata) = (root.0.join("runtime-pkg"), root.0.join("LocalAppData"));
+        std::fs::create_dir_all(&rt).unwrap();
+        let installer = SdkInstaller::default();
+        installer.start_fg_unlock(&rt, &appdata, Arc::new(|| {})).unwrap();
+        while installer.is_active() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let outcome = installer.poll_fg_completed();
+        assert!(matches!(outcome, Some(FgOutcome::Installed)), "{outcome:?}");
+        assert_eq!(fg_unlock_present(&rt, &appdata), (true, true));
+        assert!(rt.join("mfg").join("LICENSE-MFG-Unlocker.txt").is_file());
+        assert!(rt.join("streamline").join("LICENSE-NVIDIA-Streamline.txt").is_file());
     }
 
     #[test]

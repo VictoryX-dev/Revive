@@ -68,6 +68,7 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "upscaler_mode" => Some("Upscaling quality"),
         "upscaler_sharpening" => Some("Sharpening"),
         "ray_reconstruction" => Some("DLSS Ray Reconstruction"),
+        "rr_model" => Some("Ray Reconstruction model"),
         "ray_regeneration" => Some("FSR Ray Regeneration"),
         "mip_bias" => Some("Texture sharpness (LOD mip-bias)"),
         "fsr_version" => Some("FSR upscaler version"),
@@ -108,6 +109,8 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
         "ray_reconstruction" => Some(
             "Uses DLSS 4 Transformer Ray Reconstruction on ray-traced reflections instead of DLSS SR (needs dlss\\nvngx_dlssd.dll). NVIDIA RTX only.",
         ),
+        "dlss_model" => Some("The model DLSS upscales with. Auto picks the one suited to your card."),
+        "rr_model" => Some("The model Ray Reconstruction uses. D avoids ghosting behind moving cars."),
         "ray_regeneration" => Some(
             "Uses AMD FidelityFX Ray Regeneration on ray-traced reflections before FSR upscaling (needs fidelityfx\\amd_fidelityfx_denoiser_dx12.dll). AMD Radeon RX 9000 (RDNA 4) only.",
         ),
@@ -248,6 +251,8 @@ const ONE_MAKER: &[(&str, &str, u32)] = &[
     ("nvapi_cvv", "", crate::hw::VENDOR_NVIDIA),
     ("bounced_light_fix", "", crate::hw::VENDOR_NVIDIA),
     ("ray_reconstruction", "", crate::hw::VENDOR_NVIDIA),
+    ("dlss_model", "", crate::hw::VENDOR_NVIDIA),
+    ("rr_model", "", crate::hw::VENDOR_NVIDIA),
     ("upscaler", "dlss", crate::hw::VENDOR_NVIDIA),
     ("frame_generator", "dlss", crate::hw::VENDOR_NVIDIA),
     ("ray_regeneration", "", crate::hw::VENDOR_AMD),
@@ -518,6 +523,30 @@ impl GamePage {
                 || self.settings.get(key).is_some_and(|v| {
                     !v.eq_ignore_ascii_case("default") && !v.eq_ignore_ascii_case("off")
                 }))
+    }
+
+    /// Whether a DLSS option's row has a use as the options stand (unsaved changes counted):
+    /// DLSS upscales (chosen, or Auto's first pick) and, for `rr_model`, Ray Reconstruction is
+    /// on. `ray_reconstruction` stays with DLSS chosen and its file missing, to offer the
+    /// download, and is left as it was on a card that is no RTX. `rtx` is the card's; `dll`
+    /// whether the DLSS folder has a file. Any other key: shown.
+    pub fn model_visible(&self, key: &str, rtx: bool, fixed: &Fixed, dll: impl Fn(&str) -> bool) -> bool {
+        if !matches!(key, "dlss_model" | "ray_reconstruction" | "rr_model") {
+            return true;
+        }
+        let now = |key: &str, variable: &str| {
+            let set = fixed.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(variable));
+            set.map_or_else(|| self.value(key), |(_, v)| v.trim().to_ascii_lowercase())
+        };
+        let upscaler = now("upscaler", "REVIVE_UPSCALER");
+        if key == "ray_reconstruction" {
+            return !rtx || matches!(upscaler.as_str(), "dlss" | "1") || upscaler == "default" && dll(crate::settings::DLSS_DLL);
+        }
+        rtx && dll(crate::settings::DLSS_DLL)
+            && matches!(upscaler.as_str(), "default" | "dlss" | "1")
+            && (key == "dlss_model"
+                || dll(crate::settings::DLSS_RR_DLL)
+                    && matches!(now("ray_reconstruction", "REVIVE_RR").as_str(), "on" | "1" | "true" | "yes"))
     }
 
     /// Not at its default (unsaved changes counted).
@@ -929,6 +958,47 @@ pub(crate) fn collapsible_card(
 #[cfg(test)]
 mod save_provenance_tests {
     use super::*;
+
+    #[test]
+    fn a_dlss_model_shows_only_while_what_it_is_for_is_in_use() {
+        let mut gp = GamePage { vendor: crate::hw::VENDOR_NVIDIA, ..Default::default() };
+        let none = BTreeMap::new();
+        let shown = |gp: &GamePage, rtx: bool, env: &BTreeMap<String, String>, missing: &str| {
+            let fixed = Fixed { env, args: &[] };
+            ["dlss_model", "rr_model"].map(|k| gp.model_visible(k, rtx, &fixed, |dll| dll != missing))
+        };
+        // Auto is DLSS on an RTX card that has the file; Ray Reconstruction starts off.
+        assert_eq!(shown(&gp, true, &none, ""), [true, false]);
+        assert_eq!(shown(&gp, false, &none, ""), [false, false]);
+        assert_eq!(shown(&gp, true, &none, crate::settings::DLSS_DLL), [false, false]);
+        // Unsaved changes count at once.
+        gp.set_pending("ray_reconstruction", "on");
+        assert_eq!(shown(&gp, true, &none, ""), [true, true]);
+        assert_eq!(shown(&gp, true, &none, crate::settings::DLSS_RR_DLL), [true, false]);
+        gp.set_pending("upscaler", "fsr");
+        assert_eq!(shown(&gp, true, &none, ""), [false, false]);
+        gp.set_pending("upscaler", "dlss");
+        assert_eq!(shown(&gp, true, &none, ""), [true, true]);
+        // A variable the run is given wins over the file.
+        let env = BTreeMap::from([("REVIVE_UPSCALER".to_owned(), "fsr".to_owned())]);
+        assert_eq!(shown(&gp, true, &env, ""), [false, false]);
+        let env = BTreeMap::from([("REVIVE_RR".to_owned(), "0".to_owned())]);
+        assert_eq!(shown(&gp, true, &env, ""), [true, false]);
+        let none = Fixed { env: &none, args: &[] };
+        assert!(gp.model_visible("upscaler", false, &none, |_| false));
+        // Ray Reconstruction's own row follows DLSS; a card that is no RTX is left as it was.
+        let rr = |gp: &GamePage, rtx: bool, files: bool| gp.model_visible("ray_reconstruction", rtx, &none, |_| files);
+        assert!(rr(&gp, true, true));
+        assert!(rr(&gp, true, false), "DLSS chosen: its download is offered");
+        for other in ["fsr", "xess", "off"] {
+            gp.set_pending("upscaler", other);
+            assert!(!rr(&gp, true, true), "{other}");
+            assert!(rr(&gp, false, true), "{other}");
+        }
+        gp.set_pending("upscaler", "default");
+        assert!(rr(&gp, true, true));
+        assert!(!rr(&gp, true, false), "Auto is another upscaler without the file");
+    }
 
     #[test]
     fn mesh_and_native_taa_are_independent_start_options() {

@@ -386,6 +386,41 @@ mod wave32_multi_wave_tests {
     }
 }
 
+/// Unset, `REVIVE_MESH_EXACT` adds no barrier to a mesh program on an NVIDIA card.
+#[cfg(test)]
+mod nvidia_broadcast_tests {
+    use super::super::{TEST_HOST_NVIDIA, TEST_HOST_WAVE32};
+    use super::wave32_multi_wave_tests::lower_mesh;
+    use crate::with_translation_setting as with;
+
+    #[test]
+    fn an_nvidia_card_gets_the_maxima_in_place_of_a_broadcast_and_others_keep_it() {
+        if std::env::var_os("REVIVE_MESH_EXACT").is_some() {
+            return;
+        }
+        // s10 = v_readfirstlane_b32(v0), s11 = s9: counts that need the broadcast
+        let own = [0x7E00_0000 | (10 << 17) | (0x002 << 9) | 256, 0xBE80_0300 | (11 << 16) | 9];
+        // s10 = s8, s11 = s9: the group's own
+        let shared = [0xBE80_0300 | (10 << 16) | 8, 0xBE80_0300 | (11 << 16) | 9];
+        let lowered = |nvidia: bool, threads: u32, prologue: &[u32]| {
+            let l = with(&TEST_HOST_NVIDIA, Some(nvidia), || {
+                with(&TEST_HOST_WAVE32, Some(true), || lower_mesh(threads, true, prologue))
+            });
+            let ops = crate::emit::lower::int_image_load_tests::dxil_names(&l.dxil);
+            let has = |op: &str| ops.iter().any(|n| n == op);
+            assert!(has("dx.op.setMeshOutputCounts"), "{ops:?}");
+            (l.mesh_class, has("dx.op.barrier"))
+        };
+        for threads in [32, 64, 128] {
+            assert_eq!(lowered(true, threads, &own), (Some("no broadcast on NVIDIA"), false));
+            assert_eq!(lowered(false, threads, &own), (Some("exact (broadcast)"), true));
+            for nvidia in [false, true] {
+                assert_eq!(lowered(nvidia, threads, &shared), (Some("exact"), false));
+            }
+        }
+    }
+}
+
 /// `REVIVE_MESH_WAVE32` (`super::mesh_wave_size`). Ported from MrEikka/jaxe 22318a8
 /// (GPL-3.0-or-later).
 #[cfg(test)]

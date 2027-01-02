@@ -11613,9 +11613,9 @@ impl State {
             }
             // The title's own record is executed where it is, in its host
             // copy, unless split in parts, expanded for Zero-GS rectangles, or
-            // sanitized on the GPU (`REVIVE_CLAMP_INDIRECT`, default on for
-            // NVIDIA GPUs whose command streamer halts with `0x887A0006` on
-            // unfilled `0xFFFFFFFF` sentinel slots).
+            // sanitized on the GPU (`REVIVE_CLAMP_INDIRECT`, off unless
+            // asked for: a guard for cards whose command streamer halts with
+            // `0x887A0006` on unfilled `0xFFFFFFFF` sentinel slots).
             let clamp_unsplit =
                 crate::indirect::should_clamp_unsplit(kind, max, count.is_some());
             let unclamped = parts.is_none() && !expand_rects && !clamp_unsplit;

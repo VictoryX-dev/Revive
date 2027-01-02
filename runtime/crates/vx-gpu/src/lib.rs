@@ -139,6 +139,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod rt_nvidia;
 pub use rt::ray_scene_unused;
 mod sampler;
 pub mod shader_cache;
@@ -175,7 +176,7 @@ mod writers;
 
 pub use host::{
     alt_enter, on_alt_enter, on_background_thread, on_clear_background_thread,
-    on_clear_background_thread_handle, on_every_report, on_failure, on_frame_thread, on_report,
+    on_clear_background_thread_handle, on_every_report, on_failure, on_frame_thread, on_report, ready_for_play,
     set_borderless, set_frame_threads, set_stream_topology,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};

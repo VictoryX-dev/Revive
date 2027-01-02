@@ -1085,6 +1085,197 @@ pub const START_OPTIONS: &[StartOption] = &[
         keep: false,
         first: Some("--card-budget"),
     },
+    // The mission fixes (the runtime's `script_fixes.rs`): the launcher's alone, not in the
+    // menu over the game, as a script is corrected when the game loads it.
+    StartOption {
+        key: "fix_lost_lines",
+        label: "Restore lost lines",
+        help: "Spoken lines that never played are heard, and a few no longer repeat without end.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_LOST_LINES"),
+    },
+    StartOption {
+        key: "fix_mission_mixups",
+        label: "Clear mission mix-ups",
+        help: "In missions, orders meant for one person, car or lift no longer go to another.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_MISSION_MIXUPS"),
+    },
+    StartOption {
+        key: "fix_stuck_moments",
+        label: "Keep things moving",
+        help: "Trains run again after one mission, and a partner you call turns up.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_STUCK_MOMENTS"),
+    },
+    StartOption {
+        key: "fix_stunt_jumps",
+        label: "Keep stunt jumps on",
+        help: "Stunt jumps no longer stay off after one mission when you leave its car at the wrong moment.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_STUNT_JUMPS"),
+    },
+    StartOption {
+        key: "fix_script_time",
+        label: "Steady mission timing",
+        help: "Button prompts, waits and reactions in missions last as long at a high frame rate as at 30 FPS.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_SCRIPT_TIME"),
+    },
+    StartOption {
+        key: "fix_full_picks",
+        label: "Full random choice",
+        help: "Random picks of a line, a place or a move can also give the last one on their list.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_FULL_PICKS"),
+    },
+    StartOption {
+        key: "fix_minigame_controls",
+        label: "Full minigame controls",
+        help: "The twin-stick arcade shooter also aims and fires straight up and down.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_MINIGAME_CONTROLS"),
+    },
+    StartOption {
+        key: "fix_hideout_talks",
+        label: "Talks at hideouts",
+        help: "At six hideouts the talk starts half the time; in the original game it never does. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_HIDEOUT_TALKS"),
+    },
+    StartOption {
+        key: "fix_wanted_limit",
+        label: "Five stars after missions",
+        help: "After eight missions the wanted level stops at five stars again, not at six. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_WANTED_LIMIT"),
+    },
+    StartOption {
+        key: "fix_unsure_timing",
+        label: "Steady timing in more places",
+        help: "More waits and steps last as long at a high frame rate as at 30 FPS. Some could become too slow.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_UNSURE_TIMING"),
+    },
+    StartOption {
+        key: "fix_second_group",
+        label: "Player against both groups",
+        help: "In one encounter you are set against a second group too, not twice against the first. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_SECOND_GROUP"),
+    },
+    StartOption {
+        key: "fix_own_dispute",
+        label: "Everyone their own dispute",
+        help: "In one encounter with cars, the second and third person end by their own dispute, not the first one's. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_OWN_DISPUTE"),
+    },
+    StartOption {
+        key: "fix_sleep_scene",
+        label: "Both ways to go to sleep",
+        help: "Going to sleep shows its other scene, the one with the alarm, half the time. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_SLEEP_SCENE"),
+    },
+    StartOption {
+        key: "fix_soft_triggers",
+        label: "Easier breathing",
+        help: "Meditation accepts both triggers pressed most of the way, not only fully. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_SOFT_TRIGGERS"),
+    },
+    StartOption {
+        key: "fix_tiring_prompt",
+        label: "Prompts that do not tire",
+        help: "In one fight challenge each button prompt starts as easy as the first. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_TIRING_PROMPT"),
+    },
+    StartOption {
+        key: "fix_tv_call",
+        label: "Television after a call",
+        help: "The television comes on as soon as a phone call ends, not when the phone closes.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_TV_CALL"),
+    },
+    StartOption {
+        key: "fix_water_level",
+        label: "All water levels",
+        help: "A water level chosen at random can also be the normal one, not only low or high. May be intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_WATER_LEVEL"),
+    },
+    StartOption {
+        key: "fix_third_mood",
+        label: "Third mood in talks",
+        help: "In story talks a third mood can come even when the two leads are not on good terms. Probably intended.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_THIRD_MOOD"),
+    },
+    StartOption {
+        key: "fix_hideout_remark",
+        label: "One more hideout remark",
+        help: "At one more hideout a general remark is heard half the time. The usual reminder can follow right after it.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_HIDEOUT_REMARK"),
+    },
+    StartOption {
+        key: "fix_moved_furniture",
+        label: "Clear the old furniture",
+        help: "When the safehouse furniture is moved, the old set goes at once. Another set may then stay.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_MOVED_FURNITURE"),
+    },
+    StartOption {
+        key: "fix_middle_lift",
+        label: "Hold the middle lift",
+        help: "In one mission the middle lift waits when you leave your companion in it. Risky: it may stay open and stop the mission.",
+        values: OFF_ON,
+        default: "0",
+        keep: false,
+        first: Some("REVIVE_FIX_MIDDLE_LIFT"),
+    },
 ];
 
 /// The menu's own file of a data folder.
@@ -1269,6 +1460,23 @@ mod tests {
             assert!(look.contains(&format!("(\"{v}\", \"look.text.")), "text {v}");
         }
         assert!(look.contains("TEXTS: [(&str, &str, f32); 4]"));
+    }
+
+    /// The mission fixes are the runtime's, each off by default.
+    #[test]
+    fn mission_fixes_match_the_runtime_sources() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/apps/victory/src/script_fixes.rs");
+        let Ok(source) = std::fs::read_to_string(source) else {
+            eprintln!("runtime sources not found; skipped");
+            return;
+        };
+        let fixes: Vec<_> = START_OPTIONS.iter().filter(|o| o.key.starts_with("fix_")).collect();
+        assert_eq!(fixes.len(), 21);
+        for o in fixes {
+            assert_eq!((o.default, o.values), ("0", OFF_ON), "{}", o.key);
+            let pair = format!("(\"{}\", \"{}\")", o.key, o.first.unwrap());
+            assert!(source.contains(&pair), "{pair}");
+        }
     }
 
     fn temp_data(tag: &str) -> PathBuf {

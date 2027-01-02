@@ -16,6 +16,9 @@
 //!   CFG dominance (`shape_mismatch` must be 0).
 //! - `1` (default): live exact counts. A program without a plan keeps the
 //!   declared maxima, counted by reason.
+//!
+//! Unset on an NVIDIA card, a program whose counts would need a broadcast
+//! through the group's memory also keeps the maxima ([`broadcast_wanted`]).
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -69,6 +72,17 @@ pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
         let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
         (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
     })
+}
+
+/// Whether a program whose counts are not provably the group's own may send lane 0's through
+/// the group's memory (two LDS dwords and a group barrier before the count call). Not on an
+/// NVIDIA card unless `REVIVE_MESH_EXACT` is set: an RTX 3080 Ti's driver removes the device
+/// (`0x887A0006`) at such a program while the world loads. `verify`, which declares the maxima
+/// and keeps only the barrier, hangs as well, and without the barrier nothing does.
+pub(super) fn broadcast_wanted(nvidia: bool) -> bool {
+    !nvidia
+        || forced()
+        || std::env::var_os("REVIVE_MESH_EXACT").is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 thread_local! {

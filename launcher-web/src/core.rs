@@ -1590,6 +1590,16 @@ impl Core {
             let appdata = settings::local_appdata();
             self.apply_sdk_outcome(outcome, &appdata, true);
         }
+        use crate::sdk_install::{FG_NAME, FgOutcome};
+        match self.sdk_installer.poll_fg_completed() {
+            Some(FgOutcome::Installed) => self.say(
+                format!("Installed {FG_NAME}. Turn on Frame generation unlock to use it."),
+                "ok",
+            ),
+            Some(FgOutcome::Cancelled) => self.say(format!("Cancelled {FG_NAME} download."), "info"),
+            Some(FgOutcome::Failed { error }) => self.say(format!("{FG_NAME} install failed: {error}"), "err"),
+            None => {}
+        }
     }
 
     pub(crate) fn apply_sdk_outcome(
@@ -1747,7 +1757,7 @@ impl Core {
             None
         };
 
-        let bundles: Vec<serde_json::Value> = SdkKind::ALL
+        let mut bundles: Vec<serde_json::Value> = SdkKind::ALL
             .into_iter()
             .map(|kind| {
                 let (active_dir, configured_dir) = match kind {
@@ -1825,6 +1835,13 @@ impl Core {
                 })
             })
             .collect();
+        if crate::sdk_install::needs_fg_unlock(self.hw.gpu()) {
+            bundles.push(crate::sdk_install::fg_bundle_view(
+                runtime_dir.as_deref(),
+                local_appdata,
+                global_blocked,
+            ));
+        }
 
         serde_json::json!({
             "gpu_vendor": gpu_vendor,
@@ -1840,8 +1857,12 @@ impl Core {
 
     pub fn start_sdk_install(&mut self, kind_str: &str) -> Result<(), String> {
         self.poll_sdk_install();
-        let kind = crate::sdk_install::SdkKind::parse(kind_str)
-            .ok_or_else(|| format!("Unknown SDK bundle: {kind_str}"))?;
+        let fg_unlock =
+            kind_str == crate::sdk_install::FG_ID && crate::sdk_install::needs_fg_unlock(self.hw.gpu());
+        let kind = crate::sdk_install::SdkKind::parse(kind_str);
+        if kind.is_none() && !fg_unlock {
+            return Err(format!("Unknown SDK bundle: {kind_str}"));
+        }
         if self.running() {
             return Err("Close the game before installing SDK files.".into());
         }
@@ -1851,6 +1872,15 @@ impl Core {
         if self.sdk_installer.is_active() {
             return Err("Another SDK download is already in progress.".into());
         }
+        let Some(kind) = kind else {
+            let runtime_dir = self.runtime_dir().ok_or("revive-runtime.exe was not found.")?;
+            self.preparation.disarm_play();
+            return self.sdk_installer.start_fg_unlock(
+                &runtime_dir,
+                &settings::local_appdata(),
+                self.wake.clone(),
+            );
+        };
         let configured = match kind {
             crate::sdk_install::SdkKind::Dlss => self.user.dlss_dir.as_deref(),
             crate::sdk_install::SdkKind::Xess => self.user.xess_dir.as_deref(),

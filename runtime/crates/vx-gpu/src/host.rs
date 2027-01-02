@@ -235,6 +235,18 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
     keep_small_kind(crate::allocators::DIRECT, number, (lease, list), held);
 }
 
+/// Whether uploads go to the graphics queue, ahead of the lists that read
+/// them, in place of the copy queue: on NVIDIA always, elsewhere never.
+/// NVIDIA's copy and graphics queues share one hardware queue: a copy list
+/// runs behind the graphics work already queued, not beside it, and the
+/// submission behind it stands at its wait. Tequila v1.1.0
+/// (`host/upload_prelude.rs`, after VODKA v0.9.0 `8dfa9ed2`,
+/// GPL-3.0-or-later) measured that wait on an RTX 4080 SUPER (0.25 ms against
+/// 0.09 ms between two submissions, 8 or 9 times a frame); not measured here.
+fn uploads_on_graphics() -> bool {
+    vx_shader::emit::host_nvidia()
+}
+
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
 fn keep_copy(number: u64, (lease, list): Small) {
@@ -2605,16 +2617,19 @@ pub(crate) unsafe fn uav_barriers_for<'a>(
 /// threads once gameplay begins (unless `REVIVE_BG_PROCESSING=1`), keeping
 /// driver background threads from contending with frame rendering. Where they
 /// are left on, `REVIVE_D3D_BG_WATCH` can hold them back (`crate::d3dbg`).
+///
+/// On NVIDIA cards they always end, whatever the variable says, and before the
+/// title starts ([`ready_for_play`]): in frames the processor limits, its
+/// driver's threads took 15 to 35 % of it, over 3 to 6 cores (larp-more-better
+/// v0.6.3's measurement, by way of Tequila 1.1.0; both GPL-3.0-or-later). Windows
+/// only grants it in Developer Mode.
 pub(crate) fn disable_background_processing() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if std::env::var("REVIVE_BG_PROCESSING").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
-            tracing::info!("host device: D3D12 driver background processing kept enabled (REVIVE_BG_PROCESSING=1)");
-            crate::d3dbg::start();
-            return;
-        }
         let Some(host) = host() else { return };
-        if host.is_discrete_nvidia() {
+        let nvidia = host.is_discrete_nvidia();
+        if !nvidia && std::env::var("REVIVE_BG_PROCESSING").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
+            tracing::info!("host device: D3D12 driver background processing kept enabled (REVIVE_BG_PROCESSING=1)");
             crate::d3dbg::start();
             return;
         }
@@ -2628,9 +2643,19 @@ pub(crate) fn disable_background_processing() {
                     None,
                 )
             } {
+                Ok(()) if nvidia => {
+                    tracing::info!("host device: D3D12 driver background processing disabled for play");
+                }
                 Ok(()) => tracing::info!(
                     "host device: D3D12 driver background processing disabled for play (REVIVE_BG_PROCESSING=1 keeps it)"
                 ),
+                Err(e) if nvidia => {
+                    tracing::info!(
+                        error = %e,
+                        "host device: D3D12 driver background processing stays on, Windows refused (it asks for Developer Mode)"
+                    );
+                    crate::d3dbg::start();
+                }
                 Err(e) => {
                     tracing::debug!(error = %e, "host device: SetBackgroundProcessingMode not applied");
                     crate::d3dbg::start();
@@ -2638,6 +2663,16 @@ pub(crate) fn disable_background_processing() {
             }
         }
     });
+}
+
+/// What NVIDIA cards get before the title starts: the driver's background work
+/// ended and its command memory taken ahead. Nothing on any other card. Needs
+/// the host device ([`host`]), so it is made here if nothing made it yet.
+pub fn ready_for_play() {
+    if host().is_some_and(Host::is_discrete_nvidia) {
+        disable_background_processing();
+        crate::allocators::take_memory_ahead();
+    }
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -10355,6 +10390,9 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        if uploads_on_graphics() {
+            return self.uploads_ahead(number, copies);
+        }
         // Behind the host queues' writes (D3D12 debug error 1047): every class
         // except batches that only contain the fed heap, which no host queue
         // writes ([`Host::copies_behind_queues`]). Ported from MrEikka/jaxe
@@ -10483,6 +10521,78 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .note_copies(&piece_targets, done);
         }
+    }
+
+    /// NVIDIA: the copies of [`Host::copy_send`] on the graphics queue, in
+    /// one list of their own ahead of submission `number`'s lists, and none
+    /// on the copy queue ([`uploads_on_graphics`]). Nothing waits for them:
+    /// the graphics queue runs them before whatever it gets next, tile
+    /// mappings sent before them are made by then, and every compute queue
+    /// submission from here on goes behind them ([`Host::sends_signal`]).
+    /// The first copy to a buffer promotes it from the common state and the
+    /// end of the call lets it decay back; between two runs (the later
+    /// writes bytes of the earlier again) a transition orders them.
+    fn uploads_ahead(&self, number: u64, copies: &[CopyRef<'_>]) {
+        let _zone = vx_tracy::zone!("uploads ahead of the lists");
+        let info = |i: usize| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let count = runs.len();
+        if count == 0 {
+            return;
+        }
+        let Some(small) = self.small_list() else {
+            fail(format_args!("no host list for the uploads ahead of a submission's lists"));
+        };
+        let list = &small.1;
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        for run in 0..count {
+            // (destination, a copy to it), for the transitions behind the run.
+            let mut written: Vec<(usize, usize)> = Vec::new();
+            runs.emit(run, info, true, |i, len| {
+                let c = &copies[i];
+                // SAFETY: the list is open; the caller keeps both buffers
+                // until submission `number` has finished.
+                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                local[2 * c.class as usize] += 1;
+                local[2 * c.class as usize + 1] += len;
+                let to = c.to.as_raw() as usize;
+                if run + 1 < count && written.iter().all(|w| w.0 != to) {
+                    written.push((to, i));
+                }
+            });
+            if !written.is_empty() {
+                let back: Vec<D3D12_RESOURCE_BARRIER> = written
+                    .iter()
+                    .map(|&(_, i)| {
+                        transition(copies[i].to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+                    })
+                    .collect();
+                // SAFETY: live buffers, each promoted by the copies above.
+                unsafe { list.ResourceBarrier(&back) };
+            }
+        }
+        self.sends_made.store(true, Ordering::Relaxed);
+        // SAFETY: a list of ours, recorded above, on our queue.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the uploads ahead of a submission's lists could not be sent ({e})"));
+        }
+        keep_small(number, small, Vec::new());
+        for (counter, n) in COPY_COUNTS.iter().zip(local) {
+            if n != 0 {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -13132,6 +13242,10 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
+        // The graphics queue orders its own mappings and copies.
+        if uploads_on_graphics() {
+            return;
+        }
         let value = self.geom_tiles_sent.load(Ordering::Acquire);
         let elide = crate::submitcpu::elide_redundant_queue_waits();
         let mut watermark = self.tiles_waited.load(Ordering::Relaxed);
@@ -13622,6 +13736,10 @@ impl Host {
     pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
         let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
         self.pool_taken_queue_twin_sync();
+        if crate::poolheap::presses() && crate::descriptor::released_waits() {
+            self.settle(submitted, WHY_POOL);
+            crate::descriptor::let_go_released_now();
+        }
         let slots = crate::descriptor::slots_placed_in(&heaps);
         let let_go = if slots.is_empty() {
             vec![0; heaps.len()]
@@ -13636,12 +13754,35 @@ impl Host {
     /// pointing into replaced alias pools, drains landed host lists, sweeps ended
     /// staged views, drops retired objects inline, waits (bounded) for `vx-reaper`,
     /// and frees any replaced pool heaps whose reference count has reached zero.
+    /// On NVIDIA cards of up to 12 GB (`crate::poolheap::presses`) Ray
+    /// Reconstruction's guides go too, and it is all done again within the same
+    /// time while a pool is still held: the title's other threads may still be
+    /// releasing what was in it.
     fn let_replaced_pools_go_first(&self) -> (bool, usize) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        if !crate::poolheap::presses() {
+            return self.let_replaced_pools_go_until(until);
+        }
+        crate::rr::reset_guides(None);
+        loop {
+            let (all, held) = self.let_replaced_pools_go_until(until);
+            if held == 0 || std::time::Instant::now() >= until {
+                return (all, held);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// One pass of [`Host::let_replaced_pools_go_first`], waiting no longer than `until`.
+    fn let_replaced_pools_go_until(&self, until: std::time::Instant) -> (bool, usize) {
         let rest = || until.saturating_duration_since(std::time::Instant::now());
         {
             let mut submitted = sendprep::lock(&self.submitted);
             self.settle(&mut submitted, WHY_POOL);
+            if crate::poolheap::presses() {
+                // (Also between two looks, which the next line keeps apart.)
+                crate::descriptor::let_go_released_now();
+            }
             self.let_replaced_pools_go(&mut submitted, now_ms());
         }
         // Landed lists not yet recycled by `lander` still hold references to
@@ -20736,7 +20877,13 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | ReVIve {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        // Until the world is built the text stays the same from second to second: a program that
+        // knows a game by its window's title (a clip recorder) can then find it while it loads.
+        let text = if crate::pipeline::world_built() {
+            format!(" | ReVIve {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name())
+        } else {
+            format!(" | ReVIve {}", build_name())
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -21650,6 +21797,16 @@ impl Host {
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
+        let swap_chain = streamline.then(|| p.swap_chain.clone());
+        let given = swap_chain.as_ref().map(|swap_chain| crate::slfg::Presented {
+            host: self,
+            swap_chain,
+            shown,
+            over: &laid,
+            size: [width, height],
+            format,
+            whole,
+        });
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -21675,8 +21832,8 @@ impl Host {
             {
                 {
                     let _zone = vx_tracy::zone!("swap chain Present");
-                    if streamline {
-                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    if let Some(given) = &given {
+                        crate::slfg::before_present(crate::reflex::presenting(), given);
                     }
                     presented(p.swap_chain.Present(0, present_flags()));
                     if streamline {
@@ -21840,8 +21997,8 @@ impl Host {
             {
                 let _zone = vx_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                if let Some(given) = &given {
+                    crate::slfg::before_present(crate::reflex::presenting(), given);
                 }
                 if apart {
                     // The swap chain's own queue: the picture into its buffer there.

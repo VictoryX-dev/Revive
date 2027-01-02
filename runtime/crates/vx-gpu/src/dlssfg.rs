@@ -113,7 +113,7 @@ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
-const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+pub(crate) const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// The state our pictures (the kept frame and the generated ones) are in
 /// between the lists that use them: the two they are shown from, a copy
@@ -1027,7 +1027,12 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+/// The copies kept in turn while Streamline generates: it may still read a
+/// frame's depth and motion vectors after that frame's present returned, so the
+/// next frame must not write over them. Every other generator keeps one pair.
+const STREAMLINE_COPIES: usize = 3;
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted (`None` records a missed upscaler dispatch on that list);
@@ -1100,9 +1105,10 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let keep = if crate::slfg::live() { STREAMLINE_COPIES } else { 1 };
+    let mut pool = held(&COPIES);
+    if let Some(copies) = next_in_turn(&mut pool, keep, |c| c.made_for == [depth_key, vectors_key]) {
+        return Some(copies);
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -1122,8 +1128,47 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    pool.push(made.clone());
     Some(made)
+}
+
+/// The member of `pool` used longest ago, moved to the end as the newest, once
+/// `keep` of them are there; `None`: one more is to be made and pushed. Members
+/// that do not `fit`, and any past `keep`, are let go of.
+fn next_in_turn<T>(pool: &mut Vec<Arc<T>>, keep: usize, fit: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+    pool.retain(|c| fit(c));
+    let over = pool.len().saturating_sub(keep);
+    pool.drain(..over);
+    if pool.len() < keep {
+        return None;
+    }
+    pool.rotate_left(1);
+    pool.last().cloned()
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_copies_take_turns_and_others_keep_one() {
+    let run = |keep: usize, frames: usize| {
+        let mut pool: Vec<Arc<usize>> = Vec::new();
+        let mut made = 0;
+        let used: Vec<usize> = (0..frames)
+            .map(|_| {
+                *next_in_turn(&mut pool, keep, |_| true).unwrap_or_else(|| {
+                    pool.push(Arc::new(made));
+                    made += 1;
+                    pool[pool.len() - 1].clone()
+                })
+            })
+            .collect();
+        (used, made)
+    };
+    assert_eq!(run(1, 4), (vec![0, 0, 0, 0], 1));
+    assert_eq!(run(3, 7), (vec![0, 1, 2, 0, 1, 2, 0], 3));
+    // Another size lets the old ones go; fewer to keep drops the oldest.
+    let mut pool: Vec<Arc<usize>> = (0..3).map(Arc::new).collect();
+    assert_eq!(next_in_turn(&mut pool, 1, |_| true).as_deref(), Some(&2));
+    assert!(next_in_turn(&mut pool, 3, |_| false).is_none() && pool.is_empty());
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -2854,7 +2899,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -3818,14 +3863,14 @@ const LONGEST_STEP: Duration = Duration::from_millis(100);
 /// load, a pause, a hitch: a picture made between the frames on each side of it would show
 /// neither), or with the window out of focus. Ported from skuza-oss/vodka
 /// (GPL-3.0-or-later), `Cadence::arrive`.
-fn discontinuity(step: Duration, focused: bool) -> bool {
+pub(crate) fn discontinuity(step: Duration, focused: bool) -> bool {
     !focused || step > LONGEST_STEP
 }
 
 /// Whether `swap_chain`'s window is in front (or none is: then nothing is cut). A window of
 /// this process in front counts. Ported from skuza-oss/vodka (GPL-3.0-or-later),
 /// `focused_window`, with the window's root and process also compared.
-fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
+pub(crate) fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId};
     // SAFETY: queries of the live swap chain and of window handles; no focus is taken.
     unsafe {
@@ -4404,10 +4449,6 @@ pub(crate) struct ForStreamline {
     pub vectors: ID3D12Resource,
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
-    /// Whether the camera came from the title's viewport record (else a
-    /// projection of the dispatch's planes and field of view, the camera's
-    /// motion left to the motion vectors, as Darner does).
-    pub camera: bool,
     view: View,
     earlier: View,
     jitter: [f32; 2],
@@ -4416,78 +4457,46 @@ pub(crate) struct ForStreamline {
     depth_inverted: bool,
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).
-    pub keep: Box<dyn std::any::Any + Send>,
+    pub keep: Arc<dyn std::any::Any + Send + Sync>,
 }
 
-/// The view of the last frame given to Streamline, and whether it was the
-/// title's camera.
-static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
+/// The view of the last frame given to Streamline, while nothing came between
+/// that and the next ([`streamline_cut`]).
+static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
-impl View {
-    /// No camera record: the camera at the origin looking down its negative
-    /// third axis, with the dispatch's planes, field of view and the render
-    /// size's aspect.
-    fn projection_only(inputs: &Inputs) -> Option<View> {
-        let (near, far) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let fov = f64::from(inputs.fov);
-        let aspect = f64::from(inputs.render[0].max(1)) / f64::from(inputs.render[1].max(1));
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1) {
-            return None;
-        }
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
-            (near / (far - near), near * far / (far - near))
-        } else {
-            (far / (near - far), near * far / (near - far))
-        };
-        let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
-        let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View {
-            to_world: identity,
-            from_world: identity,
-            to_clip,
-            from_clip,
-            near: near as f32,
-            far: far as f32,
-            fov: fov as f32,
-            aspect: aspect as f32,
-        })
-    }
+/// The next frame given to Streamline starts anew: nothing is generated between
+/// it and the one before.
+pub(crate) fn streamline_cut() {
+    *held(&SL_EARLIER) = None;
 }
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
-/// Streamline's frame generation; `None` without one or without a usable
-/// camera.
-pub(crate) fn for_streamline() -> Option<ForStreamline> {
+/// Streamline's frame generation; `None` without one or without the title's
+/// camera. `reset`: what lies between this frame and the one before is no step
+/// of the title's.
+pub(crate) fn for_streamline(reset: bool) -> Option<ForStreamline> {
     let inputs = take_submitted()?;
-    let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
-    let camera = recorded.is_some();
-    let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
+    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         NO_CAMERA.fetch_add(1, Relaxed);
-        *held(&SL_EARLIER) = None;
+        streamline_cut();
         return None;
     };
-    let mut earlier_slot = held(&SL_EARLIER);
-    // A change between the title's camera and none starts anew.
-    let earlier = earlier_slot.filter(|(_, was)| *was == camera).map(|(v, _)| v);
-    *earlier_slot = Some((view, camera));
-    drop(earlier_slot);
+    // On a reset both transforms are this camera's own.
+    let earlier = held(&SL_EARLIER).replace(view).filter(|_| !reset && !inputs.reset);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),
         render: inputs.render,
         vectors_size: inputs.vectors_size,
-        camera,
         view,
         earlier: earlier.unwrap_or(view),
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || earlier.is_none(),
+        reset: earlier.is_none(),
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
-        keep: Box::new(inputs.copies.clone()),
+        keep: inputs.copies.clone(),
     })
 }
 
@@ -4520,7 +4529,9 @@ impl ForStreamline {
             camera_far: self.view.far,
             camera_fov: self.view.fov,
             camera_aspect_ratio: self.view.aspect,
-            motion_vectors_invalid_value: 0.0,
+            // Unset, as Streamline has it: 0 is the real motion of whatever the
+            // camera follows (the player, the car being driven).
+            motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,

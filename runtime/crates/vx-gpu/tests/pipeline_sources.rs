@@ -82,6 +82,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("regions", "memory region alias tracking"),
     ("residency", "MakeResident / Evict paging manager"),
     ("rr", "DLSS Ray Reconstruction guide capture at draws and dispatches, not shader/PSO naming"),
+    ("rt_nvidia", "order of ray tracing builds on NVIDIA, not shader/PSO naming"),
     ("safecopy", "safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
     ("sharded_map", "64-way cache-line-aligned sharded placed-texture address tables"),

@@ -456,6 +456,10 @@ pub fn resetting() {
     crate::rr::reset_guides(None);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    if was != NOT_TAKEN && upscaler_of(was) == DLSS && upscaler_of(asked) != DLSS {
+        // Ray Reconstruction goes with DLSS: no dispatch comes that would let these go.
+        crate::rr::release_guides();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -1422,6 +1426,30 @@ fn preset_hints(
     ]
 }
 
+/// The settings' Super Resolution model (0: by card and mode).
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for a Super Resolution model (`None`: by card and mode), taken at the next dispatch,
+/// which makes the feature anew if it was made with another.
+pub fn ask_preset(preset: Option<u32>) {
+    ASKED_PRESET.store(preset.unwrap_or(0), Relaxed);
+}
+
+/// What `REVIVE_DLSS_PRESET` names as a preset number; `None` for nothing, or nothing known.
+pub fn named_preset(raw: &str) -> Option<u32> {
+    (!raw.trim().is_empty()).then(|| parse_preset(Some(raw), 0).ok()).flatten()
+}
+
+/// The preset every mode is asked with: the variable's, else the settings' (`dlss_model`).
+fn chosen_preset(named: Option<u32>, asked: u32) -> Option<u32> {
+    named.or((asked != 0).then_some(asked))
+}
+
+/// Whether DLSS is what upscales as the settings stand: chosen, or the default's pick.
+pub fn in_use() -> bool {
+    resolve_upscaler(effective_asked_upscaler(), ready).0 == DLSS
+}
+
 fn preset_for_quality(arch: crate::mfg::Arch, preset_override: Option<u32>, quality: i32) -> u32 {
     if let Some(p) = preset_override {
         return p;
@@ -1662,6 +1690,8 @@ struct Feature {
     /// `None`: Super Resolution; `Some(packed)`: Ray Reconstruction with
     /// packed (`true`) or separate (`false`) roughness.
     packed: Option<bool>,
+    /// The model it was made with ([`FeatureRequest::preset`]).
+    preset: u32,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1714,6 +1744,17 @@ struct FeatureRequest {
     quality: i32,
     auto_exposure: bool,
     packed: Option<bool>,
+    /// The models asked: Super Resolution's (`None`: by card and mode) and Ray Reconstruction's.
+    sr_preset: Option<u32>,
+    rr_preset: u32,
+}
+
+impl FeatureRequest {
+    /// The model that the feature this asks for is made with on a card of `arch`: the one by card
+    /// and mode where none is asked, so that asking for that very one makes no feature anew.
+    fn preset(&self, arch: crate::mfg::Arch) -> u32 {
+        if self.packed.is_some() { self.rr_preset } else { preset_for_quality(arch, self.sr_preset, self.quality) }
+    }
 }
 
 struct FeatureSlot<T = Feature> {
@@ -1745,6 +1786,8 @@ struct Context {
     camera_cut: Mutex<crate::dlssfg::CameraCutTracker>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
+    /// Dispatches in a row that Ray Reconstruction drew ([`spare_sr_goes`]).
+    rr_run: AtomicU64,
     /// Made for FSR or DittoSR: the runtime's side ([`crate::fsr`]); none otherwise.
     fsr: Option<crate::fsr::Context>,
     /// Made for Intel XeSS: the runtime's side ([`crate::xess`]); none otherwise.
@@ -1888,6 +1931,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_feature: Mutex::new(FeatureSlot::default()),
         camera_cut: Mutex::new(crate::dlssfg::CameraCutTracker::default()),
         dispatches: AtomicU64::new(0),
+        rr_run: AtomicU64::new(0),
         fsr,
         xess,
     };
@@ -2065,7 +2109,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
+    let FeatureRequest { render, output, quality, auto_exposure, packed, sr_preset, rr_preset } = request;
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -2093,8 +2137,8 @@ fn make_feature(
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
 
-    let rr_preset = packed.map(|_| crate::rr::preset());
-    for (hint, preset) in preset_hints(ngx.arch, ngx.preset_override, rr_preset) {
+    let rr_preset = packed.map(|_| rr_preset);
+    for (hint, preset) in preset_hints(ngx.arch, sr_preset, rr_preset) {
         map.set_u32(hint, preset);
     }
     let (feature_id, kind_label, chosen_preset) = if let (Some(roughness_packed), Some(rr_preset)) = (packed, rr_preset) {
@@ -2103,7 +2147,7 @@ fn make_feature(
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
         (NGX_FEATURE_SUPER_SAMPLING_DENOISING, "Ray Reconstruction", rr_preset)
     } else {
-        (NGX_FEATURE_SUPER_SAMPLING, "DLSS", preset_for_quality(ngx.arch, ngx.preset_override, quality))
+        (NGX_FEATURE_SUPER_SAMPLING, "DLSS", preset_for_quality(ngx.arch, sr_preset, quality))
     };
 
     let mut handle = std::ptr::null_mut();
@@ -2142,6 +2186,7 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
+        preset: request.preset(ngx.arch),
     })
 }
 
@@ -2161,6 +2206,7 @@ fn ensure_feature(
             && render[1] <= f.render[1]
             && (f.auto_exposure || !request.auto_exposure)
             && f.packed == request.packed
+            && f.preset == request.preset(ngx.arch)
     }) {
         return (slot.feature.clone(), false);
     }
@@ -2190,10 +2236,27 @@ fn enabled_by_default(name: &str) -> bool {
 }
 
 /// Keep the DLSS Super Resolution feature resident while DLSS Ray Reconstruction
-/// is active (`REVIVE_DLSS_KEEP_SR`: default on; `0`/`off` frees SR when RR runs).
-fn keep_sr_with_rr() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| enabled_by_default("REVIVE_DLSS_KEEP_SR"))
+/// is active (`REVIVE_DLSS_KEEP_SR`: `1` always, `0`/`off` never; unset, until
+/// [`spare_sr_goes`]).
+fn keep_sr_with_rr() -> Option<bool> {
+    static KEEP: OnceLock<Option<bool>> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var_os("REVIVE_DLSS_KEEP_SR").map(|_| enabled_by_default("REVIVE_DLSS_KEEP_SR"))
+    })
+}
+
+/// Dispatches in a row Ray Reconstruction draws before the spare goes, so that
+/// a mode still settling does not make and free it in turn.
+const SPARE_SR_RUN: u64 = 30;
+
+/// Whether the Super Resolution feature beside Ray Reconstruction is let go
+/// of. One frame without the G-buffer makes it, and at 3440x1440 it then holds
+/// some 250 MB that a full card needs for what the frame draws to.
+fn spare_sr_goes(keep: Option<bool>, rr_run: u64, tight: impl FnOnce() -> bool) -> bool {
+    match keep {
+        Some(keep) => !keep,
+        None => rr_run >= SPARE_SR_RUN && tight(),
+    }
 }
 
 fn prewarm_sr_enabled() -> bool {
@@ -2656,6 +2719,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             quality,
             auto_exposure,
             packed: None,
+            sr_preset: chosen_preset(ngx.preset_override, ASKED_PRESET.load(Relaxed)),
+            rr_preset: crate::rr::preset(),
         };
 
         let rr_reset = reset || crate::rr::switching(true);
@@ -2708,8 +2773,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 list.hold(Box::new(feature));
                 if succeeded(result) {
                     evaluated_reset = Some(effective_reset);
-                    if !keep_sr_with_rr() {
-                        release_idle(&ctx.feature);
+                    let rr_run = ctx.rr_run.fetch_add(1, Relaxed) + 1;
+                    if spare_sr_goes(keep_sr_with_rr(), rr_run, crate::cardmem::tight) {
+                        if release_idle(&ctx.feature) {
+                            tracing::info!(
+                                rr_run,
+                                "DLSS: the Super Resolution model is let go of, Ray Reconstruction draws and the card \
+                                 is nearly full or REVIVE_DLSS_KEEP_SR=0"
+                            );
+                        }
                     } else if made && prewarm_sr_enabled() {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(rr_request, slot.feature.is_some(), slot.refused)
@@ -2741,6 +2813,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if evaluated_reset.is_none() {
+            ctx.rr_run.store(0, Relaxed);
             if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
                 crate::rr::release_guides();
             }
@@ -2928,6 +3001,17 @@ mod tests {
         assert_eq!(default_preset(Arch::Ada), 13);
         assert_eq!(default_preset(Arch::Blackwell), 13);
         assert_eq!(default_preset(Arch::Other), 13);
+    }
+
+    #[test]
+    fn the_variable_wins_over_the_settings_dlss_model() {
+        assert_eq!(super::chosen_preset(None, 0), None);
+        assert_eq!(super::chosen_preset(None, super::PRESET_L), Some(super::PRESET_L));
+        assert_eq!(super::chosen_preset(Some(super::PRESET_K), super::PRESET_L), Some(super::PRESET_K));
+        assert_eq!(super::chosen_preset(Some(0), super::PRESET_L), Some(0));
+        assert_eq!(super::named_preset(" "), None);
+        assert_eq!(super::named_preset("l"), Some(super::PRESET_L));
+        assert_eq!(super::named_preset("z"), None);
     }
 
     #[test]
@@ -3154,14 +3238,37 @@ mod tests {
             quality: 2,
             auto_exposure: true,
             packed: Some(true),
+            sr_preset: None,
+            rr_preset: 4,
         };
         let sr = super::FeatureRequest { packed: None, ..rr };
+        // Each feature goes by its own model: another one for Ray Reconstruction leaves
+        // Super Resolution's feature as it is, and the other way round.
+        let arch = crate::mfg::Arch::AmpereTuring;
+        assert_eq!((rr.preset(arch), sr.preset(arch)), (4, super::PRESET_K));
+        // Auto's own model asked by name is the same model; another is not.
+        let named = |preset| super::FeatureRequest { sr_preset: Some(preset), ..sr }.preset(arch);
+        assert_eq!(named(super::PRESET_K), sr.preset(arch));
+        assert_ne!(named(super::PRESET_M), sr.preset(arch));
+        let other = super::FeatureRequest { sr_preset: Some(super::PRESET_K), ..rr };
+        assert_eq!(other.preset(arch), rr.preset(arch));
+        assert_eq!(super::FeatureRequest { rr_preset: 5, ..sr }.preset(arch), sr.preset(arch));
         assert_eq!(super::standby_request(rr, false, None), Some(sr));
         assert_eq!(super::standby_request(rr, true, None), None);
         assert_eq!(super::standby_request(rr, false, Some(sr)), None);
         assert!(!super::prewarm_room(8 << 30, 1 << 30));
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
         assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
+
+    #[test]
+    fn the_spare_sr_model_goes_only_from_a_full_card_once_rr_has_settled() {
+        use super::{SPARE_SR_RUN, spare_sr_goes};
+        assert!(!spare_sr_goes(None, SPARE_SR_RUN - 1, || true));
+        assert!(!spare_sr_goes(None, SPARE_SR_RUN, || false));
+        assert!(spare_sr_goes(None, SPARE_SR_RUN, || true));
+        assert!(!spare_sr_goes(Some(true), SPARE_SR_RUN, || true));
+        assert!(spare_sr_goes(Some(false), 1, || false));
     }
 
     #[test]

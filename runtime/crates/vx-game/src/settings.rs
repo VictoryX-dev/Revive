@@ -40,6 +40,10 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`vx_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// DLSS Super Resolution's model (`vx_gpu::dlss`), as NGX's preset number.
+    DlssModel,
+    /// DLSS Ray Reconstruction's model (`vx_gpu::rr`), as NGX's preset number.
+    RrModel,
     /// AMD FSR Ray Regeneration (`vx_gpu::native_denoiser`): 0 off, 1 on.
     RayRegeneration,
     /// The upscaled picture's sharpening (`vx_gpu::sharpen`): 0 off
@@ -88,6 +92,8 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::RayReconstruction => Some("off"),
+            Target::DlssModel => Some("by card and mode"),
+            Target::RrModel => Some("D"),
             Target::RayRegeneration => Some("off"),
             Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("off"),
@@ -117,6 +123,8 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::RayReconstruction
+            | Target::DlssModel
+            | Target::RrModel
             | Target::RayRegeneration
             | Target::Sharpening
             | Target::HudPlacement
@@ -369,14 +377,34 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("REVIVE_UPSCALER_SCALE"),
     },
     Setting {
+        key: "dlss_model",
+        page: Page::Picture,
+        label: "DLSS model",
+        about: "The model DLSS Super Resolution upscales with. Default: K on RTX 20 and 30; on RTX 40 and 50 K, and M or L in the performance modes. L and M are newer and slower, most of all on RTX 20 and 30. While Ray Reconstruction is on, used only for frames it cannot do. NVIDIA RTX cards.",
+        target: Target::DlssModel,
+        choices: &[c("K", 11.0), c("L", 12.0), c("M", 13.0)],
+        when: When::Now,
+        env: Some("REVIVE_DLSS_PRESET"),
+    },
+    Setting {
         key: "ray_reconstruction",
         page: Page::Picture,
         label: "DLSS Ray Reconstruction",
-        about: "Uses NVIDIA DLSS 4 Transformer Ray Reconstruction (dlss\\nvngx_dlssd.dll, Preset E on v310+) in place of DLSS Super Resolution, bypassing the title's spatial/temporal reflection denoiser for sharper ray-traced reflections and lower GPU overhead. Falls back to DLSS SR on frames without G-buffer inputs. NVIDIA RTX cards.",
+        about: "Uses NVIDIA DLSS 4 Transformer Ray Reconstruction (dlss\\nvngx_dlssd.dll) in place of DLSS Super Resolution, bypassing the title's spatial/temporal reflection denoiser for sharper ray-traced reflections and lower GPU overhead. Falls back to DLSS SR on frames without G-buffer inputs. NVIDIA RTX cards.",
         target: Target::RayReconstruction,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("REVIVE_RR"),
+    },
+    Setting {
+        key: "rr_model",
+        page: Page::Picture,
+        label: "Ray Reconstruction model",
+        about: "The model DLSS Ray Reconstruction cleans up and upscales with. D, the default, leaves no copies of a moving car behind it; E is newer and can leave them on some cards (seen on an RTX 3080 Ti). Both are equally fast there. NVIDIA RTX cards.",
+        target: Target::RrModel,
+        choices: &[c("D", 4.0), c("E", 5.0)],
+        when: When::Now,
+        env: Some("REVIVE_RR_PRESET"),
     },
     Setting {
         key: "ray_regeneration",

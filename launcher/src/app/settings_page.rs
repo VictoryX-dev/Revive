@@ -81,8 +81,10 @@ static CATEGORIES: [Category; 8] = [
         main: &[
             G("upscaler"),
             G("upscaler_mode"),
+            G("dlss_model"),
             G("upscaler_sharpening"),
             G("ray_reconstruction"),
+            G("rr_model"),
             G("ray_regeneration"),
             S("mip_bias"),
             G("frame_generation"),
@@ -238,7 +240,16 @@ impl LauncherApp {
             args: &self.d.plan.args,
         };
         match item {
-            G(k) => self.game_page.game_visible(k) && !crate::gamepage::GamePage::game_overridden(k, &fixed),
+            G(k) => {
+                self.game_page.game_visible(k)
+                    && !crate::gamepage::GamePage::game_overridden(k, &fixed)
+                    && self.game_page.model_visible(
+                        k,
+                        self.hw.gpu().is_some_and(crate::hw::GpuInfo::is_rtx),
+                        &fixed,
+                        |dll| self.d.facts.paths.has_dlss_file(fixed.env, dll),
+                    )
+            }
             S(k) => self.game_page.start_visible(k) && !crate::gamepage::GamePage::start_overridden(k, &fixed),
             L(_) => true,
         }

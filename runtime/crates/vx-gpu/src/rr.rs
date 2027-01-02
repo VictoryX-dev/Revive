@@ -11,7 +11,7 @@
 mod convert;
 pub(crate) mod gbuffer;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -85,8 +85,8 @@ static PREV_WORLD_TO_CLIP: Mutex<Option<([[f32; 4]; 4], [u32; 2])>> = Mutex::new
 
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset` values valid for DLSS Ray Reconstruction (`nvsdk_ngx_defs_dlssd.h`).
 /// Note: presets `G..O` (`7..15`) are Super Resolution-only and invalid for Ray Reconstruction.
-const PRESET_D: u32 = 4; // DLSS 4 Transformer model
-const PRESET_E: u32 = 5; // Latest DLSS 4 Transformer model (v310+ default)
+const PRESET_D: u32 = 4; // DLSS 4 Transformer model (v310+ default)
+const PRESET_E: u32 = 5; // Latest DLSS 4 Transformer model
 const PRESET_F: u32 = 6; // Legacy CNN RR2 model (pre-310 fallback)
 
 fn env_flag(name: &str) -> Option<bool> {
@@ -128,7 +128,13 @@ pub fn asked() -> bool {
 pub(crate) fn ready() -> bool {
     // Returning false here goes directly to SR without recording a failed RR
     // attempt or changing settings.
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed) && !crate::rt::explicitly_off()
+    // It upscales in DLSS's place, so with another upscaler taken it counts as off, whatever
+    // the settings keep: nothing is captured or held for it.
+    asked()
+        && crate::dlss::rr_available()
+        && !GIVEN_UP.load(Relaxed)
+        && crate::dlss::upscaler() == crate::dlss::DLSS
+        && !crate::rt::explicitly_off()
 }
 
 #[inline]
@@ -188,6 +194,9 @@ pub fn status() -> String {
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
     }
+    if crate::dlss::upscaler() != crate::dlss::DLSS {
+        return "Off while DLSS is not the upscaler.".to_owned();
+    }
     if crate::rt::explicitly_off() {
         return "Ray tracing is off. Using DLSS Super Resolution.".to_owned();
     }
@@ -200,9 +209,11 @@ pub fn status() -> String {
     }
 }
 
+/// D where the library has the transformer models: on an RTX 3080 Ti, E left copies of a moving
+/// car's paint on the road it had just uncovered, and D, at the same frame time, did not.
 #[inline]
 fn default_rr_preset(dlssd_major: u16) -> u32 {
-    if dlssd_major >= 310 { PRESET_E } else { PRESET_F }
+    if dlssd_major >= 310 { PRESET_D } else { PRESET_F }
 }
 
 fn parse_rr_preset(raw: Option<&str>, dlssd_major: u16) -> Result<u32, &str> {
@@ -224,16 +235,59 @@ fn parse_rr_preset(raw: Option<&str>, dlssd_major: u16) -> Result<u32, &str> {
     }
 }
 
-/// Ray Reconstruction render preset (`REVIVE_RR_PRESET`): defaults to DLSS 4
-/// Transformer `Preset E = 5` when `nvngx_dlssd.dll` is v310+, falling back to
-/// `Preset F = 6` on older / unprobed pre-310 binaries.
+/// Whether `REVIVE_RR_PRESET` leaves the model to the settings file and the menu.
+fn names_no_preset(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// What `REVIVE_RR_PRESET` names as a preset number; `None` for nothing, or nothing known.
+pub fn named_preset(raw: &str) -> Option<u32> {
+    if names_no_preset(Some(raw)) {
+        return None;
+    }
+    parse_rr_preset(Some(raw), crate::dlss::dlssd_major()).ok()
+}
+
+/// The settings' model (0: by the library), which [`preset`] takes at the next dispatch.
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for a Ray Reconstruction model (`None`: the default). Another one than before makes
+/// the feature anew at the next dispatch, and gets a try of its own if the last was refused.
+pub fn ask_preset(preset: Option<u32>) {
+    if ASKED_PRESET.swap(preset.unwrap_or(0), Relaxed) != preset.unwrap_or(0) {
+        FAILED_IN_A_ROW.store(0, Relaxed);
+        GIVEN_UP.store(false, Relaxed);
+    }
+}
+
+/// Whether the menu shows Ray Reconstruction's row: while DLSS upscales. Where the card or the
+/// library has none the row stays, with its status saying so.
+pub fn choosable() -> bool {
+    !crate::dlss::rr_available() || crate::dlss::in_use()
+}
+
+/// Whether the menu has a use for the model's row: Ray Reconstruction is asked for and there.
+pub fn model_choosable() -> bool {
+    crate::dlss::in_use() && asked() && crate::dlss::rr_available()
+}
+
+fn choose_preset(named: Option<u32>, asked: u32, dlssd_major: u16) -> u32 {
+    named.or((asked != 0).then_some(asked)).unwrap_or_else(|| default_rr_preset(dlssd_major))
+}
+
+/// Ray Reconstruction render preset: `REVIVE_RR_PRESET`'s, else the settings' (`rr_model`),
+/// else `Preset D = 4` when `nvngx_dlssd.dll` is v310+ and `Preset F = 6` on older / unprobed
+/// pre-310 binaries.
 pub(crate) fn preset() -> u32 {
-    static PRESET: OnceLock<u32> = OnceLock::new();
-    *PRESET.get_or_init(|| {
-        let major = crate::dlss::dlssd_major();
+    static NAMED: OnceLock<Option<u32>> = OnceLock::new();
+    let major = crate::dlss::dlssd_major();
+    let named = *NAMED.get_or_init(|| {
         let raw = std::env::var("REVIVE_RR_PRESET").ok();
+        if names_no_preset(raw.as_deref()) {
+            return None;
+        }
         match parse_rr_preset(raw.as_deref(), major) {
-            Ok(p) => p,
+            Ok(p) => Some(p),
             Err(bad) => {
                 let fallback = default_rr_preset(major);
                 tracing::warn!(
@@ -242,10 +296,11 @@ pub(crate) fn preset() -> u32 {
                     fallback,
                     "Ray Reconstruction: REVIVE_RR_PRESET={bad:?} is not a valid RR preset (default/0, A..F/1..6, auto, transformer, cnn; presets G..O are SR-only); using preset {fallback}"
                 );
-                fallback
+                None
             }
         }
-    })
+    });
+    choose_preset(named, ASKED_PRESET.load(Relaxed), major)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1231,10 +1286,23 @@ mod tests {
     }
 
     #[test]
-    fn rr_preset_selects_transformer_e_on_310_plus_and_f_on_pre_310() {
+    fn the_variable_wins_over_the_settings_model_and_the_settings_over_the_default() {
+        assert_eq!(choose_preset(None, 0, 310), PRESET_D);
+        assert_eq!(choose_preset(None, 0, 307), PRESET_F);
+        assert_eq!(choose_preset(None, PRESET_E, 310), PRESET_E);
+        assert_eq!(choose_preset(Some(PRESET_F), PRESET_E, 310), PRESET_F);
+        assert_eq!(choose_preset(Some(0), PRESET_E, 310), 0, "NGX's own default can be named");
+        for raw in [None, Some(""), Some("  "), Some("Auto")] {
+            assert!(names_no_preset(raw), "{raw:?}");
+        }
+        assert!(!names_no_preset(Some("E")));
+    }
+
+    #[test]
+    fn rr_preset_selects_transformer_d_on_310_plus_and_f_on_pre_310() {
         for auto_word in [None, Some(""), Some("  "), Some("auto"), Some("AUTO"), Some("transformer"), Some("Transformer")] {
-            assert_eq!(parse_rr_preset(auto_word, 310), Ok(PRESET_E), "310 {auto_word:?}");
-            assert_eq!(parse_rr_preset(auto_word, 311), Ok(PRESET_E), "311 {auto_word:?}");
+            assert_eq!(parse_rr_preset(auto_word, 310), Ok(PRESET_D), "310 {auto_word:?}");
+            assert_eq!(parse_rr_preset(auto_word, 311), Ok(PRESET_D), "311 {auto_word:?}");
             assert_eq!(parse_rr_preset(auto_word, 307), Ok(PRESET_F), "307 {auto_word:?}");
             assert_eq!(parse_rr_preset(auto_word, 0), Ok(PRESET_F), "0 {auto_word:?}");
         }

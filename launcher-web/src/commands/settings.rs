@@ -66,7 +66,10 @@ struct Category {
 /// The performance overlay's category (it shows the HUD).
 const HUD_CATEGORY: usize = 4;
 
-static CATEGORIES: [Category; 8] = [
+/// The mission fixes' category (it shows the warning and the save backup).
+const FIXES_CATEGORY: usize = 7;
+
+static CATEGORIES: [Category; 9] = [
     Category {
         name: "Display",
         icon: "monitor",
@@ -89,8 +92,10 @@ static CATEGORIES: [Category; 8] = [
         main: &[
             G("upscaler"),
             G("upscaler_mode"),
+            G("dlss_model"),
             G("upscaler_sharpening"),
             G("ray_reconstruction"),
+            G("rr_model"),
             G("ray_regeneration"),
             S("mip_bias"),
             G("frame_generation"),
@@ -154,6 +159,36 @@ static CATEGORIES: [Category; 8] = [
         about: "The menu over the game (F10): its look and language.",
         main: &[S("style"), S("see"), S("text"), G("language")],
         more: &[],
+    },
+    Category {
+        name: "Fixes & tweaks",
+        icon: "bandage",
+        about: "Corrects mistakes in the game's own missions. Each one is optional and off at first.",
+        main: &[
+            S("fix_lost_lines"),
+            S("fix_mission_mixups"),
+            S("fix_stuck_moments"),
+            S("fix_stunt_jumps"),
+            S("fix_script_time"),
+            S("fix_full_picks"),
+            S("fix_minigame_controls"),
+        ],
+        more: &[
+            S("fix_hideout_talks"),
+            S("fix_wanted_limit"),
+            S("fix_unsure_timing"),
+            S("fix_second_group"),
+            S("fix_own_dispute"),
+            S("fix_sleep_scene"),
+            S("fix_soft_triggers"),
+            S("fix_tiring_prompt"),
+            S("fix_tv_call"),
+            S("fix_water_level"),
+            S("fix_third_mood"),
+            S("fix_hideout_remark"),
+            S("fix_moved_furniture"),
+            S("fix_middle_lift"),
+        ],
     },
     Category {
         name: "Launcher & look",
@@ -264,13 +299,30 @@ fn item_key(item: Item) -> String {
     }
 }
 
+/// A category's rows, as this card has them: the frame generation unlock comes first on the cards
+/// that need its download, which is just above it, and stays among the others elsewhere.
+fn card_items(c: &Core, i: usize) -> (Vec<Item>, Vec<Item>) {
+    let (mut main, mut more) = category_items(i);
+    if crate::sdk_install::needs_fg_unlock(c.hw.gpu()) {
+        let unlock = more.extract_if(.., |it| matches!(it, S("mfg_unlocker")));
+        main.splice(0..0, unlock);
+    }
+    (main, more)
+}
+
 fn item_shown(c: &Core, item: Item) -> bool {
     let fixed = crate::gamepage::Fixed {
         env: &c.d.plan.env,
         args: &c.d.plan.args,
     };
     match item {
-        G(k) => c.game_page.game_visible(k) && !GamePage::game_overridden(k, &fixed),
+        G(k) => {
+            c.game_page.game_visible(k)
+                && !GamePage::game_overridden(k, &fixed)
+                && c.game_page.model_visible(k, c.hw.gpu().is_some_and(crate::hw::GpuInfo::is_rtx), &fixed, |dll| {
+                    c.d.facts.paths.has_dlss_file(fixed.env, dll)
+                })
+        }
         S(k) => c.game_page.start_visible(k) && !GamePage::start_overridden(k, &fixed),
         L(_) => true,
     }
@@ -308,7 +360,7 @@ fn item_help(item: Item) -> String {
 }
 
 fn category_changes(c: &Core, i: usize) -> usize {
-    let (main, more) = category_items(i);
+    let (main, more) = card_items(c, i);
     let n = main
         .iter()
         .chain(&more)
@@ -427,6 +479,8 @@ fn start_row(c: &Core, k: &str) -> Option<Value> {
     let use_pills = !use_slider && o.values.len() <= 4 && total <= 34;
     let control = if speaker {
         speaker_control(o, &shown)
+    } else if o.key.starts_with("fix_") {
+        json!({"type": "toggle", "value": shown == "1"})
     } else if use_slider {
         json!({"type": "slider", "options": o.values.iter().map(|(v, n)| opt(*v, *n)).collect::<Vec<_>>(), "value": shown})
     } else if use_pills {
@@ -860,7 +914,7 @@ pub fn view(c: &mut Core) -> Value {
         .iter()
         .enumerate()
         .map(|(i, cat)| {
-            let (main, more) = category_items(i);
+            let (main, more) = card_items(c, i);
             let main: Vec<Value> = main.into_iter().filter_map(|it| row(c, it, &rec)).collect();
             let shown_more: Vec<Item> = more.into_iter().filter(|it| item_shown(c, *it)).collect();
             let more_changed = shown_more.iter().filter(|it| item_changed(c, **it)).count();
@@ -871,6 +925,7 @@ pub fn view(c: &mut Core) -> Value {
                 "main": main, "more": more, "more_changed": more_changed,
                 "untested": i == 2,
                 "hud": i == HUD_CATEGORY,
+                "saves": i == FIXES_CATEGORY,
             })
         })
         .collect();
@@ -905,7 +960,7 @@ pub fn index(c: &mut Core) -> Value {
     c.game_page.refresh(&data);
     let mut out = Vec::new();
     for (i, cat) in CATEGORIES.iter().enumerate() {
-        let (main, more) = category_items(i);
+        let (main, more) = card_items(c, i);
         let n_main = main.len();
         for (j, it) in main.into_iter().chain(more).enumerate() {
             if !item_shown(c, it) {
@@ -1179,6 +1234,69 @@ pub fn import_settings(app: State<App>, h: AppHandle) -> Value {
     })
 }
 
+/// Backup saves…: the saves as one zip, where the player wants it.
+#[tauri::command(async)]
+pub fn saves_backup_zip(app: State<App>, h: AppHandle) {
+    if with(&app, &h, |c| {
+        let playing = c.game.is_some();
+        if playing {
+            c.say("Close the game first: it may be writing a save.", "attn");
+        }
+        playing
+    }) {
+        return;
+    }
+    let path = rfd::FileDialog::new()
+        .set_title("Back up the saves")
+        .set_file_name(crate::save_zip::file_name())
+        .add_filter("Save backup", &["zip"])
+        .save_file();
+    let Some(path) = path else { return };
+    with(&app, &h, |c| {
+        if c.game.is_some() {
+            return c.say("Close the game first: it may be writing a save.", "attn");
+        }
+        match crate::save_zip::write(&c.data_dir(), &path) {
+            Ok(Some(_)) => c.say(format!("Saves backed up to {}.", path.display()), "ok"),
+            Ok(None) => c.say("There are no saves to back up yet.", "warn"),
+            Err(e) => c.say(format!("No backup made: {e}."), "err"),
+        }
+    })
+}
+
+/// Restore saves…: picks a zip and checks it whole. Nothing is changed: the page asks with what
+/// this returns, then calls [`saves_restore_zip`]. Null: nothing picked.
+#[tauri::command(async)]
+pub fn saves_pick_zip() -> Result<Value, String> {
+    let path = rfd::FileDialog::new()
+        .set_title("Choose a save backup")
+        .add_filter("Save backup", &["zip"])
+        .pick_file();
+    let Some(path) = path else { return Ok(Value::Null) };
+    let found = crate::save_zip::check(&path).map_err(|e| format!("This file cannot be restored: {e}."))?;
+    Ok(json!({
+        "path": path.display().to_string(),
+        "name": path.file_name().map(|n| n.to_string_lossy()),
+        "files": found.files,
+        "size": crate::saves::size_text(found.size),
+    }))
+}
+
+/// Puts a zip's saves back (the page asked first). The saves there now are backed up first.
+#[tauri::command(async)]
+pub fn saves_restore_zip(app: State<App>, h: AppHandle, path: String) {
+    with(&app, &h, |c| {
+        if c.game.is_some() {
+            return c.say("Close the game first, then restore.", "attn");
+        }
+        match crate::save_zip::restore(&c.data_dir(), std::path::Path::new(&path)) {
+            Ok(()) => c.say("Saves restored. The ones they replaced are in Tools, under the save backups.", "ok"),
+            Err(e) => c.say(format!("Not restored: {e}."), "err"),
+        }
+        c.saves.at = None;
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,13 +1449,36 @@ mod tests {
             ..Default::default()
         };
         let mut nv_c = Core::for_test(nv_hw, nv_user, &appdata);
+        // (The first view reads the settings file, and drops what was chosen before it.)
+        let _ = view(&mut nv_c);
+        assert!(!item_shown(&nv_c, G("ray_reconstruction")), "FSR was written while there was no DLSS");
+        nv_c.game_page.set_pending("upscaler", "dlss");
         let nv_v = view(&mut nv_c);
+        nv_c.game_page.revert();
         let nv_rows = nv_v["categories"][1]["main"].as_array().unwrap();
         let dlss_rr_row = nv_rows
             .iter()
             .find(|r| r["key"] == "g:ray_reconstruction")
             .expect("g:ray_reconstruction shown on NVIDIA");
         assert_eq!(dlss_rr_row["title"], "DLSS Ray Reconstruction");
+
+        // A DLSS model's row comes and goes with what it is for, unsaved changes counted.
+        let dlss_dir = root.join("nv-dlss");
+        std::fs::create_dir_all(&dlss_dir).unwrap();
+        for dll in [crate::settings::DLSS_DLL, crate::settings::DLSS_RR_DLL] {
+            std::fs::write(dlss_dir.join(dll), b"dll").unwrap();
+        }
+        let models = |c: &Core| ["dlss_model", "rr_model"].map(|k| item_shown(c, G(k)));
+        assert_eq!(models(&nv_c), [false, false], "no DLSS folder");
+        nv_c.d.facts.paths.dlss_dir = Some(dlss_dir);
+        assert_eq!(models(&nv_c), [false, false], "FSR was written while there was no DLSS");
+        nv_c.game_page.set_pending("upscaler", "default");
+        assert_eq!(models(&nv_c), [true, false], "Auto is DLSS");
+        nv_c.game_page.set_pending("ray_reconstruction", "on");
+        assert_eq!(models(&nv_c), [true, true]);
+        nv_c.game_page.set_pending("upscaler", "fsr");
+        assert_eq!(models(&nv_c), [false, false]);
+        nv_c.game_page.revert();
 
         // The bounced light fix is a plain On/Off: it starts where the card's default is, and
         // turning it off warns only on a card known to need it.
@@ -1368,6 +1509,25 @@ mod tests {
             "g:ray_regeneration hidden on NVIDIA by default"
         );
 
+        // The frame generation unlock: first on a card that needs its download, else where it was.
+        let place = |c: &mut Core, list: &str| {
+            let rows = view(c)["categories"][1][list].clone();
+            rows.as_array().unwrap().iter().position(|r| r["key"] == "s:mfg_unlocker")
+        };
+        let offered = |c: &mut Core| {
+            let bundles = view(c)["sdk_downloads"]["bundles"].clone();
+            bundles.as_array().unwrap().iter().any(|b| b["kind"] == crate::sdk_install::FG_ID)
+        };
+        assert_eq!(place(&mut nv_c, "main"), None);
+        assert!(place(&mut nv_c, "more").is_some());
+        assert!(!offered(&mut nv_c));
+        nv_c.hw.gpus[0].name = "NVIDIA GeForce RTX 3080 Ti".into();
+        nv_c.hw.gpus[0].family = crate::hw::gpu_family(crate::hw::VENDOR_NVIDIA, 0x2208, "NVIDIA GeForce RTX 3080 Ti");
+        assert_eq!(place(&mut nv_c, "main"), Some(0));
+        assert_eq!(place(&mut nv_c, "more"), None);
+        assert!(offered(&mut nv_c));
+        assert_eq!((place(&mut c, "main"), place(&mut c, "more"), offered(&mut c)), (None, None, false), "AMD");
+
         // Enabling `o:all_cards` makes DLSS relevant in `settings_view`.
         set(&mut c, "o:all_cards", "true").unwrap();
         let v2 = view(&mut c);
@@ -1384,6 +1544,7 @@ mod tests {
         // `sdk:cancel` is a valid no-op when idle; unknown sdk keys/bundles return errors.
         set(&mut c, "sdk:cancel", "").unwrap();
         assert!(set(&mut c, "sdk:install", "unknown-sdk").is_err());
+        assert!(set(&mut c, "sdk:install", crate::sdk_install::FG_ID).is_err(), "not on AMD");
         assert!(set(&mut c, "sdk:bogus", "").is_err());
 
         let _ = std::fs::remove_dir_all(&root);

@@ -109,7 +109,11 @@ struct Layout {
 /// Ported from `larpcity/larp#6271` / `#6070` (GPL-3.0-or-later).
 struct Replaced {
     placement: u64,
+    /// Those not freed yet.
     heaps: Vec<ID3D12Heap>,
+    /// The bytes of them all, as made; and since when it is replaced.
+    bytes: u64,
+    since: std::time::Instant,
     slots: usize,
     looks: u64,
     due: u64,
@@ -122,6 +126,23 @@ struct Ended {
 
 const LOOKS: u64 = 10;
 const LOOK_AGAIN_MS: u64 = 1000;
+
+/// Where [`presses`]: the time between the first [`LOOKS`] looks; the
+/// look at which what still holds a replaced layout is said; and the last
+/// that looks for view slots, past which only its references are counted.
+const PRESS_MS: u64 = 100;
+const PRESS_SAYS: u64 = 20;
+const PRESS_LAST: u64 = 40;
+
+/// Whether a replaced layout is looked at in quick succession and until it
+/// is freed, and the textures the title released are let go of ahead of
+/// their thread (`crate::descriptor::let_go_released_now`): on NVIDIA cards
+/// of up to 12 GB (`crate::cardmem::tight_budget`) only, where the old layout
+/// and the next do not fit together. Elsewhere the looks come further and
+/// further apart and end at [`LOOKS`].
+pub(crate) fn presses() -> bool {
+    vx_shader::emit::host_nvidia() && crate::cardmem::tight_budget()
+}
 
 #[derive(Default)]
 struct State {
@@ -140,7 +161,10 @@ unsafe impl Send for State {}
 impl State {
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
         for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
-            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
+            // SAFETY: plain queries of live heaps.
+            let bytes = l.heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
+            let since = std::time::Instant::now();
+            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, bytes, since, slots: 0, looks: 0, due: 0 });
         }
     }
 
@@ -153,17 +177,47 @@ impl State {
         now: u64,
         slots: impl Fn(&Replaced) -> Option<usize>,
         left: impl Fn(&Replaced) -> usize,
+        presses: bool,
     ) -> Vec<Ended> {
         for r in &mut self.replaced {
             if let Some(slots) = slots(r) {
                 r.slots += slots;
                 r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+                r.due = now
+                    + match presses {
+                        true if r.looks < LOOKS => PRESS_MS,
+                        true => LOOK_AGAIN_MS,
+                        false => LOOK_AGAIN_MS * r.looks,
+                    };
             }
         }
         let mut ended = self.ended(&left);
+        if presses {
+            return ended;
+        }
         ended.extend(self.replaced.extract_if(.., |r| r.looks >= LOOKS).map(|layout| Ended { left: left(&layout), layout }));
         ended
+    }
+
+    /// Takes out the heaps of replaced layouts that nothing is placed in any
+    /// more, ahead of the layout's others, for the caller to drop.
+    fn empty_heaps(&mut self) -> Vec<ID3D12Heap> {
+        self.replaced.iter_mut().flat_map(|r| r.heaps.extract_if(.., |heap| placed_in(heap) == 0)).collect()
+    }
+
+    /// The heaps, by address, whose view slots are to be looked for at
+    /// `now`. A layout looked for [`PRESS_LAST`] times is not any more: it is
+    /// only asked again later whether it has ended.
+    fn due(&mut self, now: u64) -> Vec<usize> {
+        let mut heaps = Vec::new();
+        for r in self.replaced.iter_mut().filter(|r| r.due <= now) {
+            if r.looks >= PRESS_LAST {
+                r.due = now + LOOK_AGAIN_MS;
+            } else {
+                heaps.extend(r.heaps.iter().map(raw));
+            }
+        }
+        heaps
     }
 
     fn publish(&self) {
@@ -175,7 +229,6 @@ impl State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
-
 fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock()
 }
@@ -283,8 +336,12 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
         let s = g.as_mut()?;
         s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
+        let empty = if presses() { s.empty_heaps() } else { Vec::new() };
+        let heaps = s.due(now);
         s.publish();
-        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        drop(g);
+        drop(empty);
+        (ended, heaps)
     };
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
@@ -334,8 +391,12 @@ pub(crate) fn let_go_of_ended() -> usize {
         let mut g = state();
         let Some(s) = g.as_mut() else { return 0 };
         let ended = s.ended(left);
+        let empty = if presses() { s.empty_heaps() } else { Vec::new() };
         s.publish();
-        (ended, s.replaced.len())
+        let still = s.replaced.len();
+        drop(g);
+        drop(empty);
+        (ended, still)
     };
     ended.into_iter().for_each(Ended::say);
     still
@@ -346,46 +407,122 @@ pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
         let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
-    let ended = {
+    let presses = presses();
+    let (ended, held, first) = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let ended = s.looked(now, of, left);
+        let ended = s.looked(now, of, left, presses);
         s.publish();
-        ended
+        let first: Vec<ID3D12Heap> = s
+            .replaced
+            .iter()
+            .filter(|r| presses && r.looks == 1 && of(r).is_some())
+            .flat_map(|r| r.heaps.iter().cloned())
+            .collect();
+        let held: Vec<_> = s
+            .replaced
+            .iter()
+            .filter(|r| presses && r.looks == PRESS_SAYS && of(r).is_some())
+            .map(|r| (r.placement, left(r), r.heaps.clone()))
+            .collect();
+        (ended, held, first)
     };
     ended.into_iter().for_each(Ended::say);
+    // Before the title's next pool is made: if the two do not fit the card
+    // together, Windows is to move this one out and not what is in use.
+    go_out_first(&first);
+    drop(first);
+    for (placement, left, heaps) in held {
+        say_held(placement, left, &heaps);
+    }
+}
+
+/// The textures placed in a pool's heap, each with the heap's address, for
+/// [`say_held`]: noted where [`presses`].
+static PLACED: Mutex<Vec<(std::sync::Weak<crate::resource::HostTexture>, usize)>> = Mutex::new(Vec::new());
+
+/// `copy`, a title texture's host copy, was placed in a pool's heap.
+pub(crate) fn placed(copy: &std::sync::Arc<crate::resource::HostTexture>) {
+    if !presses() {
+        return;
+    }
+    let Some(heap) = heap_of(&copy.texture) else { return };
+    let mut all = PLACED.lock();
+    if all.len() == all.capacity() {
+        all.retain(|(copy, _)| copy.strong_count() != 0);
+    }
+    all.push((std::sync::Arc::downgrade(copy), heap));
+}
+
+/// Has Windows move `heaps`, of replaced layouts, off the card before others.
+/// Whether it was asked to.
+fn go_out_first(heaps: &[ID3D12Heap]) -> bool {
+    if heaps.is_empty() || !old_heaps_low() || crate::host::on_wine() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    for heap in heaps {
+        crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Low);
+    }
+    true
+}
+
+/// Says what still holds the replaced layout of `placement`. It is still
+/// freed once nothing is placed in it.
+fn say_held(placement: u64, left: usize, heaps: &[ID3D12Heap]) {
+    let theirs: Vec<usize> = heaps.iter().map(raw).collect();
+    let live: Vec<_> = PLACED
+        .lock()
+        .iter()
+        .filter(|(_, heap)| theirs.contains(heap))
+        .filter_map(|(copy, _)| copy.upgrade())
+        .collect();
+    let held: Vec<String> = live
+        .iter()
+        .take(32)
+        .map(|copy| {
+            // SAFETY: a plain query on a live resource.
+            let d = unsafe { copy.texture.GetDesc() };
+            // (Less the one `live` has.)
+            let owners = std::sync::Arc::strong_count(copy).saturating_sub(1);
+            let references = crate::host::references(&copy.texture);
+            format!("{}x{} f{} ({owners} owners, {references} references)", d.Width, d.Height, d.Format.0)
+        })
+        .collect();
+    tracing::info!(
+        placement,
+        left,
+        textures_owned = live.len(),
+        "alias pool: a replaced placement is still held, and is asked about until it is freed: {}",
+        held.join(", ")
+    );
+    // (Theirs may have been the last but for these, and a submission may still read one.)
+    crate::host::retire_release(0, live);
 }
 
 fn raw(heap: &ID3D12Heap) -> usize {
     windows::core::Interface::as_raw(heap) as usize
 }
 
+/// How many resources are placed in `heap`, which only its layout holds besides.
+fn placed_in(heap: &ID3D12Heap) -> usize {
+    crate::host::references(heap).saturating_sub(1) as usize
+}
+
 fn left(layout: &Replaced) -> usize {
-    layout.heaps.iter().map(|heap| crate::host::references(heap).saturating_sub(1) as usize).sum()
+    layout.heaps.iter().map(placed_in).sum()
 }
 
 impl Ended {
     fn say(self) {
-        let Replaced { placement, heaps, slots, looks, .. } = self.layout;
-        // SAFETY: plain queries of live heaps.
-        let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
-        let demoted = if self.left > 0 && old_heaps_low() && !crate::host::on_wine() {
-            if let Some(host) = crate::host::host() {
-                for heap in &heaps {
-                    crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Low);
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let Replaced { placement, heaps, bytes, since, slots, looks, .. } = self.layout;
+        let demoted = self.left > 0 && go_out_first(&heaps);
         drop(heaps);
         tracing::info!(
             "alias pool: the title replaced its placement {placement}, {} MB shared: {slots} view slots let go of what they \
-             showed there in {looks} look(s), {} resources are still placed in it: {}",
+             showed there in {looks} look(s) over {} ms, {} resources are still placed in it: {}",
             bytes >> 20,
+            since.elapsed().as_millis(),
             self.left,
             if self.left == 0 {
                 "freed"
@@ -459,9 +596,9 @@ mod replaced_tests {
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.left)).collect::<Vec<_>>(), [(2, 0)]);
         assert_eq!(placements(&s).1, [1]);
 
-        assert!(s.looked(500, |_| Some(2), |_| 1).is_empty());
+        assert!(s.looked(500, |_| Some(2), |_| 1, false).is_empty());
         assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + LOOK_AGAIN_MS));
-        let ended = s.looked(1500, |_| Some(1), |_| 0);
+        let ended = s.looked(1500, |_| Some(1), |_| 0, false);
         assert_eq!(ended.iter().map(|e| (e.left, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(0, 3, 2)]);
         assert_eq!(placements(&s).1, []);
     }
@@ -473,15 +610,33 @@ mod replaced_tests {
         let of_first = |r: &Replaced| (r.placement == 1).then_some(0);
         let mut now = 0;
         for look in 1..LOOKS {
-            assert!(s.looked(now, of_first, |_| 1).is_empty(), "look {look}");
+            assert!(s.looked(now, of_first, |_| 1, false).is_empty(), "look {look}");
             assert_eq!(s.replaced[0].due, now + look * LOOK_AGAIN_MS);
             now = s.replaced[0].due;
         }
         assert_eq!(now, 45_000);
-        let ended = s.looked(now, of_first, |_| 1);
+        let ended = s.looked(now, of_first, |_| 1, false);
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks, e.left)).collect::<Vec<_>>(), [(1, LOOKS, 1)]);
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
+    }
+
+    #[test]
+    fn pressed_looks_come_quickly_and_the_layout_is_asked_about_until_it_ends() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.replace(2, &[POOL]);
+        let mut now = 0;
+        for look in 1..=PRESS_LAST {
+            assert!(s.looked(now, |_| Some(0), |_| 1, true).is_empty(), "look {look}");
+            let wait = if look < LOOKS { PRESS_MS } else { LOOK_AGAIN_MS };
+            assert_eq!(s.replaced[0].due, now + wait, "look {look}");
+            now = s.replaced[0].due;
+        }
+        // Past the last look only whether it ended is asked, a second apart.
+        assert!(s.due(now).is_empty());
+        assert_eq!((s.replaced[0].looks, s.replaced[0].due), (PRESS_LAST, now + LOOK_AGAIN_MS));
+        assert!(s.ended(|_| 1).is_empty());
+        assert_eq!(s.ended(|_| 0).len(), 1);
     }
 
     #[test]
@@ -716,23 +871,33 @@ fn allowed_overlap(
 /// splitting.
 const DEFAULT_PLACED_HEAP_MAX_BYTES: u64 = 512 << 20;
 
-fn parse_heap_max_bytes(raw: Option<&str>) -> u64 {
+/// The same on NVIDIA cards of up to 12 GB ([`presses`]): Windows moves whole
+/// heaps between the card and system RAM, so on a full card each move is a
+/// quarter as large, and less of what the frame draws to waits in RAM.
+const SMALL_NVIDIA_PLACED_HEAP_MAX_BYTES: u64 = 128 << 20;
+
+fn default_heap_max_bytes(small_nvidia: bool) -> u64 {
+    if small_nvidia { SMALL_NVIDIA_PLACED_HEAP_MAX_BYTES } else { DEFAULT_PLACED_HEAP_MAX_BYTES }
+}
+
+fn parse_heap_max_bytes(raw: Option<&str>, default: u64) -> u64 {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_PLACED_HEAP_MAX_BYTES;
+        return default;
     };
     if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "none" | "false") {
         return 0;
     }
     match raw.parse::<u64>() {
         Ok(mb) => mb.saturating_mul(1 << 20).max(PAGE as u64),
-        Err(_) => DEFAULT_PLACED_HEAP_MAX_BYTES,
+        Err(_) => default,
     }
 }
 
 fn alias_heap_max_bytes() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
     *MAX.get_or_init(|| {
-        let max = parse_heap_max_bytes(std::env::var("REVIVE_ALIAS_HEAP_MAX_MB").ok().as_deref());
+        let default = default_heap_max_bytes(presses());
+        let max = parse_heap_max_bytes(std::env::var("REVIVE_ALIAS_HEAP_MAX_MB").ok().as_deref(), default);
         tracing::info!(
             max_mb = max >> 20,
             "alias pool: placed heap split limit (REVIVE_ALIAS_HEAP_MAX_MB=0 disables splitting)"
@@ -1389,14 +1554,18 @@ mod shoreline_alias_tests {
 
     #[test]
     fn split_placed_heaps_respect_cap_kinds_aliasing_minimum_growth_and_oversized() {
-        use super::{DEFAULT_PLACED_HEAP_MAX_BYTES, PAGE, PackItem, pack_items, parse_heap_max_bytes, placed_heap_bytes};
+        use super::{PAGE, PackItem, default_heap_max_bytes, pack_items, parse_heap_max_bytes, placed_heap_bytes};
         const MIB: u64 = 1 << 20;
 
-        assert_eq!(parse_heap_max_bytes(None), DEFAULT_PLACED_HEAP_MAX_BYTES);
-        assert_eq!(parse_heap_max_bytes(Some("0")), 0);
-        assert_eq!(parse_heap_max_bytes(Some("off")), 0);
-        assert_eq!(parse_heap_max_bytes(Some("256")), 256 * MIB);
-        assert_eq!(parse_heap_max_bytes(Some("bad")), DEFAULT_PLACED_HEAP_MAX_BYTES);
+        assert_eq!(default_heap_max_bytes(false), 512 * MIB);
+        assert_eq!(default_heap_max_bytes(true), 128 * MIB);
+        for default in [512 * MIB, 128 * MIB] {
+            assert_eq!(parse_heap_max_bytes(None, default), default);
+            assert_eq!(parse_heap_max_bytes(Some("0"), default), 0);
+            assert_eq!(parse_heap_max_bytes(Some("off"), default), 0);
+            assert_eq!(parse_heap_max_bytes(Some("256"), default), 256 * MIB);
+            assert_eq!(parse_heap_max_bytes(Some("bad"), default), default);
+        }
 
         let item = |address, mb, heap| PackItem {
             address,

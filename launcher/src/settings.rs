@@ -638,6 +638,15 @@ impl ResolvedPaths {
             .and_then(Path::parent)
             .map(Path::to_path_buf)
     }
+
+    /// Whether the DLSS folder of a run with `env` has the file `dll`.
+    pub fn has_dlss_file(&self, env: &std::collections::BTreeMap<String, String>, dll: &str) -> bool {
+        env.get("REVIVE_DLSS_PATH")
+            .or_else(|| env.get("VICTORYX_DLSS_PATH"))
+            .map(Path::new)
+            .or(self.dlss_dir.as_deref())
+            .is_some_and(|p| p.join(dll).is_file())
+    }
 }
 
 /// What a path check says, for the GUI and `--print-profile`.

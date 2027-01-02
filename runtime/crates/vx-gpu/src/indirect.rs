@@ -498,40 +498,35 @@ fn validate_layout(
 /// Sanitization scope for `REVIVE_CLAMP_INDIRECT`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ClampIndirectMode {
-    /// Disabled: unsplit, non-rectangle `ExecuteIndirect` arguments execute
-    /// directly in place.
+    /// The default (`auto`) on every adapter: unsplit, non-rectangle
+    /// `ExecuteIndirect` arguments execute directly in place.
     Off,
-    /// Default on NVIDIA (`auto` / `1` / `on`): sanitizes all indirect
+    /// Asked for with `1` / `on`: sanitizes all indirect
     /// `DRAW` (`0`), `INDEXED` (`1`), and `MESH` (`10`) calls, plus any
     /// multi-record or count-buffered `DISPATCH` (`2`) calls.
-    Auto,
+    On,
     /// Sanitizes every unsplit `ExecuteIndirect` call, including single-record
     /// uncounted compute dispatches (`REVIVE_CLAMP_INDIRECT=all`).
     All,
 }
 
-/// Evaluates `REVIVE_CLAMP_INDIRECT` for a host (`is_nvidia`):
-/// - unset, blank, or `auto`: `Auto` on NVIDIA adapters (whose hardware
-///   command streamer halts with `0x887A0006` on unfilled `0xFFFFFFFF`
-///   indirect draw/mesh sentinel records), `Off` on AMD/Intel;
-/// - `1`/`on`/`true`/`yes`: `Auto` on any adapter;
-/// - `all`/`2`/`full`: `All` on any adapter;
-/// - `0`/`off`/`false`/`no`: `Off` on any adapter;
-/// - unknown value: `Err` (caller warns once and uses `Auto` on NVIDIA, `Off` otherwise).
-fn parse_clamp_indirect(value: Option<&str>, is_nvidia: bool) -> Result<ClampIndirectMode, &str> {
-    let default_mode = if is_nvidia {
-        ClampIndirectMode::Auto
-    } else {
-        ClampIndirectMode::Off
-    };
+/// Evaluates `REVIVE_CLAMP_INDIRECT`, the same on every adapter:
+/// - unset, blank, or `auto`: `Off`. It was on for NVIDIA, where copying
+///   every indirect draw through scratch memory cost most of the frame rate;
+/// - `1`/`on`/`true`/`yes`: `On`, for a card whose command streamer halts
+///   (`0x887A0006`) on unfilled `0xFFFFFFFF` draw/mesh sentinel records;
+/// - `all`/`2`/`full`: `All`;
+/// - `0`/`off`/`false`/`no`: `Off`;
+/// - unknown value: `Err` (caller warns once and uses `Off`).
+fn parse_clamp_indirect(value: Option<&str>) -> Result<ClampIndirectMode, &str> {
     let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(default_mode);
+        return Ok(ClampIndirectMode::Off);
     };
     if raw.eq_ignore_ascii_case("auto") {
-        return Ok(default_mode);
+        return Ok(ClampIndirectMode::Off);
     }
     if ["1", "on", "true", "yes"].iter().any(|w| raw.eq_ignore_ascii_case(w)) {
-        return Ok(ClampIndirectMode::Auto);
+        return Ok(ClampIndirectMode::On);
     }
     if ["all", "2", "full"].iter().any(|w| raw.eq_ignore_ascii_case(w)) {
         return Ok(ClampIndirectMode::All);
@@ -556,28 +551,17 @@ pub(crate) fn clamp_indirect_mode() -> ClampIndirectMode {
     }
     static MODE: std::sync::OnceLock<ClampIndirectMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let is_nvidia = host().is_some_and(|h| h.is_nvidia());
-        let fallback = if is_nvidia {
-            ClampIndirectMode::Auto
-        } else {
-            ClampIndirectMode::Off
-        };
         let value = std::env::var("REVIVE_CLAMP_INDIRECT").ok();
-        let mode = match parse_clamp_indirect(value.as_deref(), is_nvidia) {
+        let mode = match parse_clamp_indirect(value.as_deref()) {
             Ok(v) => v,
             Err(bad) => {
-                tracing::warn!(
-                    value = bad,
-                    ?fallback,
-                    "REVIVE_CLAMP_INDIRECT: unknown value; using default"
-                );
-                fallback
+                tracing::warn!(value = bad, "REVIVE_CLAMP_INDIRECT: unknown value; using off");
+                ClampIndirectMode::Off
             }
         };
         tracing::info!(
             on = mode != ClampIndirectMode::Off,
             ?mode,
-            nvidia = is_nvidia,
             asked = value.is_some(),
             "indirect execution: GPU argument and count sanitizer (REVIVE_CLAMP_INDIRECT)"
         );
@@ -596,7 +580,7 @@ pub(crate) fn should_clamp_unsplit(kind: u32, max: u32, has_count: bool) -> bool
     match clamp_indirect_mode() {
         ClampIndirectMode::Off => false,
         ClampIndirectMode::All => true,
-        ClampIndirectMode::Auto => kind != 2 || max != 1 || has_count,
+        ClampIndirectMode::On => kind != 2 || max != 1 || has_count,
     }
 }
 
@@ -1932,58 +1916,34 @@ mod clamp_shader_tests {
     }
 
     #[test]
-    fn clamp_indirect_policy_defaults_to_nvidia_only() {
+    fn clamp_indirect_is_off_unless_asked_for() {
         use super::{
             CLAMP_INDIRECT_TEST, ClampIndirectMode, PART, clamp_indirect_enabled,
             parse_clamp_indirect, should_clamp_unsplit, validate_layout,
         };
         for auto in [None, Some(""), Some("  "), Some("auto"), Some("AUTO"), Some(" Auto ")] {
-            assert_eq!(
-                parse_clamp_indirect(auto, true),
-                Ok(ClampIndirectMode::Auto),
-                "{auto:?} nvidia"
-            );
-            assert_eq!(
-                parse_clamp_indirect(auto, false),
-                Ok(ClampIndirectMode::Off),
-                "{auto:?} non-nvidia"
-            );
+            assert_eq!(parse_clamp_indirect(auto), Ok(ClampIndirectMode::Off), "{auto:?}");
         }
         for on in ["1", "on", "ON", "true", "TRUE", "yes", " Yes "] {
-            assert_eq!(parse_clamp_indirect(Some(on), true), Ok(ClampIndirectMode::Auto), "{on:?}");
-            assert_eq!(
-                parse_clamp_indirect(Some(on), false),
-                Ok(ClampIndirectMode::Auto),
-                "{on:?}"
-            );
+            assert_eq!(parse_clamp_indirect(Some(on)), Ok(ClampIndirectMode::On), "{on:?}");
         }
         for all in ["all", "ALL", "2", "full", " Full "] {
-            assert_eq!(parse_clamp_indirect(Some(all), true), Ok(ClampIndirectMode::All), "{all:?}");
-            assert_eq!(
-                parse_clamp_indirect(Some(all), false),
-                Ok(ClampIndirectMode::All),
-                "{all:?}"
-            );
+            assert_eq!(parse_clamp_indirect(Some(all)), Ok(ClampIndirectMode::All), "{all:?}");
         }
         for off in ["0", "off", "OFF", "false", "FALSE", "no", " No "] {
-            assert_eq!(parse_clamp_indirect(Some(off), true), Ok(ClampIndirectMode::Off), "{off:?}");
-            assert_eq!(
-                parse_clamp_indirect(Some(off), false),
-                Ok(ClampIndirectMode::Off),
-                "{off:?}"
-            );
+            assert_eq!(parse_clamp_indirect(Some(off)), Ok(ClampIndirectMode::Off), "{off:?}");
         }
-        assert_eq!(parse_clamp_indirect(Some("bogus"), true), Err("bogus"));
+        assert_eq!(parse_clamp_indirect(Some("bogus")), Err("bogus"));
 
-        CLAMP_INDIRECT_TEST.with(|c| c.set(Some(ClampIndirectMode::Auto)));
+        CLAMP_INDIRECT_TEST.with(|c| c.set(Some(ClampIndirectMode::On)));
         assert!(clamp_indirect_enabled());
-        // `DRAW` (0), `INDEXED` (1), and `MESH` (10) always clamp in `Auto`.
+        // `DRAW` (0), `INDEXED` (1), and `MESH` (10) always clamp in `On`.
         assert!(should_clamp_unsplit(0, 1, false));
         assert!(should_clamp_unsplit(1, 1, false));
         assert!(should_clamp_unsplit(10, 1, false));
         assert!(should_clamp_unsplit(10, 64, true));
         // Single-record uncounted compute dispatches (`kind == 2, max == 1, !has_count`)
-        // skip redundant clamping in `Auto` (`OVER` dispatches still go through `bound_split`),
+        // skip redundant clamping in `On` (`OVER` dispatches still go through `bound_split`),
         // whereas multi-record or counted compute dispatches clamp.
         assert!(!should_clamp_unsplit(2, 1, false));
         assert!(should_clamp_unsplit(2, 2, false));

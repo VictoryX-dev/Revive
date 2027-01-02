@@ -288,6 +288,12 @@ export function mount(el, api, opts = {}) {
     </section>`;
   };
 
+  /** The top of Fixes & tweaks: the risk to saves, and their backup. */
+  const savesCard = () => `<section class="saves-card" data-key="saves-card">
+      ${ui.infoLine(t("A mission fix changes how the game's missions run, and that can end up in your save. There is a risk of a broken save or a mission that cannot be finished. Back up your saves before you turn anything on."), 'attn')}
+      <div class="hstack">${ui.btn(t('Back up saves…'), { kind: 'primary', icon: 'download', act: 'saves-backup', disabled: v.running, title: t(v.running ? 'Close the game first.' : 'Saves them as one zip file where you want it.') })}${ui.btn(t('Restore saves…'), { icon: 'history', act: 'saves-restore', disabled: v.running, title: t(v.running ? 'Close the game first.' : 'Choose a backup zip to put back. Asks before anything is replaced.') })}</div>
+    </section>`;
+
   const quickBody = () => {
     const available = quickGroups(v.categories);
     const summary = quickSummary(available, v.provider_ready);
@@ -316,10 +322,10 @@ export function mount(el, api, opts = {}) {
     let more = '';
     if (c.more.length) {
       const head = `<span class="semi">${esc(t('More options ({n})', { n: c.more.length }))}</span>${c.more_changed ? `<span class="faint">· ${esc(t('{n} changed', { n: c.more_changed }))}</span>` : ''}`;
-      const warn = c.untested ? ui.infoLine(t('Untested: read by the game, but their effect on PC is not checked. Leave them on Auto unless you are testing.'), 'attn') : '';
+      const warn = c.saves ? ui.infoLine(t('The game may mean these to be as they are, or they are less certain to help. Turn on only what you miss.'), 'attn') : c.untested ? ui.infoLine(t('Untested: read by the game, but their effect on PC is not checked. Leave them on Auto unless you are testing.'), 'attn') : '';
       more = ui.fold(`more-${cat}`, head, `${warn}${c.more.map(settingRow).join('')}`, openMore.has(`more-${cat}`));
     }
-    return ui.card(`<div class="h2 cat-title">${esc(c.name)}</div><div class="sub">${esc(c.about)}</div>${cat === 1 ? sdkCard() : ''}<div class="rows">${rows}</div>${c.hud ? hudBlock() : ''}${more}`, { accent: true, key: `body-${cat}`, cls: 'cat-body' });
+    return ui.card(`<div class="h2 cat-title">${esc(c.name)}</div><div class="sub">${esc(c.about)}</div>${cat === 1 ? sdkCard() : ''}${c.saves ? savesCard() : ''}<div class="rows">${rows}</div>${c.hud ? hudBlock() : ''}${more}`, { accent: true, key: `body-${cat}`, cls: 'cat-body' });
   };
 
   const draw = async () => {
@@ -396,6 +402,10 @@ export function mount(el, api, opts = {}) {
       case 'w-add': return set('h:hud_widgets', [...hudList(), d.w].join(','));
       case 'w-preset': return set('h:hud_widgets', d.list);
       case 'sdk-install':
+        {
+          const ask = v.sdk_downloads?.bundles?.find((b) => b.kind === d.kind)?.confirm;
+          if (ask && !await api.confirm({ title: t(ask.title), text: t(ask.text), yes: t(ask.yes) })) return;
+        }
         await set('sdk:install', d.kind);
         if (lostFocus()) (el.querySelector('[data-act="sdk-cancel"]') || el.querySelector(`[data-key="cat-${cat}"]`))?.focus();
         return;
@@ -413,6 +423,14 @@ export function mount(el, api, opts = {}) {
       case 'revert': await api.call('revert_settings').catch(() => {}); break;
       case 'export': await api.call('export_settings').catch(() => {}); break;
       case 'import': await api.call('import_settings').catch(() => {}); break;
+      case 'saves-backup': await api.call('saves_backup_zip').catch(() => {}); break;
+      case 'saves-restore': {
+        const z = await api.call('saves_pick_zip').catch(() => null);
+        if (z && await api.confirm({ title: t('Replace your saves?'), text: t('Every save of the game is replaced by the ones in {name} ({n} files, {size}). Progress made since that backup is gone from the game. The saves there now are backed up first.', { name: z.name, n: z.files, size: z.size }), yes: t('Replace'), danger: true })) {
+          await api.call('saves_restore_zip', { path: z.path }).catch(() => {});
+        }
+        break;
+      }
       case 'reset':
         if (await api.confirm({ title: t('Reset every setting?'), text: t('Every setting goes back to its default. Game settings change when you press Save; the launcher\'s own options change at once. Paths and test switches stay.'), yes: t('Reset'), danger: true })) {
           await api.call('reset_all_settings').catch(() => {});
@@ -437,7 +455,7 @@ export function mount(el, api, opts = {}) {
       const r = v.hud.rows.find((x) => x.key === key);
       return set(key, value ? 'auto' : String(Math.max(5, r?.number || 30)));
     }
-    if (name.startsWith('h:') && typeof value === 'boolean') return set(name, value ? '1' : '0');
+    if (/^[hs]:/.test(name) && typeof value === 'boolean') return set(name, value ? '1' : '0');
     set(name, value);
   });
   el.addEventListener('input', (e) => {

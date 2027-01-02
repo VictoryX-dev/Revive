@@ -3291,6 +3291,15 @@ pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// [`host_nvidia`] for the mesh counts' broadcast, or what a test on this thread says.
+fn mesh_host_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
+        return nvidia;
+    }
+    host_nvidia()
+}
+
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
@@ -4385,7 +4394,9 @@ impl<'a> Lower<'a> {
                             // Mesh group with non-provably-uniform counts:
                             // reserve 2 LDS dwords (<= 28 KiB limit) to broadcast
                             // thread 0's counts across all lanes/waves before SetMeshOutputCounts.
-                            if s.lds_dwords + 2 <= 7168 {
+                            if !super::meshexact::broadcast_wanted(mesh_host_nvidia()) {
+                                mesh_class = Some("no broadcast on NVIDIA");
+                            } else if s.lds_dwords + 2 <= 7168 {
                                 mesh_count_lds = Some(s.lds_dwords);
                                 s.lds_dwords += 2;
                                 mesh_plan = Some(plan);

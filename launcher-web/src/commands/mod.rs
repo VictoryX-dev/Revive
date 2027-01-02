@@ -69,6 +69,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         settings::settings_view, settings::set_setting, settings::apply_profile, settings::revert_settings,
         settings::reset_all_settings, settings::export_settings, settings::import_settings, settings::search_index,
         settings::settings_install_sdk, settings::settings_cancel_sdk,
+        settings::saves_backup_zip, settings::saves_pick_zip, settings::saves_restore_zip,
         // warmup
         warmup::prepare_pipelines, warmup::play_prepared, warmup::cancel_preparation,
         warmup::warmup_compile_shader_pack, warmup::warmup_install_dxc, warmup::warmup_cancel_shader_pack,
